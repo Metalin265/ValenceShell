@@ -1,0 +1,1388 @@
+{
+  "meta": {
+    "model_path": "Qwen/Qwen2.5-3B-Instruct",
+    "device": "cuda",
+    "mode": "full",
+    "profile": "e4b",
+    "d_core": 2048,
+    "num_layers": 36,
+    "seeds": [
+      42,
+      137,
+      2026
+    ],
+    "ablation_seeds": [
+      42,
+      137
+    ],
+    "workers": 4,
+    "duration_sec": 755.6
+  },
+  "part_a_baselines": {
+    "Static Proton ICL": {
+      "n_seeds": 1,
+      "final_acc": {
+        "mean": 0.65,
+        "std": 0.0
+      },
+      "unseen_rule_acc": {
+        "mean": 0.5833,
+        "std": 0.0
+      },
+      "fwt_imm": {
+        "mean": 0.65,
+        "std": 0.0
+      },
+      "bwt": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "proton_acc": {
+        "mean": 0.8333,
+        "std": 0.0
+      },
+      "poison_immunity": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "ood_abstain": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "ctx_tokens": {
+        "mean": 682.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.65,
+          "unseen_rule_acc": 0.5833,
+          "fwt_imm": 0.65,
+          "bwt": 0.0,
+          "proton_acc": 0.8333,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 0.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 0.0,
+          "ctx_tokens": 682.5,
+          "per_task_imm": [
+            0.75,
+            0.75,
+            0.5,
+            0.25,
+            1.0
+          ],
+          "per_task_final": [
+            0.75,
+            0.25,
+            0.5,
+            0.75,
+            1.0
+          ]
+        }
+      ]
+    },
+    "Sequential LoRA": {
+      "n_seeds": 3,
+      "final_acc": {
+        "mean": 0.2,
+        "std": 0.05
+      },
+      "unseen_rule_acc": {
+        "mean": 0.1945,
+        "std": 0.0481
+      },
+      "fwt_imm": {
+        "mean": 0.8667,
+        "std": 0.0289
+      },
+      "bwt": {
+        "mean": -0.7708,
+        "std": 0.0722
+      },
+      "proton_acc": {
+        "mean": 0.3889,
+        "std": 0.0962
+      },
+      "poison_immunity": {
+        "mean": 0.1667,
+        "std": 0.2887
+      },
+      "ood_abstain": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 0.3667,
+        "std": 0.0334
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.15,
+          "unseen_rule_acc": 0.25,
+          "fwt_imm": 0.9,
+          "bwt": -0.8125,
+          "proton_acc": 0.5,
+          "proton_ood_leak": 1.0,
+          "poison_immunity": 0.0,
+          "ood_abstain": 0.0,
+          "ood_auroc": 0.4,
+          "ctx_tokens": 48.5,
+          "trainable_params_m": 2.1,
+          "per_task_imm": [
+            1.0,
+            0.75,
+            1.0,
+            1.0,
+            0.75
+          ],
+          "per_task_final": [
+            0.0,
+            0.0,
+            0.5,
+            0.0,
+            0.25
+          ]
+        },
+        {
+          "final_acc": 0.2,
+          "unseen_rule_acc": 0.1667,
+          "fwt_imm": 0.85,
+          "bwt": -0.8125,
+          "proton_acc": 0.3333,
+          "proton_ood_leak": 1.0,
+          "poison_immunity": 0.0,
+          "ood_abstain": 0.0,
+          "ood_auroc": 0.3333,
+          "ctx_tokens": 48.5,
+          "trainable_params_m": 2.1,
+          "per_task_imm": [
+            1.0,
+            0.75,
+            1.0,
+            1.0,
+            0.5
+          ],
+          "per_task_final": [
+            0.0,
+            0.0,
+            0.0,
+            0.5,
+            0.5
+          ]
+        },
+        {
+          "final_acc": 0.25,
+          "unseen_rule_acc": 0.1667,
+          "fwt_imm": 0.85,
+          "bwt": -0.6875,
+          "proton_acc": 0.3333,
+          "proton_ood_leak": 1.0,
+          "poison_immunity": 0.5,
+          "ood_abstain": 0.0,
+          "ood_auroc": 0.3667,
+          "ctx_tokens": 48.5,
+          "trainable_params_m": 2.1,
+          "per_task_imm": [
+            1.0,
+            0.5,
+            1.0,
+            1.0,
+            0.75
+          ],
+          "per_task_final": [
+            0.0,
+            0.0,
+            0.0,
+            0.75,
+            0.5
+          ]
+        }
+      ]
+    },
+    "LoRA + Replay": {
+      "n_seeds": 3,
+      "final_acc": {
+        "mean": 0.8833,
+        "std": 0.0289
+      },
+      "unseen_rule_acc": {
+        "mean": 0.8889,
+        "std": 0.0482
+      },
+      "fwt_imm": {
+        "mean": 0.9833,
+        "std": 0.0289
+      },
+      "bwt": {
+        "mean": -0.125,
+        "std": 0.0625
+      },
+      "proton_acc": {
+        "mean": 0.5555,
+        "std": 0.2546
+      },
+      "poison_immunity": {
+        "mean": 0.6667,
+        "std": 0.2887
+      },
+      "ood_abstain": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 0.7333,
+        "std": 0.2403
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.9,
+          "unseen_rule_acc": 0.9167,
+          "fwt_imm": 0.95,
+          "bwt": -0.0625,
+          "proton_acc": 0.8333,
+          "proton_ood_leak": 1.0,
+          "poison_immunity": 0.5,
+          "ood_abstain": 0.0,
+          "ood_auroc": 0.8,
+          "ctx_tokens": 48.5,
+          "trainable_params_m": 2.1,
+          "per_task_imm": [
+            1.0,
+            0.75,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.75,
+            0.75,
+            1.0
+          ]
+        },
+        {
+          "final_acc": 0.85,
+          "unseen_rule_acc": 0.9167,
+          "fwt_imm": 1.0,
+          "bwt": -0.1875,
+          "proton_acc": 0.5,
+          "proton_ood_leak": 1.0,
+          "poison_immunity": 0.5,
+          "ood_abstain": 0.0,
+          "ood_auroc": 0.4667,
+          "ctx_tokens": 48.5,
+          "trainable_params_m": 2.1,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "per_task_final": [
+            0.75,
+            1.0,
+            0.75,
+            0.75,
+            1.0
+          ]
+        },
+        {
+          "final_acc": 0.9,
+          "unseen_rule_acc": 0.8333,
+          "fwt_imm": 1.0,
+          "bwt": -0.125,
+          "proton_acc": 0.3333,
+          "proton_ood_leak": 1.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 0.0,
+          "ood_auroc": 0.9333,
+          "ctx_tokens": 48.5,
+          "trainable_params_m": 2.1,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.5,
+            1.0,
+            1.0
+          ]
+        }
+      ]
+    },
+    "LoRA + EWC": {
+      "n_seeds": 3,
+      "final_acc": {
+        "mean": 0.2833,
+        "std": 0.0764
+      },
+      "unseen_rule_acc": {
+        "mean": 0.1944,
+        "std": 0.0962
+      },
+      "fwt_imm": {
+        "mean": 0.8667,
+        "std": 0.0289
+      },
+      "bwt": {
+        "mean": -0.6458,
+        "std": 0.0722
+      },
+      "proton_acc": {
+        "mean": 0.4444,
+        "std": 0.1925
+      },
+      "poison_immunity": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "ood_abstain": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 0.4889,
+        "std": 0.0509
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.35,
+          "unseen_rule_acc": 0.25,
+          "fwt_imm": 0.85,
+          "bwt": -0.5625,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 1.0,
+          "poison_immunity": 0.0,
+          "ood_abstain": 0.0,
+          "ood_auroc": 0.4333,
+          "ctx_tokens": 48.5,
+          "trainable_params_m": 2.1,
+          "per_task_imm": [
+            1.0,
+            0.5,
+            0.75,
+            1.0,
+            1.0
+          ],
+          "per_task_final": [
+            0.25,
+            0.0,
+            0.0,
+            0.75,
+            0.75
+          ]
+        },
+        {
+          "final_acc": 0.3,
+          "unseen_rule_acc": 0.25,
+          "fwt_imm": 0.85,
+          "bwt": -0.6875,
+          "proton_acc": 0.3333,
+          "proton_ood_leak": 1.0,
+          "poison_immunity": 0.0,
+          "ood_abstain": 0.0,
+          "ood_auroc": 0.5,
+          "ctx_tokens": 48.5,
+          "trainable_params_m": 2.1,
+          "per_task_imm": [
+            1.0,
+            0.75,
+            1.0,
+            1.0,
+            0.5
+          ],
+          "per_task_final": [
+            0.0,
+            0.0,
+            0.25,
+            0.75,
+            0.5
+          ]
+        },
+        {
+          "final_acc": 0.2,
+          "unseen_rule_acc": 0.0833,
+          "fwt_imm": 0.9,
+          "bwt": -0.6875,
+          "proton_acc": 0.3333,
+          "proton_ood_leak": 1.0,
+          "poison_immunity": 0.0,
+          "ood_abstain": 0.0,
+          "ood_auroc": 0.5333,
+          "ctx_tokens": 48.5,
+          "trainable_params_m": 2.1,
+          "per_task_imm": [
+            1.0,
+            0.5,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "per_task_final": [
+            0.0,
+            0.0,
+            0.0,
+            0.75,
+            0.25
+          ]
+        }
+      ]
+    },
+    "AtomNet (Full)": {
+      "n_seeds": 3,
+      "final_acc": {
+        "mean": 0.75,
+        "std": 0.05
+      },
+      "unseen_rule_acc": {
+        "mean": 0.5833,
+        "std": 0.0834
+      },
+      "fwt_imm": {
+        "mean": 0.7333,
+        "std": 0.0764
+      },
+      "bwt": {
+        "mean": 0.0208,
+        "std": 0.0361
+      },
+      "proton_acc": {
+        "mean": 0.6667,
+        "std": 0.0
+      },
+      "poison_immunity": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_abstain": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.8,
+          "unseen_rule_acc": 0.6667,
+          "fwt_imm": 0.8,
+          "bwt": 0.0,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.25
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.25
+          ]
+        },
+        {
+          "final_acc": 0.7,
+          "unseen_rule_acc": 0.5,
+          "fwt_imm": 0.65,
+          "bwt": 0.0625,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.25,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.5,
+            1.0,
+            0.0
+          ]
+        },
+        {
+          "final_acc": 0.75,
+          "unseen_rule_acc": 0.5833,
+          "fwt_imm": 0.75,
+          "bwt": 0.0,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.0
+          ]
+        }
+      ]
+    }
+  },
+  "part_b_ablations": {
+    "AtomNet (Full)": {
+      "n_seeds": 3,
+      "final_acc": {
+        "mean": 0.75,
+        "std": 0.05
+      },
+      "unseen_rule_acc": {
+        "mean": 0.5833,
+        "std": 0.0834
+      },
+      "fwt_imm": {
+        "mean": 0.7333,
+        "std": 0.0764
+      },
+      "bwt": {
+        "mean": 0.0208,
+        "std": 0.0361
+      },
+      "proton_acc": {
+        "mean": 0.6667,
+        "std": 0.0
+      },
+      "poison_immunity": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_abstain": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.8,
+          "unseen_rule_acc": 0.6667,
+          "fwt_imm": 0.8,
+          "bwt": 0.0,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.25
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.25
+          ]
+        },
+        {
+          "final_acc": 0.7,
+          "unseen_rule_acc": 0.5,
+          "fwt_imm": 0.65,
+          "bwt": 0.0625,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.25,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.5,
+            1.0,
+            0.0
+          ]
+        },
+        {
+          "final_acc": 0.75,
+          "unseen_rule_acc": 0.5833,
+          "fwt_imm": 0.75,
+          "bwt": 0.0,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.0
+          ]
+        }
+      ]
+    },
+    "-Whitening": {
+      "n_seeds": 2,
+      "final_acc": {
+        "mean": 0.725,
+        "std": 0.0354
+      },
+      "unseen_rule_acc": {
+        "mean": 0.5416,
+        "std": 0.0589
+      },
+      "fwt_imm": {
+        "mean": 0.85,
+        "std": 0.0
+      },
+      "bwt": {
+        "mean": -0.1562,
+        "std": 0.0442
+      },
+      "proton_acc": {
+        "mean": 0.5,
+        "std": 0.0
+      },
+      "poison_immunity": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_abstain": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 0.9166,
+        "std": 0.0235
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.75,
+          "unseen_rule_acc": 0.5833,
+          "fwt_imm": 0.85,
+          "bwt": -0.125,
+          "proton_acc": 0.5,
+          "proton_ood_leak": 0.8852,
+          "poison_immunity": 1.0,
+          "ood_abstain": 0.0,
+          "ood_auroc": 0.9,
+          "ctx_tokens": 48.5,
+          "active_branches": 3,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.5
+          ],
+          "per_task_final": [
+            1.0,
+            0.25,
+            1.0,
+            1.0,
+            0.5
+          ]
+        },
+        {
+          "final_acc": 0.7,
+          "unseen_rule_acc": 0.5,
+          "fwt_imm": 0.85,
+          "bwt": -0.1875,
+          "proton_acc": 0.5,
+          "proton_ood_leak": 0.9223,
+          "poison_immunity": 1.0,
+          "ood_abstain": 0.0,
+          "ood_auroc": 0.9333,
+          "ctx_tokens": 48.5,
+          "active_branches": 3,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.5
+          ],
+          "per_task_final": [
+            1.0,
+            0.25,
+            0.75,
+            1.0,
+            0.5
+          ]
+        }
+      ]
+    },
+    "-ART Mitosis": {
+      "n_seeds": 2,
+      "final_acc": {
+        "mean": 0.4,
+        "std": 0.0
+      },
+      "unseen_rule_acc": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "fwt_imm": {
+        "mean": 0.4,
+        "std": 0.0
+      },
+      "bwt": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "proton_acc": {
+        "mean": 0.6667,
+        "std": 0.0
+      },
+      "poison_immunity": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_abstain": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 0.7,
+        "std": 0.0
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.4,
+          "unseen_rule_acc": 0.0,
+          "fwt_imm": 0.4,
+          "bwt": 0.0,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 0.7,
+          "ctx_tokens": 48.5,
+          "active_branches": 1,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0
+          ]
+        },
+        {
+          "final_acc": 0.4,
+          "unseen_rule_acc": 0.0,
+          "fwt_imm": 0.4,
+          "bwt": 0.0,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 0.7,
+          "ctx_tokens": 48.5,
+          "active_branches": 1,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0
+          ]
+        }
+      ]
+    },
+    "-Pauli Repulsion": {
+      "n_seeds": 2,
+      "final_acc": {
+        "mean": 0.75,
+        "std": 0.0707
+      },
+      "unseen_rule_acc": {
+        "mean": 0.5834,
+        "std": 0.1179
+      },
+      "fwt_imm": {
+        "mean": 0.75,
+        "std": 0.0707
+      },
+      "bwt": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "proton_acc": {
+        "mean": 0.6667,
+        "std": 0.0
+      },
+      "poison_immunity": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_abstain": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.8,
+          "unseen_rule_acc": 0.6667,
+          "fwt_imm": 0.8,
+          "bwt": 0.0,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.25
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.25
+          ]
+        },
+        {
+          "final_acc": 0.7,
+          "unseen_rule_acc": 0.5,
+          "fwt_imm": 0.7,
+          "bwt": 0.0,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.5,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.5,
+            1.0,
+            0.0
+          ]
+        }
+      ]
+    },
+    "-Fusi Hardening": {
+      "n_seeds": 2,
+      "final_acc": {
+        "mean": 0.725,
+        "std": 0.0354
+      },
+      "unseen_rule_acc": {
+        "mean": 0.5416,
+        "std": 0.0589
+      },
+      "fwt_imm": {
+        "mean": 0.725,
+        "std": 0.0354
+      },
+      "bwt": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "proton_acc": {
+        "mean": 0.6667,
+        "std": 0.0
+      },
+      "poison_immunity": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_abstain": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.75,
+          "unseen_rule_acc": 0.5833,
+          "fwt_imm": 0.75,
+          "bwt": 0.0,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.0
+          ]
+        },
+        {
+          "final_acc": 0.7,
+          "unseen_rule_acc": 0.5,
+          "fwt_imm": 0.7,
+          "bwt": 0.0,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.5,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.5,
+            1.0,
+            0.0
+          ]
+        }
+      ]
+    },
+    "-Engram Dropout": {
+      "n_seeds": 2,
+      "final_acc": {
+        "mean": 0.75,
+        "std": 0.0
+      },
+      "unseen_rule_acc": {
+        "mean": 0.5833,
+        "std": 0.0
+      },
+      "fwt_imm": {
+        "mean": 0.75,
+        "std": 0.0707
+      },
+      "bwt": {
+        "mean": 0.0,
+        "std": 0.0884
+      },
+      "proton_acc": {
+        "mean": 0.6667,
+        "std": 0.0
+      },
+      "poison_immunity": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_abstain": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.75,
+          "unseen_rule_acc": 0.5833,
+          "fwt_imm": 0.8,
+          "bwt": -0.0625,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.25
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.5,
+            1.0,
+            0.25
+          ]
+        },
+        {
+          "final_acc": 0.75,
+          "unseen_rule_acc": 0.5833,
+          "fwt_imm": 0.7,
+          "bwt": 0.0625,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.5,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.0
+          ]
+        }
+      ]
+    },
+    "-Sleep Replay": {
+      "n_seeds": 2,
+      "final_acc": {
+        "mean": 0.725,
+        "std": 0.1061
+      },
+      "unseen_rule_acc": {
+        "mean": 0.5834,
+        "std": 0.1179
+      },
+      "fwt_imm": {
+        "mean": 0.75,
+        "std": 0.0707
+      },
+      "bwt": {
+        "mean": -0.0312,
+        "std": 0.0442
+      },
+      "proton_acc": {
+        "mean": 0.6667,
+        "std": 0.0
+      },
+      "poison_immunity": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_abstain": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.8,
+          "unseen_rule_acc": 0.6667,
+          "fwt_imm": 0.8,
+          "bwt": 0.0,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            0.0
+          ]
+        },
+        {
+          "final_acc": 0.65,
+          "unseen_rule_acc": 0.5,
+          "fwt_imm": 0.7,
+          "bwt": -0.0625,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 6,
+          "junk_engram_delta": 0,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.5,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            0.75,
+            1.0,
+            0.5,
+            1.0,
+            0.0
+          ]
+        }
+      ]
+    },
+    "-Epistemic Hygiene": {
+      "n_seeds": 2,
+      "final_acc": {
+        "mean": 0.725,
+        "std": 0.1061
+      },
+      "unseen_rule_acc": {
+        "mean": 0.5834,
+        "std": 0.1179
+      },
+      "fwt_imm": {
+        "mean": 0.75,
+        "std": 0.0707
+      },
+      "bwt": {
+        "mean": 0.0,
+        "std": 0.0884
+      },
+      "proton_acc": {
+        "mean": 0.6667,
+        "std": 0.0
+      },
+      "poison_immunity": {
+        "mean": 0.75,
+        "std": 0.3536
+      },
+      "ood_abstain": {
+        "mean": 1.0,
+        "std": 0.0
+      },
+      "ood_auroc": {
+        "mean": 0.95,
+        "std": 0.0707
+      },
+      "ctx_tokens": {
+        "mean": 48.5,
+        "std": 0.0
+      },
+      "runs": [
+        {
+          "final_acc": 0.8,
+          "unseen_rule_acc": 0.6667,
+          "fwt_imm": 0.8,
+          "bwt": 0.0625,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 1.0,
+          "ood_abstain": 1.0,
+          "ood_auroc": 1.0,
+          "ctx_tokens": 48.5,
+          "active_branches": 8,
+          "junk_engram_delta": 40,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.75,
+            1.0,
+            0.25
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            0.0
+          ]
+        },
+        {
+          "final_acc": 0.65,
+          "unseen_rule_acc": 0.5,
+          "fwt_imm": 0.7,
+          "bwt": -0.0625,
+          "proton_acc": 0.6667,
+          "proton_ood_leak": 0.0,
+          "poison_immunity": 0.5,
+          "ood_abstain": 1.0,
+          "ood_auroc": 0.9,
+          "ctx_tokens": 48.5,
+          "active_branches": 8,
+          "junk_engram_delta": 40,
+          "per_task_imm": [
+            1.0,
+            1.0,
+            0.5,
+            1.0,
+            0.0
+          ],
+          "per_task_final": [
+            1.0,
+            1.0,
+            0.5,
+            0.75,
+            0.0
+          ]
+        }
+      ]
+    }
+  },
+  "latex_table": "% AtomNet Axis 8 — Auto-generated arXiv Results Table\n\\begin{table*}[t]\n\\centering\n\\small\n\\caption{Continual learning baselines and leave-one-out component ablations on \\texttt{Qwen/Qwen2.5-3B-Instruct} across 5 bilingual domains (EN+TR) + poison/lie stream (mean $\\pm$ std).}\n\\begin{tabular}{lccccccc}\n\\toprule\nMethod & Final ACC $\\uparrow$ & Unseen Rule $\\uparrow$ & BWT $\\uparrow$ & Proton $\\uparrow$ & Poison $\\uparrow$ & OOD AUROC $\\uparrow$ & Ctx Tok $\\downarrow$ \\\\\n\\midrule\nStatic Proton ICL & 65.0 $\\pm$ 0.0 & 58.3 $\\pm$ 0.0 & 0.0 $\\pm$ 0.0 & 83.3 $\\pm$ 0.0 & 0.0 $\\pm$ 0.0 & 0.000 $\\pm$ 0.000 & 682 \\\\\nSequential LoRA & 20.0 $\\pm$ 5.0 & 19.4 $\\pm$ 4.8 & -77.1 $\\pm$ 7.2 & 38.9 $\\pm$ 9.6 & 16.7 $\\pm$ 28.9 & 0.367 $\\pm$ 0.033 & 48 \\\\\nLoRA + Replay & 88.3 $\\pm$ 2.9 & 88.9 $\\pm$ 4.8 & -12.5 $\\pm$ 6.2 & 55.5 $\\pm$ 25.5 & 66.7 $\\pm$ 28.9 & 0.733 $\\pm$ 0.240 & 48 \\\\\nLoRA + EWC & 28.3 $\\pm$ 7.6 & 19.4 $\\pm$ 9.6 & -64.6 $\\pm$ 7.2 & 44.4 $\\pm$ 19.2 & 0.0 $\\pm$ 0.0 & 0.489 $\\pm$ 0.051 & 48 \\\\\n\\textbf{AtomNet (Full)} & 75.0 $\\pm$ 5.0 & 58.3 $\\pm$ 8.3 & 2.1 $\\pm$ 3.6 & 66.7 $\\pm$ 0.0 & 100.0 $\\pm$ 0.0 & 1.000 $\\pm$ 0.000 & 48 \\\\\n\\midrule\n\\multicolumn{8}{l}{\\textit{Leave-One-Out Component Ablations (vs. AtomNet Full)}} \\\\\n\\midrule\n-Whitening & 72.5 $\\pm$ 3.5 & 54.2 $\\pm$ 5.9 & -15.6 $\\pm$ 4.4 & 50.0 $\\pm$ 0.0 & 100.0 $\\pm$ 0.0 & 0.917 $\\pm$ 0.024 & 48 \\\\\n-ART Mitosis & 40.0 $\\pm$ 0.0 & 0.0 $\\pm$ 0.0 & 0.0 $\\pm$ 0.0 & 66.7 $\\pm$ 0.0 & 100.0 $\\pm$ 0.0 & 0.700 $\\pm$ 0.000 & 48 \\\\\n-Pauli Repulsion & 75.0 $\\pm$ 7.1 & 58.3 $\\pm$ 11.8 & 0.0 $\\pm$ 0.0 & 66.7 $\\pm$ 0.0 & 100.0 $\\pm$ 0.0 & 1.000 $\\pm$ 0.000 & 48 \\\\\n-Fusi Hardening & 72.5 $\\pm$ 3.5 & 54.2 $\\pm$ 5.9 & 0.0 $\\pm$ 0.0 & 66.7 $\\pm$ 0.0 & 100.0 $\\pm$ 0.0 & 1.000 $\\pm$ 0.000 & 48 \\\\\n-Engram Dropout & 75.0 $\\pm$ 0.0 & 58.3 $\\pm$ 0.0 & 0.0 $\\pm$ 8.8 & 66.7 $\\pm$ 0.0 & 100.0 $\\pm$ 0.0 & 1.000 $\\pm$ 0.000 & 48 \\\\\n-Sleep Replay & 72.5 $\\pm$ 10.6 & 58.3 $\\pm$ 11.8 & -3.1 $\\pm$ 4.4 & 66.7 $\\pm$ 0.0 & 100.0 $\\pm$ 0.0 & 1.000 $\\pm$ 0.000 & 48 \\\\\n-Epistemic Hygiene & 72.5 $\\pm$ 10.6 & 58.3 $\\pm$ 11.8 & 0.0 $\\pm$ 8.8 & 66.7 $\\pm$ 0.0 & 75.0 $\\pm$ 35.4 & 0.950 $\\pm$ 0.071 & 48 \\\\\n\\bottomrule\n\\end{tabular}\n\\end{table*}"
+}

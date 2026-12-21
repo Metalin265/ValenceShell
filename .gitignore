@@ -1,0 +1,27 @@
+# Model weights and checkpoints
+gemma-3-1b-it/
+gemma-4*/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+
+# Generated benchmark telemetry & dashboards
+arena_telemetry.json
+arena_dashboard.html
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# OS, editor & local assistant config
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.agents/
