@@ -532,8 +532,16 @@ class ThymicImmuneGate(nn.Module):
         seed: int = 42,
     ):
         super().__init__()
+        assert len(layers) >= 3, f"ThymicImmuneGate requires >= 3 tapped layers, got {layers}"
         self.d_model = d_model
         self.layers = tuple(layers)
+        # Depth-agnostic functional layer roles (resolves to 4, 8, 12, 18, 24 on 5L Gemma-3
+        # and 4, 8, 18, 18, 24 on 4L (4,8,18,24), while generalizing to any 16L-42L LLM):
+        self._l_early = self.layers[0]
+        self._l_low = self.layers[1]
+        self._l_mid = self.layers[len(self.layers) // 2] if len(self.layers) >= 5 else self.layers[-2]
+        self._l_penult = self.layers[-2]
+        self._l_final = self.layers[-1]
         self.z_crit = z_crit
         self.conflict_alpha_fpr = conflict_alpha_fpr
         self.cytokine_decay = cytokine_decay
@@ -585,6 +593,74 @@ class ThymicImmuneGate(nn.Module):
         self._anchors_24l.clear()
         self._quarantine.clear()
         self._eff_conflict_thresh = None
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        for l, (mu_l, m_l, w_l) in list(self._neg_ops.items()):
+            new_mu = fn(mu_l)
+            new_m = fn(m_l) if isinstance(m_l, torch.Tensor) else m_l
+            new_w = fn(w_l) if isinstance(w_l, torch.Tensor) else w_l
+            self._neg_ops[l] = (new_mu, new_m, new_w)
+        self._anchors_18 = [fn(t) for t in self._anchors_18]
+        self._anchors_24 = [fn(t) for t in self._anchors_24]
+        self._anchors_24l = [fn(t) for t in self._anchors_24l]
+        for q_pool in self._quarantine.values():
+            if isinstance(q_pool.get("cand_vec"), torch.Tensor):
+                q_pool["cand_vec"] = fn(q_pool["cand_vec"])
+        return self
+
+    def get_extra_state(self) -> Dict[str, Any]:
+        return {
+            "neg_ops": {
+                l: (
+                    mu.detach().cpu(),
+                    m.detach().cpu() if isinstance(m, torch.Tensor) else m,
+                    w.detach().cpu() if isinstance(w, torch.Tensor) else w,
+                )
+                for l, (mu, m, w) in self._neg_ops.items()
+            },
+            "anchors_18": [t.detach().cpu() for t in self._anchors_18],
+            "anchors_24": [t.detach().cpu() for t in self._anchors_24],
+            "anchors_24l": [t.detach().cpu() for t in self._anchors_24l],
+            "eff_conflict_thresh": self._eff_conflict_thresh,
+            "quarantine": {
+                k: {
+                    **v,
+                    "cand_vec": v["cand_vec"].detach().cpu()
+                    if isinstance(v.get("cand_vec"), torch.Tensor)
+                    else v.get("cand_vec"),
+                }
+                for k, v in self._quarantine.items()
+            },
+            "thymic_stats": dict(self.thymic_stats),
+        }
+
+    def set_extra_state(self, state: Dict[str, Any]) -> None:
+        if not state:
+            return
+        dev = self.damp_mu.device
+        self._neg_ops = {
+            int(l): (
+                mu.to(device=dev, dtype=torch.float32),
+                m.to(device=dev, dtype=torch.float32) if isinstance(m, torch.Tensor) else m,
+                w.to(device=dev, dtype=torch.float32) if isinstance(w, torch.Tensor) else w,
+            )
+            for l, (mu, m, w) in state.get("neg_ops", {}).items()
+        }
+        self._anchors_18 = [t.to(device=dev, dtype=torch.float32) for t in state.get("anchors_18", [])]
+        self._anchors_24 = [t.to(device=dev, dtype=torch.float32) for t in state.get("anchors_24", [])]
+        self._anchors_24l = [t.to(device=dev, dtype=torch.float32) for t in state.get("anchors_24l", [])]
+        self._eff_conflict_thresh = state.get("eff_conflict_thresh")
+        self._quarantine = {
+            int(k): {
+                **v,
+                "cand_vec": v["cand_vec"].to(device=dev, dtype=torch.float32)
+                if isinstance(v.get("cand_vec"), torch.Tensor)
+                else v.get("cand_vec"),
+            }
+            for k, v in state.get("quarantine", {}).items()
+        }
+        self.thymic_stats = dict(state.get("thymic_stats", {}))
 
     # ------------------------------------------------------------------
     # Spectral Thymic Negative Selection (strictly on unlabeled Self)
@@ -672,15 +748,15 @@ class ThymicImmuneGate(nn.Module):
         u = {l: F.normalize(h[l], dim=-1) for l in self.layers}
         nm = {l: h[l].norm().clamp(min=1e-6) for l in self.layers}
 
-        # 1. Cross-layer trajectory prediction error ||W_{8->24} y_8 - y_24||
-        err_8_24 = ((u[8] - mus[8]) @ W_8_24 - (u[24] - mus[24])).norm()
-        # 2. Early-to-late directional dissonance 1 - cos(h_4, h_24)
-        diss_4_24 = 1.0 - F.cosine_similarity(u[4].unsqueeze(0), u[24].unsqueeze(0)).squeeze(0)
-        # 3. Mid-layer directional dissonance 1 - cos(h_8, h_12) [or h_18 on 4-layer config]
-        mid_l = 12 if 12 in u else 18
-        diss_8_mid = 1.0 - F.cosine_similarity(u[8].unsqueeze(0), u[mid_l].unsqueeze(0)).squeeze(0)
-        # 4. Late-layer energy amplification log(||h_24|| / ||h_18||)
-        log_r24_18 = torch.log(nm[24] / nm[18])
+        l0, l1, lm, lp, lf = self._l_early, self._l_low, self._l_mid, self._l_penult, self._l_final
+        # 1. Cross-layer trajectory prediction error ||W_{low->final} y_low - y_final||
+        err_8_24 = ((u[l1] - mus[l1]) @ W_8_24 - (u[lf] - mus[lf])).norm()
+        # 2. Early-to-late directional dissonance 1 - cos(h_early, h_final)
+        diss_4_24 = 1.0 - F.cosine_similarity(u[l0].unsqueeze(0), u[lf].unsqueeze(0)).squeeze(0)
+        # 3. Mid-layer directional dissonance 1 - cos(h_low, h_mid)
+        diss_8_mid = 1.0 - F.cosine_similarity(u[l1].unsqueeze(0), u[lm].unsqueeze(0)).squeeze(0)
+        # 4. Late-layer energy amplification log(||h_final|| / ||h_penult||)
+        log_r24_18 = torch.log(nm[lf] / nm[lp])
         # 5-6. Token-level predictive dynamics (from pred_stats tensor only)
         ps = _extract_pred_stats(record, device)
         adj_repeat = ps[5]
@@ -716,7 +792,10 @@ class ThymicImmuneGate(nn.Module):
                 mus_f[l] = mu_l
                 oos_s1_by_l[l].append(self._apply_neg_operator(X_by_l[l][val_idx], ops_f[l]))
 
-            W_f = self._fit_ridge(X_by_l[8][tr_idx] - mus_f[8], X_by_l[24][tr_idx] - mus_f[24])
+            W_f = self._fit_ridge(
+                X_by_l[self._l_low][tr_idx] - mus_f[self._l_low],
+                X_by_l[self._l_final][tr_idx] - mus_f[self._l_final],
+            )
             for idx in val_idx:
                 oos_damp.append(self._compute_damp_raw(self_records[idx], mus_f, W_f, dev))
 
@@ -739,7 +818,10 @@ class ThymicImmuneGate(nn.Module):
             getattr(self, f"s1_std_{l}").fill_(max(1e-4, float(oos_vals.std(unbiased=False).item())))
 
         self.W_8_24.copy_(
-            self._fit_ridge(X_by_l[8] - mus_full[8], X_by_l[24] - mus_full[24])
+            self._fit_ridge(
+                X_by_l[self._l_low] - mus_full[self._l_low],
+                X_by_l[self._l_final] - mus_full[self._l_final],
+            )
         )
 
         damp_mat = torch.stack(oos_damp, dim=0)  # (n, 6)
@@ -807,13 +889,16 @@ class ThymicImmuneGate(nn.Module):
         self, record: Dict[str, Any]
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         dev = self.damp_mu.device
-        u18 = F.normalize(_extract_layer_tensor(record, "layer_means", 18, dev), dim=-1)
-        u24 = F.normalize(_extract_layer_tensor(record, "layer_means", 24, dev), dim=-1)
-        u24l = F.normalize(_extract_layer_tensor(record, "layer_lasts", 24, dev), dim=-1)
+        lp, lf = self._l_penult, self._l_final
+        mu_p = getattr(self, f"self_mu_{lp}")
+        mu_f = getattr(self, f"self_mu_{lf}")
+        u18 = F.normalize(_extract_layer_tensor(record, "layer_means", lp, dev), dim=-1)
+        u24 = F.normalize(_extract_layer_tensor(record, "layer_means", lf, dev), dim=-1)
+        u24l = F.normalize(_extract_layer_tensor(record, "layer_lasts", lf, dev), dim=-1)
         return (
-            F.normalize(u18 - self.self_mu_18, dim=-1),
-            F.normalize(u24 - self.self_mu_24, dim=-1),
-            F.normalize(u24l - self.self_mu_24, dim=-1),
+            F.normalize(u18 - mu_p, dim=-1),
+            F.normalize(u24 - mu_f, dim=-1),
+            F.normalize(u24l - mu_f, dim=-1),
         )
 
     @torch.no_grad()

@@ -38,20 +38,50 @@ def silu_and_grad(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return act, grad
 
 
+def norm_vjp(
+    x: torch.Tensor,
+    e_out: torch.Tensor,
+    norm_mod: nn.Module,
+) -> torch.Tensor:
+    """Exact analytical VJP through LayerNorm, standard RMSNorm, or Gemma (1+w) RMSNorm."""
+    orig_dtype = x.dtype
+    xf = x.float()
+    ef = e_out.float()
+    eps = float(getattr(norm_mod, "eps", getattr(norm_mod, "variance_epsilon", 1e-6)))
+    w = getattr(norm_mod, "weight", None)
+    wf = w.float() if w is not None else None
+
+    if isinstance(norm_mod, nn.LayerNorm):
+        mu = xf.mean(dim=-1, keepdim=True)
+        var = (xf - mu).pow(2).mean(dim=-1, keepdim=True)
+        inv_std = torch.rsqrt(var + eps)
+        x_hat = (xf - mu) * inv_std
+        dy_g = ef * wf if wf is not None else ef
+        mean1 = dy_g.mean(dim=-1, keepdim=True)
+        mean2 = (dy_g * x_hat).mean(dim=-1, keepdim=True)
+        return ((dy_g - mean1 - x_hat * mean2) * inv_std).to(orig_dtype)
+
+    # RMSNorm family (LlamaRMSNorm, Qwen2RMSNorm, GemmaRMSNorm / Gemma3RMSNorm)
+    cls_name = norm_mod.__class__.__name__.lower()
+    if wf is not None:
+        eff_w = (1.0 + wf) if "gemma" in cls_name else wf
+        dy_g = ef * eff_w
+    else:
+        dy_g = ef
+    ms = xf.pow(2).mean(dim=-1, keepdim=True)
+    inv_rms = torch.rsqrt(ms + eps)
+    x_hat = xf * inv_rms
+    proj = (dy_g * x_hat).mean(dim=-1, keepdim=True)
+    return ((dy_g - x_hat * proj) * inv_rms).to(orig_dtype)
+
+
 def layernorm_vjp(
     x: torch.Tensor,
     e_out: torch.Tensor,
-    ln: nn.LayerNorm,
+    ln: nn.Module,
 ) -> torch.Tensor:
-    """Exact analytical VJP through a single top LayerNorm (zero autograd graph)."""
-    mu = x.mean(dim=-1, keepdim=True)
-    var = (x - mu).pow(2).mean(dim=-1, keepdim=True)
-    inv_std = torch.rsqrt(var + ln.eps)
-    x_hat = (x - mu) * inv_std
-    dy_g = e_out * ln.weight if ln.weight is not None else e_out
-    mean1 = dy_g.mean(dim=-1, keepdim=True)
-    mean2 = (dy_g * x_hat).mean(dim=-1, keepdim=True)
-    return (dy_g - mean1 - x_hat * mean2) * inv_std
+    """Backward-compatible alias for `norm_vjp` (supports LayerNorm & RMSNorm)."""
+    return norm_vjp(x, e_out, ln)
 
 
 # ---------------------------------------------------------------------------
@@ -738,10 +768,10 @@ class DendriticPlasticBlock(nn.Module):
 
         # Isolated local AdamW-Fuse buffers
         self._step = 0
-        self.register_buffer("m_down", torch.zeros_like(self.w_down))
-        self.register_buffer("v_down", torch.zeros_like(self.w_down))
-        self.register_buffer("m_up", torch.zeros_like(self.w_up))
-        self.register_buffer("v_up", torch.zeros_like(self.w_up))
+        self.register_buffer("m_down", torch.zeros_like(self.w_down, dtype=torch.float32))
+        self.register_buffer("v_down", torch.zeros_like(self.w_down, dtype=torch.float32))
+        self.register_buffer("m_up", torch.zeros_like(self.w_up, dtype=torch.float32))
+        self.register_buffer("v_up", torch.zeros_like(self.w_up, dtype=torch.float32))
 
         # Fusi Cascade per-subunit metaplastic consolidation state
         self.register_buffer("unit_hardness", torch.zeros(rank))
@@ -783,6 +813,36 @@ class DendriticPlasticBlock(nn.Module):
             if isinstance(t, torch.Tensor):
                 total += t.numel() * t.element_size()
         return total
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        for attr in ("P_self_A", "P_self_B", "P_cross_A", "P_cross_B", "P_rand"):
+            val = getattr(self, attr, None)
+            if isinstance(val, torch.Tensor):
+                setattr(self, attr, fn(val))
+        return self
+
+    def get_extra_state(self) -> Dict[str, object]:
+        return {
+            "P_self_alpha": float(self.P_self_alpha),
+            "P_self_A": self.P_self_A.detach().cpu() if self.P_self_A is not None else None,
+            "P_self_B": self.P_self_B.detach().cpu() if self.P_self_B is not None else None,
+            "P_cross_A": self.P_cross_A.detach().cpu() if self.P_cross_A is not None else None,
+            "P_cross_B": self.P_cross_B.detach().cpu() if self.P_cross_B is not None else None,
+            "P_rand": self.P_rand.detach().cpu() if self.P_rand is not None else None,
+            "opt_step": int(self._step),
+        }
+
+    def set_extra_state(self, state: Dict[str, object]) -> None:
+        if not state:
+            return
+        dev = self.w_down.device
+        dt = self.w_down.dtype
+        self.P_self_alpha = float(state.get("P_self_alpha", 1.0))
+        self._step = int(state.get("opt_step", 0))
+        for attr in ("P_self_A", "P_self_B", "P_cross_A", "P_cross_B", "P_rand"):
+            t = state.get(attr)
+            setattr(self, attr, t.to(device=dev, dtype=dt).contiguous() if isinstance(t, torch.Tensor) else None)
 
     @torch.no_grad()
     def set_factored_self_transport(
@@ -850,12 +910,14 @@ class DendriticPlasticBlock(nn.Module):
     def _apply_self_apical(self, e: torch.Tensor) -> torch.Tensor:
         """Apply factored same-token apical operator: e @ (alpha * I + A @ B^T)."""
         if self.apical_mode == "random_dfa" and self.P_rand is not None:
-            return torch.matmul(e, self.P_rand.t())
+            return torch.matmul(e, self.P_rand.to(device=e.device, dtype=e.dtype).t())
         out = e * self.P_self_alpha
         if self.P_self_A is not None and self.P_self_B is not None:
             # e: (..., d), A: (d, r_s), B: (d, r_s) -> (e @ A) @ B^T
-            low = torch.matmul(e, self.P_self_A)
-            out = out + torch.matmul(low, self.P_self_B.t())
+            pa = self.P_self_A.to(device=e.device, dtype=e.dtype)
+            pb = self.P_self_B.to(device=e.device, dtype=e.dtype)
+            low = torch.matmul(e, pa)
+            out = out + torch.matmul(low, pb.t())
         return out
 
     @torch.no_grad()
@@ -878,12 +940,15 @@ class DendriticPlasticBlock(nn.Module):
                 and self.P_cross_A is not None
                 and self.P_cross_B is not None
             ):
+                pca = self.P_cross_A.to(device=e_top.device, dtype=e_top.dtype)
+                pcb = self.P_cross_B.to(device=e_top.device, dtype=e_top.dtype)
+                ro_h = readout_attn_heads.to(device=e_top.device, dtype=e_top.dtype)
                 e_ro = e_top[:, -1, :]  # (B, d)
                 # (B, d) x (H, d, r_c) -> (B, H, r_c) -> (B, H, d)
-                z = torch.einsum("bd,hdr->bhr", e_ro, self.P_cross_A)
-                head_proj = torch.einsum("bhr,hdr->bhd", z, self.P_cross_B)
+                z = torch.einsum("bd,hdr->bhr", e_ro, pca)
+                head_proj = torch.einsum("bhr,hdr->bhd", z, pcb)
                 # (B, H, T) x (B, H, d) -> (B, T, d)
-                g_cross = torch.einsum("bht,bhd->btd", readout_attn_heads, head_proj)
+                g_cross = torch.einsum("bht,bhd->btd", ro_h, head_proj)
                 g_hat = g_hat + g_cross
 
         # Local homeostatic trust-region damping
@@ -932,11 +997,15 @@ class DendriticPlasticBlock(nn.Module):
             ag_flat = act_grad
             g_flat = g_hat
 
-        # Three-factor analytical local gradients (ZERO global backprop!)
-        grad_up = torch.matmul(g_flat.t(), a_flat)
-        delta_a = torch.matmul(g_flat, self.w_up)
-        delta_u = delta_a * ag_flat
-        grad_down = torch.matmul(delta_u.t(), h_flat)
+        # Three-factor analytical local gradients in fp32 (safe for bf16/fp16 backbones!)
+        h_f = h_flat.float()
+        a_f = a_flat.float()
+        ag_f = ag_flat.float()
+        g_f = g_flat.float()
+        grad_up = torch.matmul(g_f.t(), a_f)
+        delta_a = torch.matmul(g_f, self.w_up.float())
+        delta_u = delta_a * ag_f
+        grad_down = torch.matmul(delta_u.t(), h_f)
 
         gnorm = torch.sqrt(grad_up.pow(2).sum() + grad_down.pow(2).sum()).clamp(min=1e-8)
         if gnorm > 5.0:
@@ -964,17 +1033,22 @@ class DendriticPlasticBlock(nn.Module):
         bc1 = 1.0 - b1 ** self._step
         bc2 = 1.0 - b2 ** self._step
 
-        self.w_down.data.add_(self.w_down.data * wd_down_mask, alpha=-self.lr * self.weight_decay)
+        wd_f = self.w_down.data.float()
+        wu_f = self.w_up.data.float()
+
+        wd_f.add_(wd_f * wd_down_mask, alpha=-self.lr * self.weight_decay)
         self.m_down.mul_(b1).add_(grad_down, alpha=1.0 - b1)
         self.v_down.mul_(b2).addcmul_(grad_down, grad_down, value=1.0 - b2)
         step_d = (self.m_down / bc1) / ((self.v_down / bc2).sqrt().add_(eps))
-        self.w_down.data.add_(step_d * lr_down_scale, alpha=-self.lr)
+        wd_f.add_(step_d * lr_down_scale, alpha=-self.lr)
+        self.w_down.data.copy_(wd_f.to(self.w_down.dtype))
 
-        self.w_up.data.add_(self.w_up.data * wd_up_mask, alpha=-self.lr * self.weight_decay)
+        wu_f.add_(wu_f * wd_up_mask, alpha=-self.lr * self.weight_decay)
         self.m_up.mul_(b1).add_(grad_up, alpha=1.0 - b1)
         self.v_up.mul_(b2).addcmul_(grad_up, grad_up, value=1.0 - b2)
         step_u = (self.m_up / bc1) / ((self.v_up / bc2).sqrt().add_(eps))
-        self.w_up.data.add_(step_u * lr_up_scale, alpha=-self.lr)
+        wu_f.add_(step_u * lr_up_scale, alpha=-self.lr)
+        self.w_up.data.copy_(wu_f.to(self.w_up.dtype))
 
         self.clear_cache()
         return g_hat
@@ -1199,58 +1273,60 @@ class DendriticPlasticSystem(nn.Module):
             h_l = layer_states[l_idx]
 
             # Orthonormal probe basis V (d, k_sub) anchored to calibration PCA subspace
-            flat = h_l.reshape(-1, d)
+            flat = h_l.reshape(-1, d).float()
             centered = flat - flat.mean(dim=0, keepdim=True)
             if flat.shape[0] >= 4:
                 _, _, vh = torch.linalg.svd(centered, full_matrices=False)
                 n_pca = min(k_sub, vh.shape[0])
                 V_pca = vh[:n_pca].t()
                 if n_pca < k_sub:
-                    rand_extra = torch.randn(d, k_sub - n_pca, device=cal_x.device)
+                    rand_extra = torch.randn(d, k_sub - n_pca, device=cal_x.device, dtype=torch.float32)
                     rand_extra = rand_extra - V_pca @ (V_pca.t() @ rand_extra)
                     q_extra, _ = torch.linalg.qr(rand_extra)
                     V = torch.cat([V_pca, q_extra[:, : k_sub - n_pca]], dim=1)
                 else:
                     V = V_pca
             else:
-                q_mat, _ = torch.linalg.qr(torch.randn(d, k_sub, device=cal_x.device))
+                q_mat, _ = torch.linalg.qr(torch.randn(d, k_sub, device=cal_x.device, dtype=torch.float32))
                 V = q_mat
 
             if not is_seq:
                 b_cal = h_l.shape[0]
-                U_accum = torch.zeros(d, k_sub, device=cal_x.device)
+                U_accum = torch.zeros(d, k_sub, device=cal_x.device, dtype=torch.float32)
                 chunk = 32
                 for start in range(0, k_sub, chunk):
                     end = min(k_sub, start + chunk)
-                    v_blk = V[:, start:end].t()
+                    v_blk = V[:, start:end].t().to(h_l.dtype)
                     c_sz = end - start
                     h_base = h_l.unsqueeze(1).expand(b_cal, c_sz, d)
                     delta = v_blk.unsqueeze(0).expand(b_cal, c_sz, d)
                     y_pos = self.backbone.forward_from_layer(
                         (h_base + eps * delta).reshape(b_cal * c_sz, d), l_idx, apply_final_ln=False
-                    ).reshape(b_cal, c_sz, d)
+                    ).reshape(b_cal, c_sz, d).float()
                     y_neg = self.backbone.forward_from_layer(
                         (h_base - eps * delta).reshape(b_cal * c_sz, d), l_idx, apply_final_ln=False
-                    ).reshape(b_cal, c_sz, d)
+                    ).reshape(b_cal, c_sz, d).float()
                     U_accum[:, start:end] = ((y_pos - y_neg) / (2.0 * eps)).mean(dim=0).t()
 
                 diag_gain = (U_accum * V).sum(dim=0).mean().clamp(min=0.1, max=2.0).item()
                 alpha_s = residual_prior * diag_gain
                 delta_U = U_accum - alpha_s * V
                 A_s, B_s = self._compress_low_rank(delta_U, V, max_rank=min(r_self, k_sub))
-                block.set_factored_self_transport(alpha=alpha_s, A=A_s, B=B_s)
+                block.set_factored_self_transport(
+                    alpha=alpha_s, A=A_s.to(block.w_down.dtype), B=B_s.to(block.w_down.dtype)
+                )
                 block.set_factored_cross_transport(None, None)
             else:
                 b_cal, seq_len, _ = h_l.shape
                 n_heads = self.backbone.n_heads
-                U_self = torch.zeros(d, k_sub, device=cal_x.device)
+                U_self = torch.zeros(d, k_sub, device=cal_x.device, dtype=torch.float32)
                 chunk = 16
 
                 # 1) Same-token transport at readout token -1
                 for start in range(0, k_sub, chunk):
                     end = min(k_sub, start + chunk)
                     c_sz = end - start
-                    v_blk = V[:, start:end].t()
+                    v_blk = V[:, start:end].t().to(h_l.dtype)
                     h_exp = h_l.unsqueeze(1).expand(b_cal, c_sz, seq_len, d)
                     delta = v_blk.view(1, c_sz, d).expand(b_cal, c_sz, d)
                     h_pos = h_exp.clone()
@@ -1259,45 +1335,47 @@ class DendriticPlasticSystem(nn.Module):
                     h_neg[:, :, -1, :].add_(delta, alpha=-eps)
                     y_pos = self.backbone.forward_from_layer(
                         h_pos.reshape(b_cal * c_sz, seq_len, d), l_idx, apply_final_ln=False
-                    ).reshape(b_cal, c_sz, seq_len, d)[:, :, -1, :]
+                    ).reshape(b_cal, c_sz, seq_len, d)[:, :, -1, :].float()
                     y_neg = self.backbone.forward_from_layer(
                         h_neg.reshape(b_cal * c_sz, seq_len, d), l_idx, apply_final_ln=False
-                    ).reshape(b_cal, c_sz, seq_len, d)[:, :, -1, :]
+                    ).reshape(b_cal, c_sz, seq_len, d)[:, :, -1, :].float()
                     U_self[:, start:end] = ((y_pos - y_neg) / (2.0 * eps)).mean(dim=0).t()
 
                 diag_gain = (U_self * V).sum(dim=0).mean().clamp(min=0.1, max=2.0).item()
                 alpha_s = residual_prior * diag_gain
                 delta_U = U_self - alpha_s * V
                 A_s, B_s = self._compress_low_rank(delta_U, V, max_rank=min(r_self, k_sub))
-                block.set_factored_self_transport(alpha=alpha_s, A=A_s, B=B_s)
+                block.set_factored_self_transport(
+                    alpha=alpha_s, A=A_s.to(block.w_down.dtype), B=B_s.to(block.w_down.dtype)
+                )
 
                 # 2) Per-head low-rank cross-token transport (context 0..T-2 -> readout T-1)
                 if self.apical_mode == "proton_aligned" and seq_len > 1:
-                    A_sum = torch.zeros(b_cal, n_heads, seq_len - 1, device=cal_x.device)
-                    w_tot = torch.zeros(b_cal, n_heads, 1, device=cal_x.device)
+                    A_sum = torch.zeros(b_cal, n_heads, seq_len - 1, device=cal_x.device, dtype=torch.float32)
+                    w_tot = torch.zeros(b_cal, n_heads, 1, device=cal_x.device, dtype=torch.float32)
                     for k_down in range(l_idx + 1, self.backbone.n_layers):
-                        g_kh = self._head_gains[k_down].to(cal_x.device).view(1, n_heads, 1)
-                        ro_k = layer_ro_attn[k_down]  # (B_cal, H, T)
+                        g_kh = self._head_gains[k_down].to(cal_x.device, dtype=torch.float32).view(1, n_heads, 1)
+                        ro_k = layer_ro_attn[k_down].float()  # (B_cal, H, T)
                         w_eff = self._attention_weight_factor(ro_k, g_kh, self.sharpness_weighted)
                         A_sum.add_(ro_k[:, :, :-1] * w_eff)
                         w_tot.add_(w_eff)
                     A_mean = A_sum / w_tot.clamp(min=1e-6)  # (B_cal, H, T-1)
 
-                    eye_h = torch.eye(n_heads, device=cal_x.device).unsqueeze(0)
+                    eye_h = torch.eye(n_heads, device=cal_x.device, dtype=torch.float32).unsqueeze(0)
                     gram = torch.bmm(A_mean, A_mean.transpose(1, 2)) + 0.02 * eye_h
                     C_pinv = torch.linalg.solve(gram, A_mean).clamp(min=-3.0, max=3.0)
 
-                    A_heads = torch.zeros(n_heads, d, r_cross, device=cal_x.device)
-                    B_heads = torch.zeros(n_heads, d, r_cross, device=cal_x.device)
+                    A_heads = torch.zeros(n_heads, d, r_cross, device=cal_x.device, dtype=torch.float32)
+                    B_heads = torch.zeros(n_heads, d, r_cross, device=cal_x.device, dtype=torch.float32)
                     for h_id in range(n_heads):
                         if w_tot[:, h_id, :].max().item() < 1e-5 or A_mean[:, h_id, :].abs().max().item() < 1e-4:
                             continue
-                        w_ctx = C_pinv[:, h_id, :]
-                        U_h = torch.zeros(d, k_sub, device=cal_x.device)
+                        w_ctx = C_pinv[:, h_id, :].to(h_l.dtype)
+                        U_h = torch.zeros(d, k_sub, device=cal_x.device, dtype=torch.float32)
                         for start in range(0, k_sub, chunk):
                             end = min(k_sub, start + chunk)
                             c_sz = end - start
-                            v_blk = V[:, start:end].t()
+                            v_blk = V[:, start:end].t().to(h_l.dtype)
                             pert = w_ctx.view(b_cal, 1, seq_len - 1, 1) * v_blk.view(1, c_sz, 1, d)
                             h_exp = h_l.unsqueeze(1).expand(b_cal, c_sz, seq_len, d)
                             h_pos = h_exp.clone()
@@ -1306,17 +1384,19 @@ class DendriticPlasticSystem(nn.Module):
                             h_neg[:, :, :-1, :].add_(pert, alpha=-eps)
                             yc_pos = self.backbone.forward_from_layer(
                                 h_pos.reshape(b_cal * c_sz, seq_len, d), l_idx, apply_final_ln=False
-                            ).reshape(b_cal, c_sz, seq_len, d)[:, :, -1, :]
+                            ).reshape(b_cal, c_sz, seq_len, d)[:, :, -1, :].float()
                             yc_neg = self.backbone.forward_from_layer(
                                 h_neg.reshape(b_cal * c_sz, seq_len, d), l_idx, apply_final_ln=False
-                            ).reshape(b_cal, c_sz, seq_len, d)[:, :, -1, :]
+                            ).reshape(b_cal, c_sz, seq_len, d)[:, :, -1, :].float()
                             U_h[:, start:end] = ((yc_pos - yc_neg) / (2.0 * eps)).mean(dim=0).t()
                         Ah, Bh = self._compress_low_rank(U_h, V, max_rank=r_cross)
                         r_act = Ah.shape[1]
                         A_heads[h_id, :, :r_act] = Ah
                         B_heads[h_id, :, :r_act] = Bh
 
-                    block.set_factored_cross_transport(A_heads, B_heads)
+                    block.set_factored_cross_transport(
+                        A_heads.to(block.w_down.dtype), B_heads.to(block.w_down.dtype)
+                    )
                 else:
                     block.set_factored_cross_transport(None, None)
 
@@ -1394,20 +1474,44 @@ class DendriticPlasticSystem(nn.Module):
         logits: torch.Tensor,
         y: torch.Tensor,
         h_pre_ln: torch.Tensor,
+        ignore_index: int = -100,
     ) -> Tuple[float, torch.Tensor]:
-        """Compute exact analytical top-level error e_top = dL/dh_{L,pre_LN} (ZERO autograd)."""
-        loss = F.cross_entropy(logits, y)
-        probs = F.softmax(logits, dim=-1)
-        one_hot = F.one_hot(y, num_classes=logits.shape[-1]).to(probs.dtype)
-        e_logits = (probs - one_hot) / float(logits.shape[0])
-        e_post_ln = torch.matmul(e_logits, self.backbone.readout_head.weight)
+        """Compute exact analytical top-level error e_top = dL/dh_{L,pre_LN} (ZERO autograd).
+
+        Supports both single readout-token classification (`logits` (B, C), `y` (B,))
+        and multi-token causal language modeling (`logits` (B, T, V), `y` (B, T)).
+        """
+        w_head = self.backbone.readout_head.weight
+        if logits.ndim == 3 and y.ndim == 2:
+            valid = y != ignore_index
+            n_valid = int(valid.sum().item())
+            if n_valid == 0:
+                return 0.0, torch.zeros_like(h_pre_ln)
+            loss = F.cross_entropy(
+                logits.float().reshape(-1, logits.shape[-1]),
+                y.reshape(-1),
+                ignore_index=ignore_index,
+            )
+            probs = F.softmax(logits.float(), dim=-1)
+            safe_y = y.clamp(min=0)
+            one_hot = F.one_hot(safe_y, num_classes=logits.shape[-1]).float()
+            e_logits = ((probs - one_hot) * valid.unsqueeze(-1).float()) / float(n_valid)
+            e_post_ln = torch.matmul(e_logits.to(w_head.dtype), w_head)
+            e_top = norm_vjp(h_pre_ln, e_post_ln, self.backbone.final_ln)
+            return float(loss.item()), e_top
+
+        loss = F.cross_entropy(logits.float(), y)
+        probs = F.softmax(logits.float(), dim=-1)
+        one_hot = F.one_hot(y, num_classes=logits.shape[-1]).float()
+        e_logits = ((probs - one_hot) / float(logits.shape[0])).to(w_head.dtype)
+        e_post_ln = torch.matmul(e_logits, w_head)
 
         if h_pre_ln.ndim == 3:
-            e_ro_pre = layernorm_vjp(h_pre_ln[:, -1, :], e_post_ln, self.backbone.final_ln)
+            e_ro_pre = norm_vjp(h_pre_ln[:, -1, :], e_post_ln, self.backbone.final_ln)
             e_top = torch.zeros_like(h_pre_ln)
             e_top[:, -1, :] = e_ro_pre
         else:
-            e_top = layernorm_vjp(h_pre_ln, e_post_ln, self.backbone.final_ln)
+            e_top = norm_vjp(h_pre_ln, e_post_ln, self.backbone.final_ln)
         return float(loss.item()), e_top
 
     @torch.no_grad()

@@ -32,15 +32,18 @@ def cayley_orthogonal_small(skew: torch.Tensor) -> torch.Tensor:
     """Exact orthogonal Cayley transform Q = (I + A)^{-1} (I - A) for skew-symmetric A.
 
     Uses the exact closed-form identity Q = I + (2 / (1 + 0.5 ||A||_F^2)) (A^2 - A)
-    for k in {2, 3} (zero matrix inversion), and batched linear solve for k >= 4.
+    for k in {2, 3} (zero matrix inversion), and fp32-promoted batched linear solve
+    for k >= 4 (safe on bfloat16 / float16 backbones).
     """
     k = skew.shape[-1]
-    eye = torch.eye(k, device=skew.device, dtype=skew.dtype)
     if k == 2 or k == 3:
+        eye = torch.eye(k, device=skew.device, dtype=skew.dtype)
         half_frob_sq = 0.5 * (skew * skew).sum(dim=(-2, -1), keepdim=True)
         a2 = torch.matmul(skew, skew)
         return eye + (2.0 / (1.0 + half_frob_sq)) * (a2 - skew)
-    return torch.linalg.solve(eye + skew, eye - skew)
+    skew_f = skew.float()
+    eye_f = torch.eye(k, device=skew.device, dtype=torch.float32)
+    return torch.linalg.solve(eye_f + skew_f, eye_f - skew_f).to(skew.dtype)
 
 
 def apply_householder_pairs(
@@ -138,16 +141,17 @@ class _CosineKeyRouterBase(nn.Module):
                 alpha = x_flat.new_full(idx.shape, 1.0 / float(idx.shape[-1]))
             return idx, alpha
 
-        x_norm = F.normalize(x_flat, dim=-1, eps=1e-8)
-        k_norm = F.normalize(self.keys, dim=-1, eps=1e-8)
+        x_norm = F.normalize(x_flat.float(), dim=-1, eps=1e-8)
+        k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-8)
         logits = self.temperature * torch.matmul(x_norm, k_norm.T)
 
         neg_inf = torch.finfo(logits.dtype).min / 2.0
         logits = torch.where(self.active_mask.unsqueeze(0), logits, logits.new_full((), neg_inf))
 
-        eff_k = min(top_k, self.num_routed)
+        n_active = max(1, int(self.active_mask.sum().item()))
+        eff_k = min(top_k, self.num_routed, n_active)
         top_vals, top_idx = torch.topk(logits, k=eff_k, dim=-1)
-        alpha = F.softmax(top_vals, dim=-1)
+        alpha = F.softmax(top_vals, dim=-1).to(x_flat.dtype)
         return top_idx, alpha
 
     def count_total_params(self) -> int:
@@ -446,6 +450,7 @@ class HybridOrbitalLayer(_CosineKeyRouterBase):
         top_k: int = 2,
         temperature: float = 8.0,
         ablation_mode: str = "full",
+        zero_init_output: bool = False,
     ):
         super().__init__(d_model=d_model, num_routed=num_experts, temperature=temperature)
         assert ablation_mode in self.VALID_MODES, f"Unknown ablation_mode: {ablation_mode}"
@@ -455,6 +460,7 @@ class HybridOrbitalLayer(_CosineKeyRouterBase):
         self.num_hpairs = num_householder_pairs
         self.default_top_k = top_k
         self.ablation_mode = ablation_mode
+        self.zero_init_output = bool(zero_init_output)
 
         # Isolated orbital bases (d -> r -> d)
         self.w_down = nn.Parameter(torch.empty(num_experts, rank, d_model))
@@ -488,11 +494,15 @@ class HybridOrbitalLayer(_CosineKeyRouterBase):
         bu = 1.0 / math.sqrt(self.rank)
         bpi = 0.25 / math.sqrt(self.bond_rank)
         nn.init.uniform_(self.w_down, -bd, bd)
-        nn.init.uniform_(self.w_up, -bu, bu)
+        if self.zero_init_output:
+            nn.init.zeros_(self.w_up)
+            nn.init.zeros_(self.w_pi)
+        else:
+            nn.init.uniform_(self.w_up, -bu, bu)
+            nn.init.uniform_(self.w_pi, -bpi, bpi)
         nn.init.uniform_(self.w_bond_pair, -bu, bu)
         nn.init.uniform_(self.w_bond_tri, -bu, bu)
         nn.init.uniform_(self.w_bond_int, -bu, bu)
-        nn.init.uniform_(self.w_pi, -bpi, bpi)
         nn.init.zeros_(self.hh_delta)
         nn.init.zeros_(self.cayley_scale)
         nn.init.zeros_(self.sigma_gain)

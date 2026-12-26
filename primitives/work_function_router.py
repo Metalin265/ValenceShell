@@ -168,8 +168,9 @@ class StandardTopKSoftmaxRouter(nn.Module):
         self.gate.weight.copy_(F.normalize(prototypes.float(), dim=-1, eps=1e-6))
 
     def forward(self, x: torch.Tensor) -> RouterOutput:
+        orig_dtype = x.dtype
         q = F.normalize(x.float(), dim=-1, eps=1e-6) if self.normalize_input else x.float()
-        logits = self.gate(q) / max(self.tau, 1e-4)
+        logits = F.linear(q, self.gate.weight.float(), None) / max(self.tau, 1e-4)
         full_probs = F.softmax(logits, dim=-1)
 
         if self.top_k < self.num_experts:
@@ -189,10 +190,10 @@ class StandardTopKSoftmaxRouter(nn.Module):
         else:
             aux_loss = logits.new_tensor(0.0)
 
-        alpha_0 = torch.zeros(logits.shape[:-1], device=logits.device, dtype=logits.dtype)
+        alpha_0 = torch.zeros(logits.shape[:-1], device=logits.device, dtype=orig_dtype)
         ood_score = logits.max(dim=-1).values
         return RouterOutput(
-            alpha=alpha,
+            alpha=alpha.to(orig_dtype),
             alpha_0=alpha_0,
             energies=logits,
             ood_score=ood_score,
@@ -249,21 +250,23 @@ class SigmoidTopKRouter(nn.Module):
         self.expert_bias.clamp_(-2.0, 2.0)
 
     def forward(self, x: torch.Tensor) -> RouterOutput:
+        orig_dtype = x.dtype
         q = F.normalize(x.float(), dim=-1, eps=1e-6) if self.normalize_input else x.float()
-        logits = self.gate(q) / max(self.tau, 1e-4)
+        b_lin = self.gate.bias.float() if self.gate.bias is not None else None
+        logits = F.linear(q, self.gate.weight.float(), b_lin) / max(self.tau, 1e-4)
         affinities = torch.sigmoid(logits)
-        selection_scores = affinities + self.expert_bias
+        selection_scores = affinities + self.expert_bias.float()
 
         topk_idx = torch.topk(selection_scores, k=self.top_k, dim=-1).indices
         selected_aff = torch.gather(affinities, -1, topk_idx)
         norm_weights = selected_aff / (selected_aff.sum(dim=-1, keepdim=True) + 1e-8)
         alpha = torch.zeros_like(affinities).scatter(-1, topk_idx, norm_weights)
 
-        alpha_0 = torch.zeros(logits.shape[:-1], device=logits.device, dtype=logits.dtype)
+        alpha_0 = torch.zeros(logits.shape[:-1], device=logits.device, dtype=orig_dtype)
         ood_score = affinities.max(dim=-1).values
         aux_loss = logits.new_tensor(0.0)
         return RouterOutput(
-            alpha=alpha,
+            alpha=alpha.to(orig_dtype),
             alpha_0=alpha_0,
             energies=affinities,
             ood_score=ood_score,
@@ -349,8 +352,9 @@ class GlobalCosineGateRouter(nn.Module):
         return F.normalize(x.float(), dim=-1, eps=1e-6)
 
     def forward(self, x: torch.Tensor) -> RouterOutput:
+        orig_dtype = x.dtype
         q = self._encode(x)
-        k_norm = F.normalize(self.keys, dim=-1, eps=1e-6)
+        k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
         cos_sim = torch.matmul(q, k_norm.T)
         logits = cos_sim / max(self.tau, 1e-4)
 
@@ -367,8 +371,8 @@ class GlobalCosineGateRouter(nn.Module):
         alpha_0 = 1.0 - alpha.sum(dim=-1)
         aux_loss = cos_sim.new_tensor(0.0)
         return RouterOutput(
-            alpha=alpha,
-            alpha_0=alpha_0,
+            alpha=alpha.to(orig_dtype),
+            alpha_0=alpha_0.to(orig_dtype),
             energies=cos_sim,
             ood_score=max_cos,
             aux_loss=aux_loss,
@@ -463,14 +467,16 @@ class WorkFunctionRouter(nn.Module):
 
         self.register_buffer("gamma_0", torch.tensor(float(gamma_0)))
 
-        # Version-keyed cache for O(1) eval-time lattice spacing & normalized keys
+        # Version- & object-id-keyed cache for O(1) eval-time lattice spacing & normalized keys
         self._cache_keys_ver: int = -1
+        self._cache_keys_id: int = -1
         self._cache_lam_ver: int = -1
         self._cache_phi_ver: int = -1
         self._cached_d_nn: Optional[torch.Tensor] = None
         self._cached_k_norm: Optional[torch.Tensor] = None
         self._cached_lam_eff: Optional[torch.Tensor] = None
         self._cached_phi_eff: Optional[torch.Tensor] = None
+        self.register_load_state_dict_post_hook(lambda mod, _incompat: mod._invalidate_cache())
 
     @staticmethod
     def _inv_softplus(y: float) -> float:
@@ -485,6 +491,7 @@ class WorkFunctionRouter(nn.Module):
 
     def _invalidate_cache(self):
         self._cache_keys_ver = -1
+        self._cache_keys_id = -1
         self._cache_lam_ver = -1
         self._cache_phi_ver = -1
 
@@ -515,13 +522,21 @@ class WorkFunctionRouter(nn.Module):
     def nearest_neighbor_spacing(self, k_norm: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Compute local lattice spacing d_nn_i = min_{j != i} ||k_i - k_j||_2 (detached & version-cached)."""
         if self.num_experts <= 1:
-            return self.keys.new_full((self.num_experts,), 2.0)
+            return self.keys.new_full((self.num_experts,), 2.0, dtype=torch.float32)
         cur_ver = self.keys._version
-        if self._cached_d_nn is not None and self._cache_keys_ver == cur_ver and self._cached_d_nn.device == self.keys.device:
+        cur_id = id(self.keys)
+        if (
+            self._cached_d_nn is not None
+            and self._cache_keys_ver == cur_ver
+            and self._cache_keys_id == cur_id
+            and self._cached_d_nn.device == self.keys.device
+        ):
             return self._cached_d_nn
         with torch.no_grad():
             if k_norm is None:
-                k_norm = F.normalize(self.keys, dim=-1, eps=1e-6)
+                k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
+            else:
+                k_norm = k_norm.float()
             cos_mat = torch.matmul(k_norm, k_norm.T).clamp(-1.0, 1.0)
             dist_sq = torch.clamp(2.0 * (1.0 - cos_mat), min=0.0)
             dist = torch.sqrt(dist_sq + 1e-12)
@@ -530,11 +545,12 @@ class WorkFunctionRouter(nn.Module):
             d_nn = dist.min(dim=-1).values
             self._cached_d_nn = d_nn
             self._cache_keys_ver = cur_ver
+            self._cache_keys_id = cur_id
         return d_nn
 
     def effective_lambda(self, k_norm: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Harmonic Yukawa-Pauli local screening length lambda_i."""
-        lam_base = torch.clamp(F.softplus(self.raw_lambda) + self.lambda_min, max=self.lambda_max)
+        lam_base = torch.clamp(F.softplus(self.raw_lambda.float()) + self.lambda_min, max=self.lambda_max)
         if self.kappa_pauli <= 0.0 or self.num_experts <= 1:
             return lam_base
         d_nn = self.nearest_neighbor_spacing(k_norm)
@@ -544,14 +560,15 @@ class WorkFunctionRouter(nn.Module):
 
     def effective_phi(self, lam: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Per-orbital work function Phi_i, optionally floored above continuum vacuum E(r_vac; lam)."""
+        raw_phi_f = self.raw_phi.float()
         if self.r_vac > 0.0:
             if lam is None:
                 lam = self.effective_lambda()
             phi_floor = self.yukawa_energy(lam.new_full(lam.shape, self.r_vac), lam).detach()
             phi_floor = torch.clamp(phi_floor, min=self.phi_min, max=self.phi_max - 0.05)
         else:
-            phi_floor = self.raw_phi.new_full(self.raw_phi.shape, self.phi_min)
-        return phi_floor + (self.phi_max - phi_floor) * torch.sigmoid(self.raw_phi)
+            phi_floor = raw_phi_f.new_full(raw_phi_f.shape, self.phi_min)
+        return phi_floor + (self.phi_max - phi_floor) * torch.sigmoid(raw_phi_f)
 
     @torch.no_grad()
     def set_lambda_target(self, target_lam: torch.Tensor):
@@ -683,30 +700,34 @@ class WorkFunctionRouter(nn.Module):
         self.set_phi_target(phi_target)
 
     def _get_eval_tensors(self):
-        """Fast version-checked cached (k_norm, lam, phi) for O(B*M*d) inference."""
+        """Fast version-checked cached (k_norm, lam, phi) in float32 for O(B*M*d) inference."""
         kv, lv, pv = self.keys._version, self.raw_lambda._version, self.raw_phi._version
+        kid = id(self.keys)
         if (
             not self.training
             and self._cached_k_norm is not None
             and self._cache_keys_ver == kv
+            and self._cache_keys_id == kid
             and self._cache_lam_ver == lv
             and self._cache_phi_ver == pv
             and self._cached_k_norm.device == self.keys.device
         ):
             return self._cached_k_norm, self._cached_lam_eff, self._cached_phi_eff
 
-        k_norm = F.normalize(self.keys, dim=-1, eps=1e-6)
+        k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
         lam = self.effective_lambda(k_norm)
         phi = self.effective_phi(lam)
         if not self.training:
             self._cached_k_norm = k_norm.detach()
             self._cached_lam_eff = lam.detach()
             self._cached_phi_eff = phi.detach()
+            self._cache_keys_id = kid
             self._cache_lam_ver = lv
             self._cache_phi_ver = pv
         return k_norm, lam, phi
 
     def forward(self, x: torch.Tensor) -> RouterOutput:
+        orig_dtype = x.dtype
         q = self._encode(x)
         k_norm, lam, phi = self._get_eval_tensors()
 
@@ -739,9 +760,9 @@ class WorkFunctionRouter(nn.Module):
         else:
             g_sparse = g
 
-        Z = self.gamma_0 + g_sparse.sum(dim=-1, keepdim=True)
+        Z = self.gamma_0.float() + g_sparse.sum(dim=-1, keepdim=True)
         alpha = g_sparse / Z
-        alpha_0 = (self.gamma_0 / Z).squeeze(-1)
+        alpha_0 = (self.gamma_0.float() / Z).squeeze(-1)
 
         aux_loss = E.new_tensor(0.0)
         if self.training:
@@ -755,8 +776,8 @@ class WorkFunctionRouter(nn.Module):
 
         ood_score = margin.max(dim=-1).values
         return RouterOutput(
-            alpha=alpha,
-            alpha_0=alpha_0,
+            alpha=alpha.to(orig_dtype),
+            alpha_0=alpha_0.to(orig_dtype),
             energies=E,
             ood_score=ood_score,
             aux_loss=aux_loss,

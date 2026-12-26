@@ -195,6 +195,10 @@ def build_angular_lattice_field(
     else:
         y_vec = buffer_y.to(buffer_x.dtype)
 
+    if n <= 1:
+        ones = torch.ones(n, device=buffer_x.device, dtype=buffer_x.dtype)
+        return y_vec.clone(), ones, ones.clone(), 0.0
+
     x_unit = F.normalize(buffer_x, dim=-1)
     y_unit = F.normalize(y_vec, dim=-1) if loss_type == "mse" else y_vec
     y_norms = y_vec.norm(dim=-1)
@@ -216,7 +220,7 @@ def build_angular_lattice_field(
 
     sim = x_unit @ x_unit.T
     sim.fill_diagonal_(-1e9)
-    k_eff = max(2, min(int(k_nn), n - 1))
+    k_eff = max(1, min(int(k_nn), n - 1))
     tau = max(float(temp), 1e-3)
 
     # Pass 1: Initial leave-self-out angular neighborhood consensus
@@ -859,13 +863,18 @@ class ZoneRefiningConsolidator(nn.Module):
         self.seed = int(seed)
 
     @staticmethod
-    def _make_microbatches(n: int, k_req: int, seed: int) -> List[torch.Tensor]:
+    def _make_microbatches(
+        n: int, k_req: int, seed: int, device: Optional[torch.device] = None
+    ) -> List[torch.Tensor]:
         k = max(3, min(k_req, n // 3))
         if n < 6:
-            return [torch.arange(n)]
+            idx = torch.arange(n, device=device)
+            return [idx]
         gen = torch.Generator()
         gen.manual_seed(seed + 777)
         perm = torch.randperm(n, generator=gen)
+        if device is not None:
+            perm = perm.to(device)
         chunks = torch.tensor_split(perm, k)
         return [c for c in chunks if c.numel() > 0]
 
@@ -1271,15 +1280,31 @@ class ZoneRefiningConsolidator(nn.Module):
         max_keep_rank: Optional[int] = None,
     ) -> ConsolidationResult:
         t0 = time.perf_counter()
-        out = branch.clone_branch()
+        orig_dtype = branch.up.weight.dtype
+        if buffer_x.shape[0] < 4:
+            out_small = branch.clone_branch()
+            out_small.eval()
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            n_rank, sp_rank = out_small.effective_rank()
+            return ConsolidationResult(
+                branch=out_small,
+                runtime_ms=dt_ms,
+                numerical_rank=n_rank,
+                spectral_rank=sp_rank,
+                diagnostics={"skipped_small_buffer_n": int(buffer_x.shape[0])},
+            )
+
+        out = branch.clone_branch().float()
         out.eval()
+        buf_x = buffer_x.float()
+        buf_y = buffer_y.float() if buffer_y.is_floating_point() else buffer_y
 
         with torch.no_grad():
-            A = out.hidden_activations(buffer_x)
+            A = out.hidden_activations(buf_x)
             W_up = out.up.weight.clone()
             y_lat, crys_rho, _, impurity_frac = build_angular_lattice_field(
-                buffer_x,
-                buffer_y,
+                buf_x,
+                buf_y,
                 loss_type=loss_type,
                 k_nn=self.lattice_knn,
                 temp=self.lattice_temp,
@@ -1287,7 +1312,7 @@ class ZoneRefiningConsolidator(nn.Module):
             )
 
         microbatches = self._make_microbatches(
-            buffer_x.shape[0], self.num_microbatches, self.seed
+            buf_x.shape[0], self.num_microbatches, self.seed, device=buf_x.device
         )
 
         # Phase 1 & 2: Multi-pass Travelling Melt-Zone along Solidification Front
@@ -1311,14 +1336,16 @@ class ZoneRefiningConsolidator(nn.Module):
         with torch.no_grad():
             out.up.weight.copy_(W_up @ (Q_pure @ Q_pure.T))
             slag_dirs_cleaved = self._cleave_input_slag(
-                out, buffer_x, crys_rho, impurity_frac
+                out, buf_x, crys_rho, impurity_frac
             )
 
         # Phase 4: Low-Temperature Crystal Annealing inside purified rank-R_pure subspace
         anneal_diag = self._crystal_anneal(
-            out, Q_pure, buffer_x, buffer_y, crys_rho, impurity_frac, loss_type
+            out, Q_pure, buf_x, buf_y, crys_rho, impurity_frac, loss_type
         )
         out.eval()
+        if orig_dtype != torch.float32:
+            out = out.to(orig_dtype)
 
         dt_ms = (time.perf_counter() - t0) * 1000.0
         n_rank, sp_rank = out.effective_rank()
@@ -1346,6 +1373,24 @@ class ZoneRefiningConsolidator(nn.Module):
     ) -> ConsolidationResult:
         """Axis-2 style capacity merge: fuse 2 rank-R branches into 1 rank-R branch."""
         t0 = time.perf_counter()
+        orig_dtype = branch_a.up.weight.dtype
+        if buffer_x.shape[0] < 4:
+            out_small = _linear_average_branches(branch_a, branch_b)
+            out_small.eval()
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            n_rank, sp_rank = out_small.effective_rank()
+            return ConsolidationResult(
+                branch=out_small,
+                runtime_ms=dt_ms,
+                numerical_rank=n_rank,
+                spectral_rank=sp_rank,
+                diagnostics={"skipped_small_buffer_n": int(buffer_x.shape[0])},
+            )
+
+        branch_a = branch_a.clone_branch().float()
+        branch_b = branch_b.clone_branch().float()
+        buffer_x = buffer_x.float()
+        buffer_y = buffer_y.float() if buffer_y.is_floating_point() else buffer_y
         target_rank = branch_a.rank
         fused_rank = branch_a.rank + branch_b.rank
 
@@ -1378,7 +1423,7 @@ class ZoneRefiningConsolidator(nn.Module):
             )
 
         microbatches = self._make_microbatches(
-            buffer_x.shape[0], self.num_microbatches, self.seed
+            buffer_x.shape[0], self.num_microbatches, self.seed, device=buffer_x.device
         )
 
         # Step 2: Zone-refine the rank-2R ingot down to rank <= target_rank
@@ -1461,6 +1506,8 @@ class ZoneRefiningConsolidator(nn.Module):
             out, Q_pure_out, buffer_x, buffer_y, crys_rho, impurity_frac, loss_type
         )
         out.eval()
+        if orig_dtype != torch.float32:
+            out = out.to(orig_dtype)
 
         dt_ms = (time.perf_counter() - t0) * 1000.0
         n_rank, sp_rank = out.effective_rank()
