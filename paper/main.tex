@@ -188,12 +188,13 @@ We construct a leak-free bilingual 5-domain sequential stream---T1: \emph{Vexilo
 
 \begin{table*}[t]
 \centering
+\setlength{\tabcolsep}{4.5pt}
 \caption{\textbf{Axis 8 Multi-Seed Baseline Comparison (3 Seeds, Mean $\pm$ Std).} All methods share the identical frozen backbone and injection layers. Best value per column within each backbone in \textbf{bold}. Across these controlled benchmarks, ValenceShell is the only tested method achieving zero Proton OOD leakage ($0.0000$), $1.000$ OOD AUROC, $100\%$ strict-OOD abstention, $100\%$ poison immunity, and $14\times$--$24\times$ lower prompt cost than Static ICL.}
 \label{tab:baselines}
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{llccccccc}
 \toprule
-Backbone & Method & Final ACC $\uparrow$ & Unseen $\uparrow$ & BWT $\uparrow$ & Proton $\uparrow$ & Poison $\uparrow$ & OOD Abs / AUROC $\uparrow$ & Ctx $\downarrow$ \\
+Backbone & Method & Final ACC $\uparrow$ & Unseen $\uparrow$ & BWT $\uparrow$ & Proton $\uparrow$ & Poison $\uparrow$ & OOD Abs / AUROC\textsuperscript{$\ddagger$} $\uparrow$ & Ctx $\downarrow$ \\
 \midrule
 \multirow{5}{*}{\shortstack[l]{\texttt{Gemma-4}\\\texttt{E4B} (42L)}}
 & Static Proton ICL & \textbf{95.0 $\pm$ 0.0} & \textbf{100.0 $\pm$ 0.0} & \textbf{$-$6.2 $\pm$ 0.0} & \textbf{100.0 $\pm$ 0.0} & 50.0 $\pm$ 0.0 & 100\% / 0.400 & 650 \\
@@ -212,7 +213,7 @@ Backbone & Method & Final ACC $\uparrow$ & Unseen $\uparrow$ & BWT $\uparrow$ & 
 \end{tabular}%
 }
 \vspace{3pt}
-\parbox{\textwidth}{\footnotesize \textsuperscript{$\dagger$}ValenceShell records exact \texttt{proton\_ood\_leak = 0.0000} on every seed across both backbones (zero shell interference on general knowledge). The $16.7$-point ($1/6$ query) gap relative to Static Proton ICL reflects prompt formatting only: Static ICL prepends an explicit ``Reply concisely'' wrapper, whereas ValenceShell routes general queries directly to the unprompted Frozen Proton.}
+\parbox{\textwidth}{\footnotesize \textsuperscript{$\dagger$}ValenceShell records exact \texttt{proton\_ood\_leak = 0.0000} on every seed across both backbones (zero shell interference on general knowledge). The $16.7$-point ($1/6$ query) gap relative to Static Proton ICL reflects prompt formatting only: Static ICL prepends an explicit ``Reply concisely'' wrapper, whereas ValenceShell routes general queries directly to the unprompted Frozen Proton. \textsuperscript{$\ddagger$}For baselines lacking a dedicated OOD gate, OOD AUROC is scored via first-token Maximum Softmax Probability (MSP)~\cite{hendrycks2017baseline}; on \texttt{Qwen2.5-3B}, Static ICL emits prompted refusals with higher first-token confidence than multi-step in-domain rule answers, inverting the MSP ranking ($0.000$) despite $100\%$ prompted abstention.}
 \end{table*}
 
 \begin{figure*}[t]
@@ -240,6 +241,7 @@ Table~\ref{tab:ablations} and Figure~\ref{fig:ablations} isolate each architectu
 
 \begin{table*}[t]
 \centering
+\setlength{\tabcolsep}{4.5pt}
 \caption{\textbf{Axis 8 Leave-One-Out Component Ablations (2 Seeds per Ablation).} Best value per column in \textbf{bold}; severe capability collapses highlighted in \textcolor{red!70!black}{red}. Every core mechanism contributes measurably; no reduced variant exceeds \textbf{ValenceShell (Full)} in Final ACC or overall safety--accuracy balance on either model family.}
 \label{tab:ablations}
 \resizebox{\textwidth}{!}{%
@@ -274,6 +276,7 @@ We profile identical shell code across \texttt{Gemma-3-1B} (CPU), \texttt{Qwen2.
 
 \begin{table}[t]
 \centering
+\setlength{\tabcolsep}{5pt}
 \caption{\textbf{Axis 7 Cross-Backbone Universality \& $O(k)$ Scaling ($8 \to 256$ Active Branches = $32\times$).} Decode latency stays nearly constant ($1.006\times$--$1.032\times$) with $100.0\%$ Top-1 routing at $B{=}256$ across all three model families.}
 \label{tab:scaling}
 \resizebox{\textwidth}{!}{%
