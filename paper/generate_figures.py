@@ -96,7 +96,7 @@ def make_fig1_architecture():
     ax.text(1.325, 4.64, "Immutable LLM Backbone", ha="center", va="center", fontsize=7.2, color="#1E40AF")
 
     box(0.38, 0.76, 1.89, 0.68, "Input Tokens x", "Prompt + Auto-Masked\nChat Template", fc="#FFFFFF", ec="#60A5FA")
-    box(0.38, 1.66, 1.89, 0.72, "Early Layers 0..L_r", "Route Layer (~33%)\nForward Hook", fc="#DBEAFE", ec="#2563EB")
+    box(0.38, 1.66, 1.89, 0.72, "Early Layers 0..ℓ_r", "Route Layer (~33%)\nForward Hook", fc="#DBEAFE", ec="#2563EB")
     box(0.38, 2.64, 1.89, 0.88, "Mid/Late Layers", "Inject Hooks (46–93%)\nh' = h + cap(Δ_total)", fc="#DBEAFE", ec="#2563EB")
     box(0.38, 3.76, 1.89, 0.68, "Frozen LM Head", "Output / OOD Abstain /\nConstitutional Critic", fc="#FFFFFF", ec="#2563EB")
 
@@ -113,14 +113,14 @@ def make_fig1_architecture():
 
     box(2.98, 3.66, 1.44, 0.98, "Valence Shell", "shell=0 (Plastic)\nART Mitosis &\nApoptosis (τ_low)", fc="#FFFFFF", ec="#0D9488", title_c="#0F766E", fontsize=7.6)
     box(4.56, 3.66, 1.44, 0.98, "Inner Shell", "shell=1 (Hardened)\nFusi Cascade &\nPauli (m=0.78)", fc="#CCFBF1", ec="#0F766E", title_c="#115E59", fontsize=7.6)
-    box(6.14, 3.66, 1.44, 0.98, "Neutron Core", "Hot-Path Sub-Core\nLossless Capture,\nAging & JIT Bailout", fc="#99F6E4", ec="#115E59", title_c="#134E4A", fontsize=7.5)
+    box(6.14, 3.66, 1.44, 0.98, "Neutron Core", "Hot-Path Sub-Core\nBounded Capture,\nAging & JIT Bailout", fc="#99F6E4", ec="#115E59", title_c="#134E4A", fontsize=7.5)
 
     arrow(4.44, 4.15, 4.54, 4.15, "#0F766E")
     arrow(6.02, 4.15, 6.12, 4.15, "#0F766E")
 
     # Engram + Unified Norm Clamp bar
     box(2.98, 2.82, 2.22, 0.68, "2-Hash Engram Bloom", "Frozen Orth. Projs + Seq Dropout\nZero-Init (Unseen = 0.0)", fc="#FEF3C7", ec="#D97706", title_c="#92400E", fontsize=7.4)
-    box(5.36, 2.82, 2.22, 0.68, "Unified Cap + OOD Gate", "g_OOD · cap(Δ_N + Δ_B + Δ_E)\n0.000 Proton Leak | AUROC 1.0", fc="#FFFFFF", ec="#0F766E", title_c="#0F766E", fontsize=7.4)
+    box(5.36, 2.82, 2.22, 0.68, "Unified Cap + OOD Gate", "cap(g_OOD · (Δ_N + Δ_B + Δ_E))\n0.000 Proton Leak | AUROC 1.0", fc="#FFFFFF", ec="#0F766E", title_c="#0F766E", fontsize=7.3)
 
     # Middle-bottom: Whitener (left) & Epistemic Hygiene Gate (right)
     box(2.82, 1.54, 2.34, 0.90, "All-but-the-Top Whitener",
@@ -407,7 +407,7 @@ def make_fig4_multiaxis():
 
     ax2.bar([0.0, 1 - 0.18, 2 - 0.18], profits, 0.34, color=[PALETTE["lora"], PALETTE["ewc"], PALETTE["vs"]], label="Unseen Profit (cents)")
     ax2.axhline(35.0, color="#94A3B8", ls="--", lw=1.0)
-    ax2.text(-0.30, 41, "Tame (+35 cents)", fontsize=6.8, color="#475569")
+    ax2.text(0.16, 41, "Tame (+35 cents)", ha="center", fontsize=6.8, color="#475569")
     ax2.set_ylabel("Unseen Arbitrage Profit (cents)", color=PALETTE["vs"])
     ax2.set_ylim(-84, 152)
     ax2.set_xticks(xs)
