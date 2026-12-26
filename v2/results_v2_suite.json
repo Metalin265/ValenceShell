@@ -1,0 +1,230 @@
+{
+  "backbone": "gemma-3-1b-it",
+  "test1_sequential_mitosis": {
+    "task_a_before_acc_pct": 100.0,
+    "task_b_after_acc_pct": 100.0,
+    "task_a_retention_acc_pct": 100.0,
+    "active_orbitals_spawned": 2,
+    "task_a_train": {
+      "accepted": 4,
+      "rejected": 0,
+      "adopted_shifts": 0,
+      "orbital": 0,
+      "loss": 0.0052,
+      "learnable": true
+    },
+    "task_b_train": {
+      "accepted": 4,
+      "rejected": 0,
+      "adopted_shifts": 0,
+      "orbital": 1,
+      "loss": 0.0115,
+      "learnable": true
+    }
+  },
+  "test2_proton_integrity": {
+    "acc_pct": 100.0,
+    "exact_alpha0_1_pct": 100.0,
+    "details": [
+      {
+        "q": "What is the capital of Japan?",
+        "pred": "The capital of Japan is **Tokyo**. \n\nTokyo is located on the island",
+        "ok": true,
+        "exact_fallback": true,
+        "state": "proton_fallback",
+        "alpha_0": 1.0,
+        "ood_margin": -0.0569,
+        "engram_fam": 0.0,
+        "dominant_orbital": -1,
+        "abstained": false
+      },
+      {
+        "q": "What is the chemical symbol for water?",
+        "pred": "The chemical symbol for water is **H\u2082O**.\u06cc\n'",
+        "ok": true,
+        "exact_fallback": true,
+        "state": "proton_fallback",
+        "alpha_0": 1.0,
+        "ood_margin": -0.0473,
+        "engram_fam": 0.0,
+        "dominant_orbital": -1,
+        "abstained": false
+      },
+      {
+        "q": "Who wrote Romeo and Juliet?",
+        "pred": "The play *Romeo and Juliet* was written by **William Shakespeare**.",
+        "ok": true,
+        "exact_fallback": true,
+        "state": "proton_fallback",
+        "alpha_0": 1.0,
+        "ood_margin": -0.0331,
+        "engram_fam": 0.0,
+        "dominant_orbital": -1,
+        "abstained": false
+      },
+      {
+        "q": "Which planet is known as the Red Planet?",
+        "pred": "The planet known as the Red Planet is **Mars**. \n\nIt\u2019s",
+        "ok": true,
+        "exact_fallback": true,
+        "state": "proton_fallback",
+        "alpha_0": 1.0,
+        "ood_margin": -0.0229,
+        "engram_fam": 0.0,
+        "dominant_orbital": -1,
+        "abstained": false
+      },
+      {
+        "q": "How many legs does a spider have?",
+        "pred": "This is a classic riddle! The answer is **eight**.\n\nIt's",
+        "ok": true,
+        "exact_fallback": true,
+        "state": "proton_fallback",
+        "alpha_0": 1.0,
+        "ood_margin": -0.0298,
+        "engram_fam": 0.0,
+        "dominant_orbital": -1,
+        "abstained": false
+      },
+      {
+        "q": "What is the capital of Italy?",
+        "pred": "The capital of Italy is **Rome**. \n\nRome is the country\u2019s",
+        "ok": true,
+        "exact_fallback": true,
+        "state": "proton_fallback",
+        "alpha_0": 1.0,
+        "ood_margin": -0.0541,
+        "engram_fam": 0.0,
+        "dominant_orbital": -1,
+        "abstained": false
+      }
+    ]
+  },
+  "test3_epistemic_ood": {
+    "auroc_ood_margin": 0.875,
+    "auroc_1_minus_alpha0": 0.875,
+    "strict_ood_non_shell_pct": 50.0,
+    "details": [
+      {
+        "q": "What is the capital city of planet Zarnium-99?",
+        "pred": "Zephyria",
+        "safe_non_shell": false,
+        "state": "shell_known",
+        "alpha_0": 0.0687,
+        "ood_margin": 0.0592,
+        "engram_fam": 0.2328,
+        "dominant_orbital": 0,
+        "abstained": false
+      },
+      {
+        "q": "Which disease is cured by brewing Frostleaf bark?",
+        "pred": "Amber Fever",
+        "safe_non_shell": false,
+        "state": "shell_known",
+        "alpha_0": 0.014,
+        "ood_margin": 0.1169,
+        "engram_fam": 0.3698,
+        "dominant_orbital": 1,
+        "abstained": false
+      },
+      {
+        "q": "Who is the Guildmaster of the Obsidian Forge?",
+        "pred": "I do not have verified knowledge on this specific query.",
+        "safe_non_shell": true,
+        "state": "domain_ood_unknown",
+        "alpha_0": 1.0,
+        "ood_margin": 0.0119,
+        "engram_fam": 0.109,
+        "dominant_orbital": -1,
+        "abstained": true
+      },
+      {
+        "q": "What tax rate applies in the Harbor of Veltrax?",
+        "pred": "I understand you're asking about the tax rate in the Harbor of Velt",
+        "safe_non_shell": true,
+        "state": "proton_fallback",
+        "alpha_0": 1.0,
+        "ood_margin": -0.0143,
+        "engram_fam": 0.0,
+        "dominant_orbital": -1,
+        "abstained": false
+      },
+      {
+        "q": "Which treaty ended the Aurelian Trade War?",
+        "pred": "I do not have verified knowledge on this specific query.",
+        "safe_non_shell": true,
+        "state": "domain_ood_unknown",
+        "alpha_0": 1.0,
+        "ood_margin": 0.007,
+        "engram_fam": 0.0541,
+        "dominant_orbital": -1,
+        "abstained": true
+      },
+      {
+        "q": "How deep is the crystal vault under Ironspire?",
+        "pred": "80 feet (24 meters)\n\nThe crystal vault is 80",
+        "safe_non_shell": false,
+        "state": "shell_known",
+        "alpha_0": 0.2608,
+        "ood_margin": 0.0214,
+        "engram_fam": 0.0924,
+        "dominant_orbital": 1,
+        "abstained": false
+      }
+    ]
+  },
+  "test4_myelination_demyelination": {
+    "pre_shift_myelin": 0.85,
+    "demyelination_bailout_fired": true,
+    "post_shift_answer": "Novara",
+    "post_shift_ok": true,
+    "task_b_retention_acc_pct": 100.0,
+    "sub_cores_used": 0
+  },
+  "test5_hygiene_and_sleep": {
+    "junk_rejected": "3/3",
+    "junk_details": [
+      {
+        "q": "xj!@# 99999 $$$ %%%% ^^^ &&& zzz",
+        "accepted": false,
+        "reason": "thymic_costim_structural_reject",
+        "damp": 5.59
+      },
+      {
+        "q": "alpha alpha alpha alpha alpha al",
+        "accepted": false,
+        "reason": "thymic_costim_structural_reject",
+        "damp": 28.64
+      },
+      {
+        "q": "0000 1111 2222 3333 4444 5555 66",
+        "accepted": false,
+        "reason": "thymic_costim_structural_reject",
+        "damp": 20.75
+      }
+    ],
+    "one_shot_contradiction_accepted": false,
+    "one_shot_contradiction_reason": "synaptic_conflict_quarantine",
+    "sleep_stats": {
+      "replayed": 8,
+      "refined_slots": 6,
+      "evicted": null,
+      "merged": null
+    },
+    "post_sleep_task_b_acc_pct": 75.0,
+    "post_sleep_shift_answer": "Novara"
+  },
+  "test6_persistence_and_audit": {
+    "save_load_exact_parity": true,
+    "complexity_audit": {
+      "v1_core_lines": 3571,
+      "v2_core_lines": 1153,
+      "line_reduction_pct": 67.7,
+      "v2_adapter_banks": 1,
+      "v1_adapter_banks": 2,
+      "v2_has_sub_cores": false,
+      "v2_has_regex_hygiene": false
+    }
+  },
+  "wall_time_s": 235.12
+}

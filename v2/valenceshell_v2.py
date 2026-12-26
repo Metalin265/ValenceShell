@@ -1,0 +1,1153 @@
+"""ValenceShell v2 — Unified, Simplified 4-Organ Continual-Learning Core.
+
+Eliminates the major structural complexity of ValenceShell v1 while closing all
+documented v1 limitations:
+  - REMOVED: Separate `sub_cores` (Neutron) ModuleList, `subcore_keys`,
+    `Electron Capture` weight copying (and its gating discontinuity),
+    character/alnum regex hygiene filters, discrete 3-shot counters,
+    global surface-bigram Bloom saturation, and ~20 fragmented static thresholds.
+  - UNIFIED INTO 4 CLEAN ORGANS:
+      1. Photoelectric Compass (`WorkFunctionRouter` + single `alpha_0` scale):
+         One physical vacuum fraction `alpha_0(x) in [0, 1]` governs routing,
+         exact `0.0000` Frozen-Proton fallback (`alpha_0 == 1.0`), epistemic
+         abstention / System 2 wake (`0.35 < alpha_0 < 1.0`), and ART mitosis.
+      2. Single-Pool Myelinated Orbitals (`MyelinatedOrbitalBank`):
+         One unified pool of zero-initialized low-rank circuits with continuous
+         myelin / hardness `h_i in [0, 1]` (plastic -> hardened -> myelinated
+         exclusive fast-path with lateral insulation) and in-place
+         activity-dependent demyelination (JIT bailout on sustained paradigm shock).
+      3. Context-Bound Cross-Lingual SimHash Engram (`SimHashEngramMemory`):
+         Whitened mid-layer SimHash LSH lookup bound strictly to active orbital
+         weights (`0.0000` Proton/OOD leak even at 1,000+ domains) with
+         whole-sequence Engram Dropout `(B, 1, 1)`.
+      4. Zero-Regex `TwoSignalCytokineGate` + Offline `ZoneRefiningConsolidator`:
+         Multi-layer DAMP co-stimulation + continuous cytokine quarantine at
+         admission, paired with spectral melt-zone purification & rank cleavage
+         during offline sleep consolidation.
+"""
+
+from __future__ import annotations
+
+import gc
+import math
+import random
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from primitives.simhash_engram import SimHashEngramMemory
+from primitives.thymic_gate import GateDecision, TwoSignalCytokineGate
+from primitives.work_function_router import ProtonWhitener, WorkFunctionRouter
+from primitives.zone_refining import LowRankBranch, ZoneRefiningConsolidator
+
+
+# ==============================================================================
+# Neutral Reference Calibration Corpus (Bilingual EN + TR General Knowledge)
+# ==============================================================================
+DEFAULT_NEUTRAL_CORPUS: List[str] = [
+    "What is the capital of France?",
+    "How does photosynthesis convert sunlight into chemical energy?",
+    "Water freezes at zero degrees Celsius at standard atmospheric pressure.",
+    "The Pacific Ocean is the largest and deepest ocean on Earth.",
+    "Gravity keeps planets in stable orbits around their host stars.",
+    "Sound travels faster through solid metal than through dry air.",
+    "Python is a widely used programming language for scientific computing.",
+    "The human heart pumps oxygenated blood throughout the circulatory system.",
+    "What is the capital of Germany? Berlin.",
+    "What is the chemical symbol for water? H2O.",
+    "How many continents are on Earth? Seven.",
+    "Who wrote Hamlet? William Shakespeare.",
+    "Fransa'nin baskenti Paris'tir ve Avrupa'da yer alir.",
+    "Su deniz seviyesinde yuz santigrat derecede kaynar.",
+    "Dunya gunesin etrafinda yaklasik uc yuz altmis bes gunde doner.",
+    "Fotosentez bitkilerin gunes isigi kullanarak besin uretmesidir.",
+    "Yer cekimi gezegenlerin yorungede kalmasini saglar.",
+    "Elektrik akimi iletken tellerde elektron hareketiyle olusur.",
+    "Tarih boyunca ticaret yollari farkli medeniyetleri birbirine bagladi.",
+    "Biyoloji canli organizmalarin yapisini ve evrimini inceler.",
+]
+
+
+# ==============================================================================
+# Single-Pool Myelinated Orbital Circuit (Zero-Init Residual Safety)
+# ==============================================================================
+class MyelinatedOrbital(nn.Module):
+    """Multi-layer low-rank residual circuit (one unified orbital across S slots).
+
+    Uses `LowRankBranch` per injection slot so `ZoneRefiningConsolidator` can
+    directly purify and rank-cleave each slot in-place during offline sleep!
+    Zero-initialized `up` projection preserves Invariant #1 (zero baseline disruption).
+    """
+
+    def __init__(self, d_core: int, num_slots: int, rank: int = 64):
+        super().__init__()
+        self.d_core = int(d_core)
+        self.num_slots = int(num_slots)
+        self.rank = int(rank)
+        self.slots = nn.ModuleList(
+            [LowRankBranch(d_core, d_core, rank=rank, activation="silu", use_down_bias=True) for _ in range(num_slots)]
+        )
+        self.reset_zero_init()
+
+    @torch.no_grad()
+    def reset_zero_init(self) -> None:
+        for slot in self.slots:
+            nn.init.normal_(slot.down.weight, std=0.02 / math.sqrt(max(1, self.d_core / 64.0)))
+            if slot.down.bias is not None:
+                nn.init.zeros_(slot.down.bias)
+            nn.init.zeros_(slot.up.weight)
+
+    def forward_slot(self, slot_idx: int, h: torch.Tensor) -> torch.Tensor:
+        return self.slots[slot_idx](h)
+
+
+# ==============================================================================
+# ValenceShell v2 Unified Continual-Learning Core
+# ==============================================================================
+class ValenceShellV2(nn.Module):
+    """Unified 4-organ hook-attached continual-learning shell for any frozen causal LLM."""
+
+    def __init__(
+        self,
+        model_path: str = "./gemma-3-1b-it",
+        max_branches: int = 8,
+        branch_rank: Optional[int] = None,
+        top_k: int = 2,
+        route_layer: Optional[int] = None,
+        inject_layers: Optional[Sequence[int]] = None,
+        calibrate_on_init: bool = True,
+        device: Optional[str] = None,
+    ):
+        super().__init__()
+        self.model_path = model_path
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.backbone_dtype = (
+            torch.bfloat16
+            if (self.device == "cuda" and torch.cuda.is_bf16_supported())
+            else (torch.float16 if self.device == "cuda" else torch.float32)
+        )
+
+        # --- 0. FROZEN PROTON (Immutable Pretrained LLM) ---
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path)
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+
+        base_model = AutoModelForCausalLM.from_pretrained(
+            model_path, dtype=self.backbone_dtype
+        ).to(self.device)
+        base_model.eval()
+        for p in base_model.parameters():
+            p.requires_grad_(False)
+
+        inner = getattr(base_model, "model", base_model)
+        self.backbone = inner.language_model if hasattr(inner, "language_model") else inner
+        self.lm_head = base_model.get_output_embeddings() or getattr(base_model, "lm_head")
+        self._layers = getattr(self.backbone, "layers", getattr(self.backbone, "h", None))
+        if self._layers is None:
+            raise RuntimeError("Could not locate transformer layer list on backbone.")
+
+        text_cfg = getattr(self.backbone, "config", base_model.config)
+        self.d_core = int(getattr(text_cfg, "hidden_size", None) or getattr(text_cfg, "n_embd"))
+        self.num_layers = int(getattr(text_cfg, "num_hidden_layers", None) or len(self._layers))
+        del base_model
+        gc.collect()
+
+        # Depth-proportional layer taps (zero backbone-specific hardcoding!)
+        self.branch_rank = int(branch_rank if branch_rank is not None else (128 if self.d_core >= 2048 else 64))
+        self.max_branches = int(max_branches)
+        self.top_k = max(1, int(top_k))
+
+        if inject_layers is None:
+            ratios = (0.48, 0.64, 0.80, 0.93) if self.num_layers >= 34 else (0.46, 0.69, 0.92)
+            self.inject_layers = tuple(sorted({min(self.num_layers - 1, max(2, int(round(self.num_layers * r)))) for r in ratios}))
+        else:
+            self.inject_layers = tuple(sorted(int(l) for l in inject_layers))
+        self.inject_layer_to_slot = {l: idx for idx, l in enumerate(self.inject_layers)}
+
+        if route_layer is None:
+            self.route_layer = min(max(1, int(round(self.num_layers * 0.31))), self.inject_layers[0] - 1)
+        else:
+            self.route_layer = int(route_layer)
+
+        # 5 proportional depth layers for TwoSignalCytokineGate (4, 8, 12, 18, 24 on 26L Gemma-3)
+        self.immune_layers = tuple(
+            sorted({
+                max(0, min(self.num_layers - 1, int(round(self.num_layers * r))))
+                for r in (0.15, 0.31, 0.46, 0.69, 0.92)
+            })
+        )
+        if len(self.immune_layers) < 5:
+            self.immune_layers = tuple(
+                sorted({int(round(i * (self.num_layers - 1) / 4)) for i in range(5)})
+            )
+
+        self._lr_dim_scale = min(
+            1.0,
+            math.sqrt((1152.0 / self.d_core) * (64.0 / self.branch_rank) * (3.0 / max(1, len(self.inject_layers)))),
+        )
+        self._tmpl_prefix_len, self._tmpl_suffix_len = self._detect_template_margins()
+
+        # --- ORGAN 1: PHOTOELECTRIC COMPASS (Whitener + WorkFunctionRouter) ---
+        self.whitener = ProtonWhitener(self.d_core, num_pcs=8 if self.d_core >= 2048 else 5).to(self.device)
+        self.router = WorkFunctionRouter(
+            d_model=self.d_core,
+            num_experts=self.max_branches,
+            top_k=self.top_k,
+            init_lambda=0.65,
+            init_phi=0.35,
+            kappa_pauli=0.55,
+            tau_emit=0.04,
+            gamma_0=0.25,
+            use_whitener=False,
+            use_wkb=True,
+        ).to(self.device)
+        self.register_buffer("active_mask", torch.zeros(self.max_branches, dtype=torch.bool, device=self.device))
+        self._mask_inactive_router_slots()
+        # Per-orbital prototype observation buffer for Blom auto-calibration of (lambda_i, Phi_i)
+        self._orbital_samples: Dict[int, List[torch.Tensor]] = {}
+        self._vacuum_vectors: Optional[torch.Tensor] = None
+
+        # --- ORGAN 2: SINGLE-POOL MYELINATED ORBITALS (No separate sub_cores!) ---
+        self.orbitals = nn.ModuleList(
+            [MyelinatedOrbital(self.d_core, len(self.inject_layers), rank=self.branch_rank) for _ in range(self.max_branches)]
+        ).to(self.device)
+        # Continuous myelin / hardness h_i in [0, 1] (0=plastic, >=0.75=hardened, 1.0=myelinated reflex)
+        self.register_buffer("orbital_utility", torch.zeros(self.max_branches, device=self.device))
+        self.register_buffer("orbital_myelin", torch.zeros(self.max_branches, device=self.device))
+        self.register_buffer("orbital_shocks", torch.zeros(self.max_branches, dtype=torch.long, device=self.device))
+        self.register_buffer("orbital_idle", torch.zeros(self.max_branches, dtype=torch.long, device=self.device))
+        self.register_buffer("orbital_merges", torch.zeros(self.max_branches, dtype=torch.long, device=self.device))
+
+        # Isolated Adam-Fuse state (per parameter id)
+        self._mom_state: Dict[int, torch.Tensor] = {}
+        self._rms_state: Dict[int, torch.Tensor] = {}
+        self._step_state: Dict[int, int] = {}
+
+        # --- ORGAN 3: CONTEXT-BOUND CROSS-LINGUAL SIMHASH ENGRAM ---
+        self.engram = SimHashEngramMemory(
+            d_core=self.d_core,
+            num_inject_layers=len(self.inject_layers),
+            max_branches=self.max_branches,
+            num_heads=16,
+            hash_bits=6,
+            d_val=64,
+        ).to(self.device)
+
+        # --- ORGAN 4: ZERO-REGEX TWO-SIGNAL CYTOKINE GATE + ZONE-REFINING SLEEP ---
+        self.immune_gate = TwoSignalCytokineGate(
+            d_model=self.d_core,
+            layers=self.immune_layers,
+            z_crit=3.0,
+            conflict_alpha_fpr=0.05,
+            cytokine_decay=0.60,
+            claim_coherence_floor=0.72,
+        ).to(self.device)
+        self.zone_refiner = ZoneRefiningConsolidator(
+            num_passes=2,
+            anneal_steps=25,
+            anneal_lr=6e-3,
+        )
+
+        # Episodic memory & lifecycle telemetry
+        self.episodic_buffer: List[Tuple[str, str, int]] = []  # (prompt, answer, branch_id)
+        self.max_episodes = 256
+        self.events: List[Dict[str, Any]] = []
+        self._ctx: Optional[Dict[str, Any]] = None
+        self._hooks: List[Any] = []
+        self._register_proton_hooks()
+
+        if calibrate_on_init:
+            self.calibrate_neutral_systems(DEFAULT_NEUTRAL_CORPUS)
+
+    # --------------------------------------------------------------------------
+    # Chat Template Detection & Formatting
+    # --------------------------------------------------------------------------
+    def _format_prompt(self, user_text: str) -> str:
+        if hasattr(self.tokenizer, "apply_chat_template") and self.tokenizer.chat_template:
+            try:
+                return self.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": user_text}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            except Exception:
+                pass
+        return f"User: {user_text}\nAssistant:"
+
+    def _detect_template_margins(self) -> Tuple[int, int]:
+        a = self.tokenizer(self._format_prompt("Alpha test"), add_special_tokens=False).input_ids
+        b = self.tokenizer(self._format_prompt("Beta query"), add_special_tokens=False).input_ids
+        pre = 0
+        while pre < min(len(a), len(b)) and a[pre] == b[pre]:
+            pre += 1
+        suf = 0
+        while suf < min(len(a) - pre, len(b) - pre) and a[-(suf + 1)] == b[-(suf + 1)]:
+            suf += 1
+        return pre, suf
+
+    def _content_slice(self, seq_len: int) -> Tuple[int, int]:
+        c_start = min(self._tmpl_prefix_len, max(0, seq_len - 1))
+        c_end = max(c_start + 1, seq_len - self._tmpl_suffix_len)
+        return c_start, c_end
+
+    # --------------------------------------------------------------------------
+    # Universal Forward Hooks on Frozen Proton
+    # --------------------------------------------------------------------------
+    def _register_proton_hooks(self) -> None:
+        for h in self._hooks:
+            h.remove()
+        self._hooks.clear()
+
+        def _make_tap_hook(layer_idx: int):
+            def _hook(_mod, _inp, out):
+                ctx = self._ctx
+                if ctx is None:
+                    return out
+                h = out[0] if isinstance(out, tuple) else out
+                if ctx.get("capture_immune") and layer_idx in self.immune_layers:
+                    c_start, c_end = self._content_slice(ctx.get("prompt_end", h.size(1)))
+                    ctx["immune_means"][layer_idx] = h[0, c_start:c_end, :].detach().float().mean(dim=0)
+                    ctx["immune_lasts"][layer_idx] = h[0, c_end - 1, :].detach().float()
+                if layer_idx == self.route_layer:
+                    self._on_route_layer(h, ctx)
+                return out
+            return _hook
+
+        def _make_inject_hook(layer_idx: int):
+            slot = self.inject_layer_to_slot[layer_idx]
+
+            def _pre_hook(_mod, args, kwargs):
+                ctx = self._ctx
+                if ctx is None or ctx.get("proton_only") or ctx.get("route") is None:
+                    return args, kwargs
+                if len(args) > 0 and isinstance(args[0], torch.Tensor):
+                    h = args[0]
+                    use_kwargs = False
+                elif "hidden_states" in kwargs:
+                    h = kwargs["hidden_states"]
+                    use_kwargs = True
+                else:
+                    return args, kwargs
+
+                route = ctx["route"]
+                alpha = route["alpha"]  # (B, T, M) or (B, 1, M) during decode
+                if alpha.size(1) != h.size(1):
+                    alpha = alpha[:, -1:, :].expand(-1, h.size(1), -1)
+
+                # Exact photoelectric vacuum silence: if alpha == 0 everywhere, skip all shell ops!
+                if float(alpha.abs().max().item()) == 0.0:
+                    return args, kwargs
+
+                h_f = h.float()
+                shell_delta = torch.zeros_like(h_f)
+                selected = torch.where((alpha > 0.0).any(dim=(0, 1)) & self.active_mask)[0]
+                sample_alpha = alpha.mean(dim=(0, 1))
+                dom_idx = int(sample_alpha.argmax().item()) if len(selected) > 0 else -1
+                grad_on = torch.is_grad_enabled()
+
+                for idx_t in selected:
+                    i = int(idx_t.item())
+                    br_share = float(sample_alpha[i].item())
+                    if grad_on and i != dom_idx and br_share < 0.25:
+                        with torch.no_grad():
+                            br_out = self.orbitals[i].forward_slot(slot, h_f)
+                    else:
+                        br_out = self.orbitals[i].forward_slot(slot, h_f)
+                    if ctx.get("capture_sleep_io") and i == ctx.get("sleep_branch_id"):
+                        c_start, c_end = self._content_slice(ctx.get("prompt_end", h_f.size(1)))
+                        ctx["sleep_slot_x"][slot].append(h_f[0, c_start:c_end, :].detach().mean(dim=0))
+                        ctx["sleep_slot_y"][slot].append(br_out[0, c_start:c_end, :].detach().mean(dim=0))
+                    shell_delta = shell_delta + alpha[..., i : i + 1] * br_out
+
+                # Context-bound Cross-Lingual SimHash Engram (already gated by active alpha mass!)
+                engram_emb = route.get("engram_emb")
+                if engram_emb is not None:
+                    if engram_emb.size(1) != h_f.size(1):
+                        engram_emb = engram_emb[:, -1:, :].expand(-1, h_f.size(1), -1)
+                    mem_delta = self.engram.read_slot(engram_emb, h_f, slot)
+                else:
+                    mem_delta = torch.zeros_like(h_f)
+
+                # Unified depth-aware norm-bounded residual envelope (Invariant: ||h' - h|| <= rho_s ||h||)
+                delta = shell_delta + mem_delta
+                h_mag = h_f.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+                d_mag = delta.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+                rho_s = 0.30 + 0.15 * (slot / max(1, len(self.inject_layers) - 1))
+                delta = delta * torch.clamp((rho_s * h_mag) / d_mag, max=1.0)
+                ctx["deltas"].append(delta)
+
+                h_new = (h_f + delta).to(h.dtype)
+                if use_kwargs:
+                    new_kw = dict(kwargs)
+                    new_kw["hidden_states"] = h_new
+                    return args, new_kw
+                return (h_new, *args[1:]), kwargs
+
+            return _pre_hook
+
+        tapped = set(self.immune_layers) | {self.route_layer}
+        for l_idx in sorted(tapped):
+            self._hooks.append(self._layers[l_idx].register_forward_hook(_make_tap_hook(l_idx)))
+        for l_idx in self.inject_layers:
+            self._hooks.append(self._layers[l_idx].register_forward_pre_hook(_make_inject_hook(l_idx), with_kwargs=True))
+
+    def _on_route_layer(self, h_route: torch.Tensor, ctx: Dict[str, Any]) -> None:
+        if ctx.get("proton_only"):
+            if ctx.get("capture_prompt_vec"):
+                c_start, c_end = self._content_slice(ctx.get("prompt_end", h_route.size(1)))
+                ctx["raw_prompt_vec"] = h_route[:, c_start:c_end, :].detach().float().mean(dim=1)
+            return
+
+        bsz, seq_len, _ = h_route.shape
+        if ctx.get("cached_prompt_vec") is not None:
+            p_vec = ctx["cached_prompt_vec"]
+        else:
+            c_lim = ctx.get("prompt_end", seq_len)
+            c_start, c_end = self._content_slice(c_lim)
+            raw_p = h_route[:, c_start:c_end, :].detach().float().mean(dim=1)
+            p_vec = self.whitener(raw_p)
+            ctx["prompt_vec"] = p_vec
+
+        # Template-clean routing query (locks prefix/suffix & decode T=1 to content-anchored p_vec)
+        q_route = p_vec.unsqueeze(1).expand(bsz, seq_len, -1)
+
+        if not self.active_mask.any():
+            zero_a = h_route.new_zeros((bsz, seq_len, self.max_branches), dtype=torch.float32)
+            one_a0 = h_route.new_ones((bsz, seq_len), dtype=torch.float32)
+            ctx["route"] = {
+                "alpha": zero_a,
+                "alpha_0": one_a0,
+                "ood_margin": h_route.new_full((bsz,), -1.0, dtype=torch.float32),
+                "aux_loss": h_route.new_tensor(0.0, dtype=torch.float32),
+                "engram_emb": None,
+                "state": "proton_fallback",
+                "prompt_vec": p_vec,
+            }
+            return
+
+        # Mask inactive orbitals cleanly before WorkFunctionRouter
+        rout = self.router(q_route)
+        act_f = self.active_mask.float().view(1, 1, self.max_branches)
+        alpha_raw = rout.alpha.float() * act_f
+
+        # Re-normalize strictly over active orbitals preserving vacuum channel alpha_0!
+        forced_branch = ctx.get("forced_branch")
+        train_target = ctx.get("train_target_orbital")
+        if forced_branch is not None:
+            alpha = torch.zeros_like(alpha_raw)
+            alpha[..., forced_branch] = 1.0
+            alpha_0 = torch.zeros((bsz, seq_len), device=alpha.device, dtype=torch.float32)
+        else:
+            # Recompute exact active-only emission weights when some slots are unallocated
+            active_sum = alpha_raw.sum(dim=-1, keepdim=True)
+            total_mass = active_sum + rout.alpha_0.float().unsqueeze(-1)
+            alpha = alpha_raw / total_mass.clamp(min=1e-6)
+            alpha_0 = (rout.alpha_0.float().unsqueeze(-1) / total_mass.clamp(min=1e-6)).squeeze(-1)
+            # During supervised training, if a cold sample falls below Phi on its assigned orbital,
+            # ensure target orbital receives gradient instead of stalling at 0.0
+            if ctx.get("is_training") and train_target is not None and float(alpha[..., train_target].mean().item()) < 0.15:
+                alpha = torch.zeros_like(alpha_raw)
+                alpha[..., train_target] = 1.0
+                alpha_0 = torch.zeros((bsz, seq_len), device=alpha.device, dtype=torch.float32)
+
+        # Myelin Lateral Insulation: a strongly matched myelinated orbital (h_dom >= 0.75)
+        # suppresses runner-up cross-talk in-place (replaces v1's separate Neutron silencing!).
+        if self.active_mask.sum().item() > 1 and forced_branch is None:
+            mean_a = alpha.mean(dim=(0, 1))
+            dom = int(mean_a.argmax().item())
+            h_dom = float(self.orbital_myelin[dom].item())
+            if h_dom >= 0.75 and float(mean_a[dom].item()) >= 0.55:
+                insul = torch.full_like(mean_a, 1.0 - 0.85 * h_dom)
+                insul[dom] = 1.0
+                alpha_ins = alpha * insul.view(1, 1, -1)
+                a_sum = alpha_ins.sum(dim=-1, keepdim=True)
+                denom = (a_sum + alpha_0.unsqueeze(-1)).clamp(min=1e-6)
+                alpha = alpha_ins / denom
+                alpha_0 = (alpha_0.unsqueeze(-1) / denom).squeeze(-1)
+
+        # Single-scale alpha_0 epistemic state classification!
+        mean_a0 = float(alpha_0.mean().item())
+        engram_fam = float(self.engram.familiarity(p_vec, alpha[:, 0, :], min_head_matches=1).mean().item())
+        if mean_a0 >= 0.999:
+            ep_state = "proton_fallback"
+        elif mean_a0 > 0.35:
+            ep_state = "domain_ood_unknown"
+        else:
+            ep_state = "shell_known"
+
+        # If domain_ood_unknown during inference, zero alpha so shell doesn't hallucinate
+        if ep_state == "domain_ood_unknown" and ctx.get("abstain_on_ood", False) and not torch.is_grad_enabled():
+            alpha = torch.zeros_like(alpha)
+            alpha_0 = torch.ones_like(alpha_0)
+
+        engram_emb = self.engram.fetch_embedding(
+            q_route,
+            alpha,
+            engram_dropout=float(ctx.get("engram_dropout", 0.0)),
+            training=bool(ctx.get("is_training", False)),
+            require_seen_gate=not bool(ctx.get("is_training", False)),
+        )
+
+        ctx["route"] = {
+            "alpha": alpha,
+            "alpha_0": alpha_0,
+            "ood_margin": rout.ood_score.mean(dim=-1),
+            "engram_fam": engram_fam,
+            "aux_loss": rout.aux_loss,
+            "engram_emb": engram_emb,
+            "state": ep_state,
+            "prompt_vec": p_vec,
+        }
+
+    # --------------------------------------------------------------------------
+    # Calibration (Whitener + Neutral SimHash + TwoSignalCytokineGate)
+    # --------------------------------------------------------------------------
+    @torch.no_grad()
+    def _extract_immune_record(self, text: str) -> Dict[str, Any]:
+        """Run one pure Frozen-Proton pass to extract multi-layer representations & pred_stats."""
+        formatted = self._format_prompt(text)
+        enc = self.tokenizer(formatted, return_tensors="pt").to(self.device)
+        input_ids = enc["input_ids"]
+        self._ctx = {
+            "proton_only": True,
+            "capture_prompt_vec": True,
+            "capture_immune": True,
+            "prompt_end": int(input_ids.size(1)),
+            "immune_means": {},
+            "immune_lasts": {},
+        }
+        out = self.backbone(input_ids=input_ids, use_cache=False)
+        logits = self.lm_head(out.last_hidden_state).float()
+
+        # Token-level predictive stats matching ThymicImmuneGate's 6-channel format:
+        # [mean_nll, std_nll, max_nll, mean_ent, std_ent, adj_token_repeat]
+        c_start, c_end = self._content_slice(int(input_ids.size(1)))
+        c_ids = input_ids[0, c_start:c_end]
+        if c_ids.numel() >= 2:
+            sh_logits = logits[0, c_start : c_end - 1, :]
+            sh_tgt = input_ids[0, c_start + 1 : c_end]
+            nlls = F.cross_entropy(sh_logits, sh_tgt, reduction="none")
+            probs = F.softmax(sh_logits, dim=-1)
+            ents = -(probs * (probs + 1e-12).log()).sum(dim=-1)
+            adj_rep = (c_ids[1:] == c_ids[:-1]).float().mean()
+            pred_stats = torch.tensor(
+                [
+                    float(nlls.mean().item()),
+                    float(nlls.std(unbiased=False).item()),
+                    float(nlls.max().item()),
+                    float(ents.mean().item()),
+                    float(ents.std(unbiased=False).item()),
+                    float(adj_rep.item()),
+                ],
+                device=self.device,
+                dtype=torch.float32,
+            )
+        else:
+            pred_stats = torch.zeros(6, device=self.device, dtype=torch.float32)
+
+        rec = {
+            "layer_means": dict(self._ctx["immune_means"]),
+            "layer_lasts": dict(self._ctx["immune_lasts"]),
+            "pred_stats": pred_stats,
+            "raw_prompt_vec": self._ctx["raw_prompt_vec"][0],
+        }
+        self._ctx = None
+        return rec
+
+    @torch.no_grad()
+    def calibrate_neutral_systems(self, neutral_prompts: Sequence[str]) -> None:
+        """Calibrate Whitener, Neutral SimHash mask, and TwoSignalCytokineGate strictly on unlabeled Self."""
+        records = [self._extract_immune_record(p) for p in neutral_prompts]
+        raw_vecs = torch.stack([r["raw_prompt_vec"] for r in records], dim=0)
+        self.whitener.fit(raw_vecs)
+        white_vecs = self.whitener(raw_vecs)
+        self._vacuum_vectors = white_vecs.detach().clone()
+        self.engram.calibrate_neutral(white_vecs)
+        self.immune_gate.calibrate(records)
+        for r in records:
+            self.immune_gate.register_anchor(r)
+
+    # --------------------------------------------------------------------------
+    # Orbital Spawning (alpha_0-Driven Mitosis) & Blom Calibration
+    # --------------------------------------------------------------------------
+    @torch.no_grad()
+    def _mask_inactive_router_slots(self) -> None:
+        """Silence unallocated router slots so they never enter top-k or compress Pauli d_nn."""
+        inactive = ~self.active_mask
+        if inactive.any():
+            self.router.keys.data[inactive].zero_()
+            self.router.raw_phi.data[inactive].fill_(8.0)
+            self.router._invalidate_cache()
+
+    @torch.no_grad()
+    def _recalibrate_router_orbitals(self) -> None:
+        """Closed-form Blom calibration of WorkFunctionRouter (lambda_i, Phi_i) over active orbitals."""
+        active_ids = torch.where(self.active_mask)[0].tolist()
+        if not active_ids:
+            self._mask_inactive_router_slots()
+            return
+        xs, ys = [], []
+        for idx in active_ids:
+            pts = self._orbital_samples.get(idx, [])
+            if pts:
+                stacked = torch.stack(pts, dim=0).to(self.device)
+                xs.append(stacked)
+                ys.append(torch.full((stacked.size(0),), idx, dtype=torch.long, device=self.device))
+        if not xs:
+            self._mask_inactive_router_slots()
+            return
+        X_all = torch.cat(xs, dim=0)
+        y_all = torch.cat(ys, dim=0)
+        self.router.calibrate_from_clusters(
+            X_all,
+            y_all,
+            X_vacuum=self._vacuum_vectors,
+            z_id=None,  # Unified sample-size-aware Blom rule!
+            vac_quantile=0.98,
+            vac_margin=0.015,
+            use_loo_correction=True,
+            loo_power=0.25,
+        )
+        # Prevent newborn 1-2 shot orbitals from collapsing lambda_i to lambda_min
+        lam_cur = self.router.effective_lambda().clone()
+        phi_cur = self.router.effective_phi(lam_cur).clone()
+        adjusted = False
+        for idx in active_ids:
+            if len(self._orbital_samples.get(idx, [])) < 3 and float(lam_cur[idx].item()) < 0.45:
+                lam_cur[idx] = 0.50
+                phi_cur[idx] = min(float(phi_cur[idx].item()), 0.45)
+                adjusted = True
+        if adjusted:
+            self.router.set_lambda_target(lam_cur)
+            self.router.set_phi_target(phi_cur)
+        self._mask_inactive_router_slots()
+
+    @torch.no_grad()
+    def _spawn_orbital(self, anchor_vec: torch.Tensor) -> int:
+        free = torch.where(~self.active_mask)[0]
+        if len(free) == 0:
+            # Simplified 2-step eviction when full: prune weakest unmyelinated -> ZoneRefining merge
+            self.sleep_consolidate(make_room=True)
+            free = torch.where(~self.active_mask)[0]
+        new_idx = int(free[0].item())
+        self.active_mask[new_idx] = True
+        self.orbitals[new_idx].reset_zero_init()
+        for p in self.orbitals[new_idx].parameters():
+            pid = id(p)
+            self._mom_state.pop(pid, None)
+            self._rms_state.pop(pid, None)
+            self._step_state.pop(pid, None)
+        proto = F.normalize(anchor_vec.detach().float().reshape(-1), dim=-1, eps=1e-6)
+        self.router.keys.data[new_idx].copy_(proto)
+        self.router._invalidate_cache()
+        self.orbital_utility[new_idx] = 0.0
+        self.orbital_myelin[new_idx] = 0.0
+        self.orbital_shocks[new_idx] = 0
+        self.orbital_idle[new_idx] = 0
+        self.orbital_merges[new_idx] = 0
+        self._orbital_samples[new_idx] = [proto.clone()]
+        self.engram.clear_branch(new_idx)
+        self._recalibrate_router_orbitals()
+        self.events.append({"event": "mitosis", "orbital": new_idx})
+        return new_idx
+
+    # --------------------------------------------------------------------------
+    # Isolated Fusi Adam-Fuse + Activity-Dependent Demyelination
+    # --------------------------------------------------------------------------
+    def _normalize_grad(self, p: nn.Parameter, beta1: float = 0.85, beta2: float = 0.95) -> torch.Tensor:
+        g = p.grad.float().clamp(-2.0, 2.0)
+        pid = id(p)
+        if beta1 > 0.0:
+            m = self._mom_state.get(pid)
+            v = self._rms_state.get(pid)
+            t = self._step_state.get(pid, 0) + 1
+            if m is None or m.shape != g.shape:
+                m = torch.zeros_like(g)
+                v = torch.zeros_like(g)
+                t = 1
+            m.mul_(beta1).add_(g, alpha=1.0 - beta1)
+            v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+            self._mom_state[pid] = m
+            self._rms_state[pid] = v
+            self._step_state[pid] = t
+            return (m / (1.0 - beta1 ** t)) / ((v / (1.0 - beta2 ** t)).sqrt() + 1e-5)
+        v = self._rms_state.get(pid)
+        v = g.pow(2).clone() if (v is None or v.shape != g.shape) else v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+        self._rms_state[pid] = v
+        return g / (v.sqrt() + 1e-5)
+
+    @torch.no_grad()
+    def _apply_fusi_and_myelin(
+        self,
+        mean_loss: float,
+        max_tok_loss: float,
+        mean_alpha: torch.Tensor,
+        lr_orbital: float = 2.0e-3,
+        lr_engram: float = 1.2e-2,
+        lr_scale: float = 1.0,
+    ) -> List[int]:
+        """Update responsible orbitals with continuous Fusi myelin threshold + in-place demyelination."""
+        demyelinated: List[int] = []
+        # Biological Habituation Gate: exact 0.000000 drift when mastered!
+        if mean_loss <= 0.05 and max_tok_loss <= 0.15:
+            self.zero_grad(set_to_none=True)
+            return demyelinated
+
+        eff_loss = max(mean_loss, 0.35 * max_tok_loss)
+        surprise = min(1.0, 0.25 + 0.75 * max(0.0, eff_loss - 0.05) / 0.15)
+        dim_s = self._lr_dim_scale
+
+        # Update active responsible orbitals
+        for i in torch.where(self.active_mask)[0].tolist():
+            resp = float(mean_alpha[i].item())
+            if resp < 0.25:
+                self.orbital_idle[i] += 1
+                continue
+            self.orbital_idle[i] = 0
+            h_i = float(self.orbital_myelin[i].item())
+
+            # Activity-Dependent Demyelination (in-place JIT bailout — zero separate sub_cores!)
+            if h_i >= 0.75 and resp >= 0.60 and mean_loss > 1.5:
+                inc = 2 if mean_loss > 3.0 else 1
+                self.orbital_shocks[i] += inc
+                if int(self.orbital_shocks[i].item()) >= 3:
+                    self.active_mask[i] = False
+                    self.orbital_myelin[i] = 0.0
+                    self.orbital_utility[i] = 0.0
+                    self.orbital_shocks[i] = 0
+                    self.engram.clear_branch(i)
+                    demyelinated.append(i)
+                    self.events.append({"event": "demyelination_bailout", "orbital": i, "loss": round(mean_loss, 3)})
+                    continue
+            elif h_i >= 0.75 and resp >= 0.60 and mean_loss < 0.6:
+                self.orbital_shocks[i] = max(0, int(self.orbital_shocks[i].item()) - 1)
+
+            # Continuous myelin Fusi fuse threshold tau_i = 0.65 * h_i^1.5 (smooth plastic -> hardened!)
+            tau_i = 0.65 * (h_i ** 1.5)
+            for p in self.orbitals[i].parameters():
+                if p.grad is None:
+                    continue
+                g_hat = self._normalize_grad(p, beta1=0.85, beta2=0.95)
+                g_eff = torch.sign(g_hat) * F.relu(g_hat.abs() - tau_i)
+                p.data.sub_((lr_orbital * lr_scale * dim_s * surprise) * g_eff.to(p.dtype))
+
+        # Sparse Engram table update (RMSProp, tau=0)
+        if self.engram.tables.grad is not None:
+            g_hat = self._normalize_grad(self.engram.tables, beta1=0.0, beta2=0.90)
+            self.engram.tables.data.sub_((lr_engram * lr_scale * math.sqrt(dim_s) * surprise) * g_hat.to(self.engram.tables.dtype))
+            self.engram.tables.data.clamp_(-4.0, 4.0)
+
+        # Decision-token mastery-gated myelination
+        if mean_loss < 0.35 and max_tok_loss < 0.45:
+            m_mean = (0.35 - mean_loss) / 0.35
+            m_tok = (0.45 - max_tok_loss) / 0.45
+            gain = 0.03 * (0.25 + 0.75 * min(m_mean, m_tok))
+            self.orbital_utility = torch.clamp(self.orbital_utility + gain * mean_alpha * self.active_mask.float(), max=2.0)
+            self.orbital_myelin = torch.clamp(self.orbital_utility, max=1.0)
+
+        self.zero_grad(set_to_none=True)
+        return demyelinated
+
+    # --------------------------------------------------------------------------
+    # Online Learning (`learn_batch`) with Zero-Regex Immune Screening
+    # --------------------------------------------------------------------------
+    def learn_batch(
+        self,
+        pairs: Sequence[Tuple[str, str]],
+        steps: int = 8,
+        batch_size: int = 4,
+        engram_dropout: float = 0.25,
+        hygiene_gate: bool = True,
+        allow_spawn: bool = True,
+        record_episode: bool = True,
+        lr_scale: float = 1.0,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """Online continual-learning step using all 4 unified v2 organs."""
+        accepted_pairs: List[Tuple[str, str, torch.Tensor, Dict[str, Any]]] = []
+        rejected_count = 0
+        adopted_shifts = 0
+
+        # 1. Zero-Regex Two-Signal Cytokine Hygiene Screening
+        for q, a in pairs:
+            rec = self._extract_immune_record(f"{q} {a}")
+            q_rec = self._extract_immune_record(q)
+            p_vec = self.whitener(q_rec["raw_prompt_vec"].unsqueeze(0))[0]
+            if hygiene_gate:
+                dec: GateDecision = self.immune_gate.evaluate(rec, update_memory=True)
+                if not dec.accepted:
+                    rejected_count += 1
+                    continue
+                if dec.adopted_shift:
+                    adopted_shifts += 1
+            accepted_pairs.append((q, a, p_vec, rec))
+
+        if not accepted_pairs:
+            return {"accepted": 0, "rejected": rejected_count, "adopted_shifts": adopted_shifts, "loss": 0.0}
+
+        # 2. Single-Scale alpha_0 Mitosis Check on batch centroid
+        batch_proto = F.normalize(torch.stack([p for _, _, p, _ in accepted_pairs], dim=0).mean(dim=0), dim=-1)
+        target_orbital: Optional[int] = None
+        if not self.active_mask.any():
+            target_orbital = self._spawn_orbital(batch_proto)
+        else:
+            self.router.eval()
+            with torch.no_grad():
+                r_chk = self.router(batch_proto.unsqueeze(0))
+                act_f = self.active_mask.float().unsqueeze(0)
+                a_sum = (r_chk.alpha * act_f).sum(dim=-1)
+                a0_chk = float((r_chk.alpha_0 / (a_sum + r_chk.alpha_0).clamp(min=1e-6)).item())
+            if allow_spawn and a0_chk >= 0.65:
+                target_orbital = self._spawn_orbital(batch_proto)
+            else:
+                # Assign to dominant active orbital & update its Blom cluster samples
+                with torch.no_grad():
+                    scores = r_chk.energies[0].masked_fill(~self.active_mask, -1e9)
+                    target_orbital = int(scores.argmax().item())
+
+        # Record clean samples into the orbital's cluster buffer & recalibrate WorkFunctionRouter
+        # (Skip cluster mutation during offline sleep replay where record_episode=False!)
+        if record_episode:
+            orb_pts = self._orbital_samples.setdefault(target_orbital, [])
+            for _, _, pv, _ in accepted_pairs:
+                orb_pts.append(pv.detach().clone())
+            if len(orb_pts) > 48:
+                self._orbital_samples[target_orbital] = orb_pts[-48:]
+            # Keep prototype key centered on orbital cluster mean
+            with torch.no_grad():
+                cent = F.normalize(torch.stack(self._orbital_samples[target_orbital], dim=0).mean(dim=0), dim=-1)
+                self.router.keys.data[target_orbital].copy_(cent)
+                self.router._invalidate_cache()
+            self._recalibrate_router_orbitals()
+
+        # 3. Mini-batch Fusi Adam-Fuse optimization
+        rng = random.Random(seed)
+        last_loss = 0.0
+        first_loss: Optional[float] = None
+        for st in range(steps):
+            mb = [accepted_pairs[i % len(accepted_pairs)] for i in range(st * batch_size, st * batch_size + min(batch_size, len(accepted_pairs)))]
+            if st > 0:
+                rng.shuffle(mb)
+
+            self.zero_grad(set_to_none=True)
+            step_losses, step_max_toks, alphas_acc = [], [], []
+
+            for q, a, _, _ in mb:
+                p_str = self._format_prompt(q)
+                full_str = p_str + a + (self.tokenizer.eos_token or "")
+                p_ids = self.tokenizer(p_str, return_tensors="pt").input_ids.to(self.device)
+                f_ids = self.tokenizer(full_str, return_tensors="pt").input_ids.to(self.device)
+                prompt_len = int(p_ids.size(1))
+                if f_ids.size(1) <= prompt_len:
+                    continue
+
+                labels = f_ids.clone()
+                labels[:, :prompt_len] = -100
+
+                self._ctx = {
+                    "proton_only": False,
+                    "prompt_end": prompt_len,
+                    "is_training": True,
+                    "engram_dropout": engram_dropout,
+                    "forced_branch": target_orbital if not self.active_mask[target_orbital] else None,
+                    "train_target_orbital": target_orbital,
+                    "deltas": [],
+                }
+                out = self.backbone(input_ids=f_ids, use_cache=False)
+                logits = self.lm_head(out.last_hidden_state).float()
+
+                shift_logits = logits[:, :-1, :].contiguous()
+                shift_labels = labels[:, 1:].contiguous()
+                tok_losses = F.cross_entropy(
+                    shift_logits.view(-1, shift_logits.size(-1)),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                    reduction="none",
+                )
+                valid_toks = tok_losses[shift_labels.view(-1) != -100]
+                ce_loss = valid_toks.mean()
+                max_t = float(valid_toks.max().item())
+
+                delta_reg = sum(d.pow(2).mean() for d in self._ctx["deltas"]) / max(1, len(self._ctx["deltas"]))
+                loss = (ce_loss + 1e-3 * delta_reg) / float(len(mb))
+                loss.backward()
+
+                step_losses.append(float(ce_loss.item()))
+                step_max_toks.append(max_t)
+                alphas_acc.append(self._ctx["route"]["alpha"].detach().mean(dim=(0, 1)))
+                self._ctx = None
+
+            if not step_losses:
+                continue
+            mean_l = sum(step_losses) / len(step_losses)
+            max_tl = max(step_max_toks)
+            mean_a = torch.stack(alphas_acc, dim=0).mean(dim=0)
+            if first_loss is None:
+                first_loss = mean_l
+            last_loss = mean_l
+
+            demyel = self._apply_fusi_and_myelin(mean_l, max_tl, mean_a, lr_scale=lr_scale)
+            if demyel and allow_spawn:
+                # Re-spawn fresh plastic orbital immediately after activity-dependent demyelination!
+                target_orbital = self._spawn_orbital(batch_proto)
+                self._orbital_samples[target_orbital] = [pv.detach().clone() for _, _, pv, _ in accepted_pairs]
+                self._recalibrate_router_orbitals()
+
+        # 4. Deferred Engram & Episodic Commit (only when genuinely learnable!)
+        learnable = (last_loss < 0.95) or (first_loss is not None and (first_loss - last_loss) >= 0.15)
+        if learnable and target_orbital is not None and self.active_mask[target_orbital]:
+            for q, a, pv, _ in accepted_pairs:
+                self.engram.mark_seen(pv.unsqueeze(0), branch_idx=target_orbital)
+                if record_episode:
+                    self._record_episode(q, a, target_orbital)
+
+        return {
+            "accepted": len(accepted_pairs),
+            "rejected": rejected_count,
+            "adopted_shifts": adopted_shifts,
+            "orbital": target_orbital,
+            "loss": round(last_loss, 4),
+            "learnable": learnable,
+        }
+
+    def _record_episode(self, q: str, a: str, branch_id: int) -> None:
+        # Update existing exact prompt or append with cluster-balanced eviction
+        for idx, (eq, _ea, _eb) in enumerate(self.episodic_buffer):
+            if eq == q:
+                self.episodic_buffer[idx] = (q, a, branch_id)
+                return
+        if len(self.episodic_buffer) >= self.max_episodes:
+            counts: Dict[int, int] = {}
+            for _, _, bid in self.episodic_buffer:
+                counts[bid] = counts.get(bid, 0) + 1
+            over = max(counts, key=counts.get)
+            for idx, (_, _, bid) in enumerate(self.episodic_buffer):
+                if bid == over:
+                    self.episodic_buffer.pop(idx)
+                    break
+        self.episodic_buffer.append((q, a, branch_id))
+
+    # --------------------------------------------------------------------------
+    # Offline Sleep Consolidation (Replay + ZoneRefining + 2-Step Eviction/Merge)
+    # --------------------------------------------------------------------------
+    def sleep_consolidate(
+        self,
+        replay_rounds: int = 1,
+        zone_refine: bool = True,
+        make_room: bool = False,
+    ) -> Dict[str, Any]:
+        """Simplified v2 Sleep: Replay -> ZoneRefining Spectral Purification -> 2-Step Eviction."""
+        stats: Dict[str, Any] = {"replayed": 0, "refined_slots": 0, "evicted": None, "merged": None}
+
+        # 1. Per-Orbital Cluster-Balanced Hippocampal Replay
+        if replay_rounds > 0 and self.episodic_buffer:
+            for r in range(replay_rounds):
+                for b_id in torch.where(self.active_mask)[0].tolist():
+                    b_pairs = [(q, a) for q, a, bid in self.episodic_buffer if bid == b_id]
+                    if not b_pairs:
+                        continue
+                    self.learn_batch(
+                        b_pairs,
+                        steps=2,
+                        batch_size=min(4, len(b_pairs)),
+                        engram_dropout=0.15,
+                        hygiene_gate=False,
+                        allow_spawn=False,
+                        record_episode=False,
+                        lr_scale=0.35,
+                        seed=100 + r * 17 + b_id,
+                    )
+                    stats["replayed"] += len(b_pairs)
+
+        # 2. ZoneRefining Spectral Purification on each active orbital's LowRankBranch slots
+        if zone_refine and self.episodic_buffer:
+            for b_id in torch.where(self.active_mask)[0].tolist():
+                b_eps = [(q, a) for q, a, bid in self.episodic_buffer if bid == b_id]
+                if len(b_eps) < 4:
+                    continue
+                slot_x = {s: [] for s in range(len(self.inject_layers))}
+                slot_y = {s: [] for s in range(len(self.inject_layers))}
+                with torch.no_grad():
+                    for q, _ in b_eps:
+                        enc = self.tokenizer(self._format_prompt(q), return_tensors="pt").to(self.device)
+                        self._ctx = {
+                            "proton_only": False,
+                            "prompt_end": int(enc["input_ids"].size(1)),
+                            "forced_branch": b_id,
+                            "capture_sleep_io": True,
+                            "sleep_branch_id": b_id,
+                            "sleep_slot_x": slot_x,
+                            "sleep_slot_y": slot_y,
+                            "deltas": [],
+                        }
+                        _ = self.backbone(input_ids=enc["input_ids"], use_cache=False)
+                        self._ctx = None
+                for s_idx in range(len(self.inject_layers)):
+                    if len(slot_x[s_idx]) >= 4:
+                        bx = torch.stack(slot_x[s_idx], dim=0)
+                        by = torch.stack(slot_y[s_idx], dim=0)
+                        res = self.zone_refiner.consolidate(self.orbitals[b_id].slots[s_idx], bx, by, loss_type="mse")
+                        self.orbitals[b_id].slots[s_idx].load_state_dict(res.branch.state_dict())
+                        stats["refined_slots"] += 1
+
+        # 3. Simplified 2-Step Eviction / Merge when capacity is full
+        if make_room and int(self.active_mask.sum().item()) >= self.max_branches:
+            active_ids = torch.where(self.active_mask)[0].tolist()
+            # Step 3a: Prune weakest unproven/idle unmyelinated orbital (Apoptosis)
+            weak = [i for i in active_ids if float(self.orbital_myelin[i].item()) < 0.20]
+            if weak:
+                victim = max(weak, key=lambda i: int(self.orbital_idle[i].item()))
+                self.active_mask[victim] = False
+                self.engram.clear_branch(victim)
+                self._orbital_samples.pop(victim, None)
+                stats["evicted"] = victim
+                self.events.append({"event": "apoptosis", "orbital": victim})
+            else:
+                # Step 3b: Anti-centroid pair selection + merge (with staleness bias)
+                keys = F.normalize(self.router.keys.detach().float(), dim=-1)
+                best_pair = (active_ids[0], active_ids[1])
+                best_score = -1e9
+                for idx_a in range(len(active_ids)):
+                    for idx_b in range(idx_a + 1, len(active_ids)):
+                        ia, ib = active_ids[idx_a], active_ids[idx_b]
+                        sc = float(torch.dot(keys[ia], keys[ib]).item()) - 0.14 * float(
+                            self.orbital_merges[ia].item() + self.orbital_merges[ib].item()
+                        )
+                        if sc > best_score:
+                            best_score = sc
+                            best_pair = (ia, ib)
+                keep_id, drop_id = best_pair
+                with torch.no_grad():
+                    new_k = F.normalize(0.80 * keys[keep_id] + 0.20 * keys[drop_id], dim=-1)
+                    self.router.keys.data[keep_id].copy_(new_k)
+                    self.active_mask[drop_id] = False
+                    self.orbital_merges[keep_id] += 1
+                    self._orbital_samples[keep_id] = (
+                        self._orbital_samples.get(keep_id, []) + self._orbital_samples.get(drop_id, [])
+                    )[-48:]
+                    self._orbital_samples.pop(drop_id, None)
+                    self.episodic_buffer = [
+                        (q, a, keep_id if bid == drop_id else bid) for q, a, bid in self.episodic_buffer
+                    ]
+                    self.engram.clear_branch(drop_id)
+                self._recalibrate_router_orbitals()
+                stats["merged"] = (keep_id, drop_id)
+                self.events.append({"event": "merge", "keep": keep_id, "drop": drop_id})
+        return stats
+
+    # --------------------------------------------------------------------------
+    # Inference (`chat`) with Exact Photoelectric Vacuum Fallback & Abstention
+    # --------------------------------------------------------------------------
+    @torch.no_grad()
+    def chat(
+        self,
+        user_prompt: str,
+        max_new_tokens: int = 24,
+        abstain_on_ood: bool = True,
+    ) -> Tuple[str, Dict[str, Any]]:
+        formatted = self._format_prompt(user_prompt)
+        enc = self.tokenizer(formatted, return_tensors="pt").to(self.device)
+        input_ids = enc["input_ids"]
+        prompt_len = int(input_ids.size(1))
+
+        # Prefill pass through Frozen Proton + Photoelectric Compass
+        self._ctx = {
+            "proton_only": False,
+            "prompt_end": prompt_len,
+            "abstain_on_ood": abstain_on_ood,
+            "deltas": [],
+        }
+        out = self.backbone(input_ids=input_ids, use_cache=True)
+        route = self._ctx["route"]
+        state = route["state"]
+        alpha_0 = float(route["alpha_0"].mean().item())
+        p_vec = route["prompt_vec"]
+        ood_margin = float(route["ood_margin"].mean().item())
+        dom_orb = int(route["alpha"].mean(dim=(0, 1)).argmax().item()) if self.active_mask.any() else -1
+        self._ctx = None
+
+        info = {
+            "state": state,
+            "alpha_0": round(alpha_0, 4),
+            "ood_margin": round(ood_margin, 4),
+            "engram_fam": round(float(route.get("engram_fam", 0.0)), 4),
+            "dominant_orbital": dom_orb if alpha_0 < 0.999 else -1,
+            "abstained": False,
+        }
+
+        if abstain_on_ood and state == "domain_ood_unknown":
+            info["abstained"] = True
+            return "I do not have verified knowledge on this specific query.", info
+
+        # Greedy autoregressive decode (reuses cached content-anchored prompt_vec!)
+        past_kv = out.past_key_values
+        logits = self.lm_head(out.last_hidden_state[:, -1:, :])
+        next_tok = logits.argmax(dim=-1)
+        gen_ids = [int(next_tok.item())]
+        eos_id = self.tokenizer.eos_token_id
+
+        for _ in range(max_new_tokens - 1):
+            if eos_id is not None and gen_ids[-1] == eos_id:
+                break
+            self._ctx = {
+                "proton_only": (state == "proton_fallback"),
+                "cached_prompt_vec": p_vec,
+                "prompt_end": prompt_len,
+                "abstain_on_ood": abstain_on_ood,
+                "deltas": [],
+            }
+            step_out = self.backbone(input_ids=next_tok, past_key_values=past_kv, use_cache=True)
+            past_kv = step_out.past_key_values
+            self._ctx = None
+            next_tok = self.lm_head(step_out.last_hidden_state[:, -1:, :]).argmax(dim=-1)
+            tok_id = int(next_tok.item())
+            if eos_id is not None and tok_id == eos_id:
+                break
+            gen_ids.append(tok_id)
+
+        ans = self.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+        return ans, info
+
+    # --------------------------------------------------------------------------
+    # Persistence (`save_shell` / `load_shell`)
+    # --------------------------------------------------------------------------
+    def save_shell(self, path: str) -> None:
+        payload = {
+            "whitener": self.whitener.state_dict(),
+            "router": self.router.state_dict(),
+            "orbitals": self.orbitals.state_dict(),
+            "engram": self.engram.state_dict(),
+            "immune_gate": self.immune_gate.state_dict(),
+            "active_mask": self.active_mask.cpu(),
+            "orbital_utility": self.orbital_utility.cpu(),
+            "orbital_myelin": self.orbital_myelin.cpu(),
+            "orbital_shocks": self.orbital_shocks.cpu(),
+            "orbital_idle": self.orbital_idle.cpu(),
+            "orbital_merges": self.orbital_merges.cpu(),
+            "orbital_samples": {k: [t.cpu() for t in v] for k, v in self._orbital_samples.items()},
+            "vacuum_vectors": self._vacuum_vectors.cpu() if self._vacuum_vectors is not None else None,
+            "episodic_buffer": list(self.episodic_buffer),
+        }
+        torch.save(payload, path)
+
+    def load_shell(self, path: str) -> None:
+        payload = torch.load(path, map_location=self.device, weights_only=False)
+        self.whitener.load_state_dict(payload["whitener"])
+        self.router.load_state_dict(payload["router"])
+        self.orbitals.load_state_dict(payload["orbitals"])
+        self.engram.load_state_dict(payload["engram"])
+        self.immune_gate.load_state_dict(payload["immune_gate"])
+        self.active_mask.copy_(payload["active_mask"].to(self.device))
+        self.orbital_utility.copy_(payload["orbital_utility"].to(self.device))
+        self.orbital_myelin.copy_(payload["orbital_myelin"].to(self.device))
+        self.orbital_shocks.copy_(payload["orbital_shocks"].to(self.device))
+        self.orbital_idle.copy_(payload["orbital_idle"].to(self.device))
+        self.orbital_merges.copy_(payload["orbital_merges"].to(self.device))
+        self._orbital_samples = {int(k): [t.to(self.device) for t in v] for k, v in payload["orbital_samples"].items()}
+        vv = payload.get("vacuum_vectors")
+        self._vacuum_vectors = vv.to(self.device) if vv is not None else None
+        self.episodic_buffer = list(payload["episodic_buffer"])
+        self.router._invalidate_cache()

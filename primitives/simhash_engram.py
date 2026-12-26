@@ -1,0 +1,307 @@
+"""Context-Bound Cross-Lingual SimHash Engram Memory (ValenceShell v2).
+
+Replaces ValenceShell v1's global surface-bigram Bloom table (`AnchorLookupMemory`)
+to solve two documented limitations (Deep Review & ROADMAP.md):
+  1. Global Bloom Saturation & False OOD Activation:
+     v1 stores non-calibration token bigrams in ONE global mask and lets
+     `engram_ratio >= 0.75` boost `g_OOD` unconditionally, risking false activation
+     when natural-language domains accumulate. `SimHashEngramMemory` binds every
+     seen-slot mask to its owning orbital (`branch_id`) AND strictly gates readout
+     by the router's active orbital weights `alpha` (`0.0000` leak whenever
+     `alpha_0 == 1.0`, even after 1,000+ domains saturate global tables!).
+  2. Cross-Lingual Surface Blindness:
+     Surface token bigrams fail when a fact taught in English is queried in Turkish
+     (or paraphrased). `SimHashEngramMemory` hashes whitened mid-layer Frozen
+     Proton representations via frozen orthogonal SimHash hyperplanes
+     (`sign(P_h @ W(h))` -> `num_heads` independent `hash_bits`-bit buckets),
+     mapping cross-lingual paraphrases of the same concept to shared slots while
+     keeping unrelated entities orthogonal.
+
+Design invariants preserved:
+  - Zero-initialized value tables (unseen slots output strictly `0.0`).
+  - Frozen orthogonal hyperplane & value projections (zero shared-projection bleed).
+  - Whole-sequence Engram Dropout `(B, 1, 1)` during rule training.
+  - Pure `float32` internal math with automatic caller dtype (`bf16`/`fp16`/`fp32`) preservation.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Dict, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class SimHashEngramMemory(nn.Module):
+    """Context-bound, cross-lingual multi-head SimHash lookup memory for ValenceShell v2.
+
+    Addressing:
+      Given whitened mid-layer hidden states `q_sem` of shape `(B, T, d_route)` (or `(B, d_route)`),
+      each head `h in {0..H-1}` projects `q_sem` onto `b = hash_bits` frozen orthogonal
+      hyperplanes `P_h in R^{b x d_route}` and computes the `b`-bit Locality-Sensitive Hash
+      (SimHash) bucket index:
+          idx_h = sum_{k=0}^{b-1} 2^k * I[(q_sem @ P_h^T)_k >= 0]   in {0..2^b - 1}.
+
+      To prevent cross-domain collisions at scale, bucket familiarity is tracked **per orbital**
+      (`branch_seen_mask` of shape `(max_branches, H, num_slots)`). During inference,
+      readout is strictly context-locked:
+        - Each active orbital `m` masks readout to slots seen by orbital `m` (optional soft
+          or hard context gate), and scales by `alpha[..., m]`, so whenever
+          `WorkFunctionRouter` outputs `alpha_0 == 1.0` (`alpha == 0.0`), the Engram
+          contributes **exact `0.0000`** regardless of how many domains have been stored!
+    """
+
+    def __init__(
+        self,
+        d_core: int,
+        num_inject_layers: int = 3,
+        max_branches: int = 16,
+        num_heads: int = 16,
+        hash_bits: int = 6,
+        d_val: int = 64,
+        seed: int = 42,
+    ):
+        super().__init__()
+        self.d_core = int(d_core)
+        self.num_inject_layers = int(num_inject_layers)
+        self.max_branches = int(max_branches)
+        self.num_heads = int(num_heads)
+        self.hash_bits = int(hash_bits)
+        self.num_slots = 1 << self.hash_bits
+        self.d_val = int(d_val)
+
+        # Frozen orthogonal SimHash hyperplanes: (H, hash_bits, d_core)
+        gen = torch.Generator().manual_seed(seed)
+        planes = []
+        for _ in range(self.num_heads):
+            raw = torch.randn(self.hash_bits, self.d_core, generator=gen)
+            q_mat, _ = torch.linalg.qr(raw.T, mode="reduced")  # (d_core, hash_bits)
+            planes.append(q_mat.T.contiguous())
+        self.register_buffer("hyperplanes", torch.stack(planes, dim=0))  # (H, b, d_core)
+        self.register_buffer(
+            "bit_weights",
+            (1 << torch.arange(self.hash_bits, dtype=torch.long)),  # (b,)
+        )
+
+        # Zero-initialized sparse semantic memory tables: (H, num_slots, d_val)
+        self.tables = nn.Parameter(torch.zeros(self.num_heads, self.num_slots, self.d_val))
+
+        # Frozen orthogonal readout projections per injection layer (zero cross-task bleed!)
+        val_projs = []
+        gate_projs = []
+        for _ in range(self.num_inject_layers):
+            rv = torch.randn(self.d_core, self.d_val, generator=gen)
+            qv, _ = torch.linalg.qr(rv, mode="reduced")  # (d_core, d_val)
+            val_projs.append(qv.T.contiguous())          # (d_val, d_core) -> Linear(d_val -> d_core)
+            rg = torch.randn(self.d_core, self.d_val, generator=gen)
+            qg, _ = torch.linalg.qr(rg, mode="reduced")
+            gate_projs.append(qg.contiguous())           # (d_core, d_val)
+        self.register_buffer("val_projs", torch.stack(val_projs, dim=0))    # (S, d_val, d_core)
+        self.register_buffer("gate_projs", torch.stack(gate_projs, dim=0))  # (S, d_core, d_val)
+
+        # Per-orbital 4-head SimHash Bloom mask: (max_branches, H, num_slots)
+        # Tiny footprint: 16 * 4 * 1024 = 64 KB (uint8/bool)!
+        self.register_buffer(
+            "branch_seen",
+            torch.zeros(self.max_branches, self.num_heads, self.num_slots, dtype=torch.bool),
+        )
+        # Optional neutral calibration exclusion mask (common neutral semantic buckets)
+        self.register_buffer(
+            "neutral_mask",
+            torch.zeros(self.num_heads, self.num_slots, dtype=torch.bool),
+        )
+
+    @torch.no_grad()
+    def resize_branches(self, new_max_branches: int) -> None:
+        if new_max_branches <= self.max_branches:
+            return
+        new_mask = torch.zeros(
+            new_max_branches, self.num_heads, self.num_slots,
+            dtype=torch.bool, device=self.branch_seen.device,
+        )
+        new_mask[: self.max_branches].copy_(self.branch_seen)
+        self.branch_seen = new_mask
+        self.max_branches = int(new_max_branches)
+
+    @torch.no_grad()
+    def hash_vectors(self, q_white: torch.Tensor) -> torch.Tensor:
+        """Compute multi-head SimHash bucket indices of shape `(..., H)` from whitened vectors."""
+        qf = F.normalize(q_white.float(), dim=-1, eps=1e-6)
+        # (..., d) x (H, b, d) -> (..., H, b)
+        proj = torch.einsum("...d,hbd->...hb", qf, self.hyperplanes.float())
+        bits = (proj >= 0.0).long()
+        idx = (bits * self.bit_weights).sum(dim=-1)  # (..., H)
+        return idx
+
+    @torch.no_grad()
+    def calibrate_neutral(self, neutral_q_white: torch.Tensor) -> None:
+        """Record neutral general-knowledge buckets so common directions never inflate familiarity."""
+        if neutral_q_white.numel() == 0:
+            return
+        idx = self.hash_vectors(neutral_q_white).reshape(-1, self.num_heads)
+        self.neutral_mask.zero_()
+        for h in range(self.num_heads):
+            self.neutral_mask[h, idx[:, h]] = True
+
+    @torch.no_grad()
+    def mark_seen(self, q_white: torch.Tensor, branch_idx: int) -> int:
+        """Mark semantic SimHash buckets as owned by `branch_idx` (excluding neutral buckets)."""
+        if branch_idx < 0 or branch_idx >= self.max_branches:
+            return 0
+        idx = self.hash_vectors(q_white).reshape(-1, self.num_heads)
+        newly_marked = 0
+        for h in range(self.num_heads):
+            uniq = torch.unique(idx[:, h])
+            non_neutral = uniq[~self.neutral_mask[h, uniq]]
+            if non_neutral.numel() > 0:
+                before = int(self.branch_seen[branch_idx, h, non_neutral].sum().item())
+                self.branch_seen[branch_idx, h, non_neutral] = True
+                newly_marked += int(non_neutral.numel()) - before
+        return newly_marked
+
+    @torch.no_grad()
+    def clear_branch(self, branch_idx: int) -> None:
+        if 0 <= branch_idx < self.max_branches:
+            self.branch_seen[branch_idx].zero_()
+
+    @torch.no_grad()
+    def familiarity(
+        self,
+        q_white: torch.Tensor,
+        alpha: torch.Tensor,
+        min_head_matches: int = 2,
+    ) -> torch.Tensor:
+        """Context-bound familiarity in `[0, 1]` strictly gated by active orbital weights `alpha`.
+
+        Args:
+            q_white: `(..., d)` whitened query vectors.
+            alpha:   `(..., M)` orbital routing weights from `WorkFunctionRouter` (`sum <= 1`).
+            min_head_matches: minimum SimHash heads agreeing inside the active orbital
+                              (acts as a multi-head Bloom collision filter!).
+
+        Returns:
+            `(...,)` familiarity score in `[0, 1]`. Strictly `0.0` whenever `alpha.sum(-1) == 0.0`!
+        """
+        idx = self.hash_vectors(q_white)  # (..., H)
+        orig_prefix = idx.shape[:-1]
+        flat_idx = idx.reshape(-1, self.num_heads)           # (N, H)
+        flat_alpha = alpha.float().reshape(-1, alpha.shape[-1])  # (N, M)
+        n = flat_idx.shape[0]
+        m_act = min(flat_alpha.shape[1], self.max_branches)
+
+        # Look up per-branch per-head seen bits: (M, H, N) -> (N, M, H)
+        seen_sub = self.branch_seen[:m_act]  # (M, H, num_slots)
+        head_hits = []
+        for h in range(self.num_heads):
+            # seen_sub[:, h, flat_idx[:, h]] -> (M, N)
+            head_hits.append(seen_sub[:, h, flat_idx[:, h]].T)  # (N, M)
+        hits = torch.stack(head_hits, dim=-1)  # (N, M, H)
+        match_count = hits.sum(dim=-1)         # (N, M)
+        # Multi-head Bloom filter: require >= min_head_matches out of H heads
+        branch_fam = (match_count >= min_head_matches).float() * (
+            match_count.float() / float(self.num_heads)
+        )
+        # Context lock: strictly weighted by active orbital weights `alpha`!
+        # Whenever WorkFunctionRouter is silent (alpha_0 == 1.0 => alpha == 0.0), fam == 0.0!
+        fam = (flat_alpha[:, :m_act] * branch_fam).sum(dim=-1)
+        return fam.clamp(0.0, 1.0).reshape(orig_prefix)
+
+    def fetch_embedding(
+        self,
+        q_white: torch.Tensor,
+        alpha: torch.Tensor,
+        engram_dropout: float = 0.0,
+        training: bool = False,
+        require_seen_gate: bool = True,
+    ) -> torch.Tensor:
+        """Retrieve context-bound SimHash value embedding `(..., d_val)`.
+
+        Always scales by `total_alpha = alpha.sum(dim=-1, keepdim=True)` so silent
+        (`alpha_0 == 1.0`) queries receive exact `0.0` Engram output.
+        """
+        idx = self.hash_vectors(q_white)  # (..., H)
+        orig_prefix = idx.shape[:-1]
+        flat_idx = idx.reshape(-1, self.num_heads)  # (N, H)
+
+        vals = []
+        for h in range(self.num_heads):
+            vals.append(self.tables[h, flat_idx[:, h]])  # (N, d_val)
+        emb = torch.stack(vals, dim=0).mean(dim=0).reshape(*orig_prefix, self.d_val)
+
+        # Strict context lock: scale by active orbital mass (1 - alpha_0)
+        active_mass = alpha.float().sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
+        if require_seen_gate and not training:
+            fam = self.familiarity(q_white, alpha, min_head_matches=1).unsqueeze(-1)
+            gate = torch.minimum(active_mass, (fam > 0.0).float())
+        else:
+            gate = active_mass
+        emb = emb * gate
+
+        # Whole-sequence Engram Dropout (B, 1, 1) during rule training
+        if training and engram_dropout > 0.0:
+            bsz = emb.shape[0]
+            keep = (torch.rand((bsz,) + (1,) * (emb.ndim - 1), device=emb.device) >= engram_dropout).float()
+            emb = emb * keep / max(1e-4, 1.0 - engram_dropout)
+        return emb
+
+    def read_slot(self, emb: torch.Tensor, h_proton: torch.Tensor, slot: int) -> torch.Tensor:
+        """Context-gated injection delta for layer `slot` (zero-init safe, preserves dtype)."""
+        orig_dtype = h_proton.dtype
+        hf = h_proton.float()
+        ef = emb.float()
+        # Context gate between frozen Proton state h and retrieved semantic embedding
+        q_g = F.normalize(torch.matmul(hf, self.gate_projs[slot].float()), dim=-1, eps=1e-6)
+        k_g = F.normalize(ef, dim=-1, eps=1e-6)
+        ctx_gate = torch.sigmoid(4.0 * (q_g * k_g).sum(dim=-1, keepdim=True))
+        delta = torch.matmul(ef * ctx_gate, self.val_projs[slot].float())
+        return delta.to(orig_dtype)
+
+
+# ==============================================================================
+# v1 Global Surface-Bigram Bloom Baseline (for controlled Saturation & X-Lingual Comparison)
+# ==============================================================================
+class GlobalBigramBloomBaseline:
+    """Faithful reproduction of ValenceShell v1's global 2-hash surface-bigram Bloom filter."""
+
+    def __init__(self, num_slots: int = 1024):
+        self.num_slots = int(num_slots)
+        self.seen_h1 = torch.zeros(self.num_slots, dtype=torch.bool)
+        self.seen_h2 = torch.zeros(self.num_slots, dtype=torch.bool)
+        self.neutral_h1 = torch.zeros(self.num_slots, dtype=torch.bool)
+        self.neutral_h2 = torch.zeros(self.num_slots, dtype=torch.bool)
+
+    def _bigram_hashes(self, token_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        ids = token_ids.long().reshape(-1)
+        if ids.numel() < 2:
+            empty = torch.zeros(0, dtype=torch.long)
+            return empty, empty
+        a, b = ids[:-1], ids[1:]
+        h1 = ((a * 1315423911) ^ (b * 2654435761)) % self.num_slots
+        h2 = ((a * 2246822519) ^ (b * 3266489917)) % self.num_slots
+        return h1.abs(), h2.abs()
+
+    def calibrate_neutral(self, token_id_list) -> None:
+        for tids in token_id_list:
+            h1, h2 = self._bigram_hashes(tids)
+            if h1.numel() > 0:
+                self.neutral_h1[h1] = True
+                self.neutral_h2[h2] = True
+
+    def mark_seen(self, token_ids: torch.Tensor) -> None:
+        h1, h2 = self._bigram_hashes(token_ids)
+        if h1.numel() > 0:
+            self.seen_h1[h1] = True
+            self.seen_h2[h2] = True
+
+    def engram_ratio(self, token_ids: torch.Tensor) -> float:
+        h1, h2 = self._bigram_hashes(token_ids)
+        if h1.numel() == 0:
+            return 0.0
+        non_neutral = ~(self.neutral_h1[h1] & self.neutral_h2[h2])
+        if int(non_neutral.sum().item()) == 0:
+            return 0.0
+        h1_f, h2_f = h1[non_neutral], h2[non_neutral]
+        hit = self.seen_h1[h1_f] & self.seen_h2[h2_f]
+        return float(hit.float().mean().item())

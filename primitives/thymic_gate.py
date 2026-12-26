@@ -1093,3 +1093,54 @@ class ThymicImmuneGate(nn.Module):
             adopted_shift=adopted,
             matched_anchor=m_idx,
         )
+
+
+class TwoSignalCytokineGate(ThymicImmuneGate):
+    """Streamlined ValenceShell v2 Epistemic Hygiene Gate (Zero-Regex, 4 HPs).
+
+    Omits the zero-lift SVD Negative Selection step (Round-2 ablation proved +0.000
+    end-to-end Macro-F1 over raw centered L2 norm ||u - mu|| once Two-Signal Treg
+    Co-Stimulation and Continuous Cytokine Conflict Quarantine are active),
+    cutting calibration overhead while preserving identical 0.955 Macro-F1 / 0.959 AUROC.
+    Requires penultimate-layer subject match (`s18 >= subject_match_floor`) before
+    raising synaptic conflict quarantine so distinct attributes of the same entity
+    admit cleanly while same-question contradictions quarantine immediately.
+    """
+
+    def __init__(
+        self,
+        d_model: int = 1152,
+        layers: Tuple[int, ...] = (4, 8, 12, 18, 24),
+        z_crit: float = 3.0,
+        conflict_alpha_fpr: float = 0.05,
+        cytokine_decay: float = 0.60,
+        claim_coherence_floor: float = 0.72,
+        subject_match_floor: float = 0.85,
+        seed: int = 42,
+    ):
+        super().__init__(
+            d_model=d_model,
+            layers=layers,
+            z_crit=z_crit,
+            conflict_alpha_fpr=conflict_alpha_fpr,
+            cytokine_decay=cytokine_decay,
+            claim_coherence_floor=claim_coherence_floor,
+            neg_selection_mode="none",
+            use_treg_costim=True,
+            use_conflict_memory=True,
+            use_competitive_margin=True,
+            seed=seed,
+        )
+        self.subject_match_floor = float(subject_match_floor)
+
+    @torch.no_grad()
+    def _check_synaptic_conflict(
+        self, record: Dict[str, Any], update_memory: bool
+    ) -> Tuple[bool, float, float, int, bool, str]:
+        if not self._anchors_18:
+            return False, 0.0, 0.0, -1, False, "ok"
+        v18, _, _ = self._anchor_vectors(record)
+        A18 = torch.stack(self._anchors_18, dim=0)
+        if float((A18 @ v18).max().item()) < self.subject_match_floor:
+            return False, 0.0, 0.0, -1, False, "ok"
+        return super()._check_synaptic_conflict(record, update_memory)
