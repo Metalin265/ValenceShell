@@ -429,17 +429,17 @@ The reference implementation is provided in \texttt{valenceshell.py} (class \tex
   \item \textbf{\texttt{e4b} profile} ($d \ge 2048$ or $L \ge 34$, e.g., \texttt{Qwen2.5-3B-Instruct} 36L/$d{=}2048$ and \texttt{Gemma-4-E4B-IT} 42L/$d{=}2560$): branch rank $r{=}128$, $M{=}16$, $N_{\text{sc}}{=}6$, $k{=}2$, Engram slots $4096$, whitener $m{=}8$ PCs, route ratio $0.36$, inject ratios $(0.48, 0.64, 0.80, 0.93)$, dimension-scaling learning-rate multiplier $\eta_{\text{dim}} = \min\!\big(1,\, \sqrt{\frac{1152}{d}\frac{64}{r}\frac{3}{S}}\big)$.
 \end{itemize}
 
-\begin{table*}[h]
+\begin{table*}[htbp]
 \centering
-\small
-\setlength{\tabcolsep}{5pt}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
 \caption{\textbf{Core ValenceShell Hyperparameters, Formal Update Rules, and Axis~8 Baseline Settings.}}
 \label{tab:hyperparams}
-\begin{tabular}{llp{0.56\textwidth}}
+\begin{tabular}{@{}p{0.18\textwidth}p{0.21\textwidth}p{0.55\textwidth}@{}}
 \toprule
-Component & Parameter / Symbol & Exact Setting in \texttt{valenceshell.py} / \texttt{scientific\_rigor\_benchmark.py} \\
+Component & Parameter / Symbol & Exact Setting (\texttt{valenceshell.py} / \texttt{scientific\_\allowbreak{}rigor\_\allowbreak{}benchmark.py}) \\
 \midrule
-Base Learning Rates & $\text{lr}_{\text{br}}, \text{lr}_{\text{key}}, \text{lr}_{\text{sc}}, \text{lr}_{\text{mem}}$ & $2{\times}10^{-3}$, $2{\times}10^{-3}$, $5{\times}10^{-4}$ (scaled by $\eta_{\text{dim}}$); Engram $1.2{\times}10^{-2} \cdot \sqrt{\eta_{\text{dim}}}$. \\
+Base Learning Rates & $\text{lr}_{\text{br}}, \text{lr}_{\text{key}}$, $\text{lr}_{\text{sc}}, \text{lr}_{\text{mem}}$ & $2{\times}10^{-3}$, $2{\times}10^{-3}$, $5{\times}10^{-4}$ (scaled by $\eta_{\text{dim}}$); Engram $1.2{\times}10^{-2} \cdot \sqrt{\eta_{\text{dim}}}$. \\
 Adam-Fuse / RMSProp & $\hat{\mathbf{g}}, \beta_1, \beta_2$ & Clamped $g \in [-2,2]$; plastic branches $\beta_1{=}0.85, \beta_2{=}0.95$; Neutrons/Engram $\beta_1{=}0, \beta_2{=}0.90$, $\epsilon{=}10^{-5}$. \\
 Hardening Update & $u_i, h_i$ & On $\bar{\ell}<0.35 \wedge \ell_{\max}<0.45$: $u_i \gets \min(2,\, u_i + 0.022 w_{\text{step}}(0.25+0.75\mu)\bar{\alpha}_i)$, $h_i{=}\min(1, u_i)$, Inner Shell at $h_i \ge 0.75$. \\
 ART Vigilance & $\gamma_{\text{vig}}$, patience & $\max(0.54, \min(c_{\text{cap}}, \bar{r}_{\text{ema}} - \delta_{\text{vig}}))$; $(0.85, 0.14)$ if $\bar{\ell}>1.2$ else $(0.78, 0.20)$; $\bar{\ell}>0.85$, patience $2$, cooldown $2$. \\
