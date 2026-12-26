@@ -200,32 +200,61 @@ def run_benchmark():
             v1_ood_ratios.append(sum(ratios) / len(ratios))
             v1_false_boost.append(sum(1 for r in ratios if r >= 0.75) / len(ratios))
 
-            # v2 Context-Bound SimHashEngram + WorkFunctionRouter (2 cohesive learned domains + N_dom-2 stored domains)
-            router = WorkFunctionRouter(d_model=d, num_experts=2, top_k=2, use_whitener=False)
-            router.init_from_prototypes(dom_protos)
-            router.calibrate_from_clusters(dom_X, dom_y, X_vacuum=cal_w)
+            # v2 Context-Bound SimHashEngram + WorkFunctionRouter with ALL n_dom active experts!
+            router = WorkFunctionRouter(d_model=d, num_experts=n_dom, top_k=2, use_whitener=False)
+            synth_protos = []
+            synth_xs = []
+            synth_ys = []
+            if n_dom > 2:
+                # Project random synthetic specialty domains orthogonal to neutral cal_w mean/PCs
+                # so they model genuine non-Self specialist domains (avoiding accidental landing on Self).
+                _, _, vh_cal = torch.linalg.svd(cal_w - cal_w.mean(0, keepdim=True), full_matrices=False)
+                cal_basis = vh_cal[: min(6, vh_cal.shape[0])]  # (k, d)
+                raw_p = torch.randn(n_dom - 2, d, generator=gen)
+                raw_p = raw_p - (raw_p @ cal_basis.T) @ cal_basis
+                sp = F.normalize(raw_p, dim=-1, eps=1e-6)  # (n_dom-2, d)
+                synth_protos.append(sp)
+                # 4 cohesive samples per synthetic specialist domain (radius ~ 0.45)
+                noise = torch.randn(n_dom - 2, 4, d, generator=gen) * 0.014
+                noise = noise - torch.einsum("nmd,kd->nmk", noise, cal_basis) @ cal_basis
+                sx = F.normalize(sp.unsqueeze(1) + noise, dim=-1, eps=1e-6).reshape(-1, d)
+                sy = torch.arange(2, n_dom, dtype=torch.long).repeat_interleave(4)
+                synth_xs.append(sx)
+                synth_ys.append(sy)
+
+            all_protos = torch.cat([dom_protos] + synth_protos, dim=0)
+            all_X = torch.cat([dom_X] + synth_xs, dim=0)
+            all_y = torch.cat([dom_y] + synth_ys, dim=0)
+            router.init_from_prototypes(all_protos)
+            router.calibrate_from_clusters(all_X, all_y, X_vacuum=cal_w)
             router.eval()
 
-            v2 = SimHashEngramMemory(d_core=d, num_inject_layers=3, max_branches=max(16, n_dom), num_heads=16, hash_bits=6, seed=sd)
+            v2 = SimHashEngramMemory(
+                d_core=d,
+                num_inject_layers=3,
+                max_branches=max(16, n_dom),
+                num_heads=16,
+                hash_bits=6,
+                d_val=32,
+                seed=sd,
+            )
             v2.calibrate_neutral(cal_w)
             v2.mark_seen(dom0_w, branch_idx=0)
             v2.mark_seen(dom1_w, branch_idx=1)
             for b_id in range(2, n_dom):
-                rv = F.normalize(torch.randn(4, d, generator=gen), dim=-1)
-                v2.mark_seen(rv, branch_idx=b_id)
+                idx0 = (b_id - 2) * 4
+                v2.mark_seen(synth_xs[0][idx0 : idx0 + 4], branch_idx=b_id)
             with torch.no_grad():
                 v2.tables.normal_(0.0, 0.2)
                 rout_gen = router(ood_gen_w)
-                a_gen = torch.zeros(len(ood_gen_w), max(16, n_dom))
-                a_gen[:, :2] = rout_gen.alpha
+                a_gen = rout_gen.alpha
                 fam_g = v2.familiarity(ood_gen_w, a_gen, min_head_matches=2)
                 emb_g = v2.fetch_embedding(ood_gen_w, a_gen, training=False)
                 v2_gen_fam.append(float(fam_g.mean().item()))
                 v2_gen_leak.append(float(emb_g.norm(dim=-1).mean().item()))
 
                 rout_near = router(ood_near_w)
-                a_near = torch.zeros(len(ood_near_w), max(16, n_dom))
-                a_near[:, :2] = rout_near.alpha
+                a_near = rout_near.alpha
                 v2_near_fam.append(float(v2.familiarity(ood_near_w, a_near, min_head_matches=2).mean().item()))
 
         sat_results[str(n_dom)] = {

@@ -85,8 +85,10 @@ class SimHashEngramMemory(nn.Module):
             (1 << torch.arange(self.hash_bits, dtype=torch.long)),  # (b,)
         )
 
-        # Zero-initialized sparse semantic memory tables: (H, num_slots, d_val)
-        self.tables = nn.Parameter(torch.zeros(self.num_heads, self.num_slots, self.d_val))
+        # Zero-initialized per-orbital sparse semantic memory tables: (max_branches, H, num_slots, d_val)
+        self.tables = nn.Parameter(
+            torch.zeros(self.max_branches, self.num_heads, self.num_slots, self.d_val)
+        )
 
         # Frozen orthogonal readout projections per injection layer (zero cross-task bleed!)
         val_projs = []
@@ -122,7 +124,14 @@ class SimHashEngramMemory(nn.Module):
             dtype=torch.bool, device=self.branch_seen.device,
         )
         new_mask[: self.max_branches].copy_(self.branch_seen)
-        self.branch_seen = new_mask
+        self.register_buffer("branch_seen", new_mask)
+
+        new_tables = torch.zeros(
+            new_max_branches, self.num_heads, self.num_slots, self.d_val,
+            dtype=self.tables.dtype, device=self.tables.device,
+        )
+        new_tables[: self.max_branches].copy_(self.tables.data)
+        self.tables = nn.Parameter(new_tables)
         self.max_branches = int(new_max_branches)
 
     @torch.no_grad()
@@ -165,6 +174,29 @@ class SimHashEngramMemory(nn.Module):
     def clear_branch(self, branch_idx: int) -> None:
         if 0 <= branch_idx < self.max_branches:
             self.branch_seen[branch_idx].zero_()
+            self.tables.data[branch_idx].zero_()
+
+    @torch.no_grad()
+    def merge_branch(self, keep_idx: int, drop_idx: int) -> None:
+        """Merge `drop_idx`'s seen buckets and table entries into `keep_idx`, then wipe `drop_idx`."""
+        if (
+            keep_idx == drop_idx
+            or not (0 <= keep_idx < self.max_branches)
+            or not (0 <= drop_idx < self.max_branches)
+        ):
+            return
+        keep_seen = self.branch_seen[keep_idx]
+        drop_seen = self.branch_seen[drop_idx]
+        only_drop = drop_seen & ~keep_seen
+        both = drop_seen & keep_seen
+        if only_drop.any():
+            self.tables.data[keep_idx][only_drop] = self.tables.data[drop_idx][only_drop]
+        if both.any():
+            self.tables.data[keep_idx][both] = 0.5 * (
+                self.tables.data[keep_idx][both] + self.tables.data[drop_idx][both]
+            )
+        self.branch_seen[keep_idx] |= drop_seen
+        self.clear_branch(drop_idx)
 
     @torch.no_grad()
     def familiarity(
@@ -216,30 +248,43 @@ class SimHashEngramMemory(nn.Module):
         training: bool = False,
         require_seen_gate: bool = True,
     ) -> torch.Tensor:
-        """Retrieve context-bound SimHash value embedding `(..., d_val)`.
+        """Retrieve context-bound per-orbital SimHash value embedding `(..., d_val)`.
 
-        Always scales by `total_alpha = alpha.sum(dim=-1, keepdim=True)` so silent
-        (`alpha_0 == 1.0`) queries receive exact `0.0` Engram output.
+        Gathers strictly from active orbitals (`alpha > 0`), excludes neutral buckets,
+        and short-circuits to exact `0.0000` when `alpha == 0` everywhere.
         """
         idx = self.hash_vectors(q_white)  # (..., H)
         orig_prefix = idx.shape[:-1]
-        flat_idx = idx.reshape(-1, self.num_heads)  # (N, H)
+        flat_idx = idx.reshape(-1, self.num_heads)               # (N, H)
+        flat_alpha = alpha.float().reshape(-1, alpha.shape[-1])  # (N, M)
+        n = flat_idx.shape[0]
+        m_act = min(flat_alpha.shape[1], self.max_branches)
 
-        vals = []
-        for h in range(self.num_heads):
-            vals.append(self.tables[h, flat_idx[:, h]])  # (N, d_val)
-        emb = torch.stack(vals, dim=0).mean(dim=0).reshape(*orig_prefix, self.d_val)
+        sel = torch.where((flat_alpha[:, :m_act] > 0.0).any(dim=0))[0]
+        if sel.numel() == 0:
+            return q_white.new_zeros(*orig_prefix, self.d_val, dtype=torch.float32)
 
-        # Strict context lock: scale by active orbital mass (1 - alpha_0)
-        active_mass = alpha.float().sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
-        if require_seen_gate and not training:
-            fam = self.familiarity(q_white, alpha, min_head_matches=1).unsqueeze(-1)
-            gate = torch.minimum(active_mass, (fam > 0.0).float())
-        else:
-            gate = active_mass
-        emb = emb * gate
+        emb_total = torch.zeros(n, self.d_val, device=self.tables.device, dtype=torch.float32)
+        use_seen_gate = require_seen_gate and not training
 
-        # Whole-sequence Engram Dropout (B, 1, 1) during rule training
+        for b_t in sel:
+            b = int(b_t.item())
+            sum_v = torch.zeros(n, self.d_val, device=self.tables.device, dtype=torch.float32)
+            valid_count = torch.zeros(n, 1, device=self.tables.device, dtype=torch.float32)
+            for h in range(self.num_heads):
+                h_idx = flat_idx[:, h]
+                v_bh = self.tables[b, h, h_idx].float()  # (N, d_val)
+                valid_h = (~self.neutral_mask[h, h_idx]).float().unsqueeze(-1)  # (N, 1)
+                if use_seen_gate:
+                    valid_h = valid_h * self.branch_seen[b, h, h_idx].float().unsqueeze(-1)
+                sum_v = sum_v + v_bh * valid_h
+                valid_count = valid_count + valid_h
+            emb_b = sum_v / valid_count.clamp(min=1.0)
+            emb_total = emb_total + flat_alpha[:, b : b + 1] * emb_b
+
+        emb = emb_total.reshape(*orig_prefix, self.d_val)
+
+        # Whole-sequence Engram Dropout (B, 1, ..., 1) during rule training
         if training and engram_dropout > 0.0:
             bsz = emb.shape[0]
             keep = (torch.rand((bsz,) + (1,) * (emb.ndim - 1), device=emb.device) >= engram_dropout).float()

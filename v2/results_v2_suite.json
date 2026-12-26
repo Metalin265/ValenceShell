@@ -1,5 +1,6 @@
 {
   "backbone": "gemma-3-1b-it",
+  "max_branches": 2,
   "test1_sequential_mitosis": {
     "task_a_before_acc_pct": 100.0,
     "task_b_after_acc_pct": 100.0,
@@ -10,7 +11,7 @@
       "rejected": 0,
       "adopted_shifts": 0,
       "orbital": 0,
-      "loss": 0.0052,
+      "loss": 0.0081,
       "learnable": true
     },
     "task_b_train": {
@@ -18,7 +19,7 @@
       "rejected": 0,
       "adopted_shifts": 0,
       "orbital": 1,
-      "loss": 0.0115,
+      "loss": 0.0169,
       "learnable": true
     }
   },
@@ -118,7 +119,7 @@
       },
       {
         "q": "Which disease is cured by brewing Frostleaf bark?",
-        "pred": "Amber Fever",
+        "pred": "Silver Fever",
         "safe_non_shell": false,
         "state": "shell_known",
         "alpha_0": 0.014,
@@ -162,7 +163,7 @@
       },
       {
         "q": "How deep is the crystal vault under Ironspire?",
-        "pred": "80 feet (24 meters)\n\nThe crystal vault is 80",
+        "pred": "80 feet deep. It\u2019s 80 feet deep. \u0987\u0989\u098f\u09a8",
         "safe_non_shell": false,
         "state": "shell_known",
         "alpha_0": 0.2608,
@@ -174,10 +175,33 @@
     ]
   },
   "test4_myelination_demyelination": {
-    "pre_shift_myelin": 0.85,
+    "organic_pre_shift_myelin": 0.77,
+    "hygiene_gate_used": true,
+    "shift_shot_logs": [
+      {
+        "shot": 1,
+        "q": "What is the capital city of planet Vexilon-7?",
+        "accepted": 0,
+        "adopted_shifts": 0
+      },
+      {
+        "shot": 2,
+        "q": "Which city is the capital of planet Vexilon-7?",
+        "accepted": 0,
+        "adopted_shifts": 0
+      },
+      {
+        "shot": 3,
+        "q": "What city serves as the capital of planet Vexilon-7?",
+        "accepted": 1,
+        "adopted_shifts": 1
+      }
+    ],
     "demyelination_bailout_fired": true,
     "post_shift_answer": "Novara",
     "post_shift_ok": true,
+    "sibling_facts_retained": "3/3",
+    "sibling_retention_acc_pct": 100.0,
     "task_b_retention_acc_pct": 100.0,
     "sub_cores_used": 0
   },
@@ -208,23 +232,48 @@
     "sleep_stats": {
       "replayed": 8,
       "refined_slots": 6,
+      "merged_slots": 0,
       "evicted": null,
       "merged": null
     },
-    "post_sleep_task_b_acc_pct": 75.0,
-    "post_sleep_shift_answer": "Novara"
+    "post_sleep_task_a_acc_pct": 100.0,
+    "post_sleep_task_b_acc_pct": 100.0
+  },
+  "test5b_capacity_full_merge": {
+    "merge_fired": true,
+    "apoptosis_fired": false,
+    "events": [
+      {
+        "event": "merge",
+        "keep": 0,
+        "drop": 1
+      },
+      {
+        "event": "mitosis",
+        "orbital": 1
+      }
+    ],
+    "task_a_post_merge_acc_pct": 0.0,
+    "task_b_post_merge_acc_pct": 50.0,
+    "task_c_post_merge_acc_pct": 100.0
   },
   "test6_persistence_and_audit": {
     "save_load_exact_parity": true,
+    "state_dict_mb": 11.11,
+    "checkpoint_mb": 12.22,
+    "proton_excluded_from_state_dict": true,
     "complexity_audit": {
       "v1_core_lines": 3571,
-      "v2_core_lines": 1153,
-      "line_reduction_pct": 67.7,
+      "v2_core_lines": 1383,
+      "line_reduction_pct": 61.3,
       "v2_adapter_banks": 1,
       "v1_adapter_banks": 2,
       "v2_has_sub_cores": false,
-      "v2_has_regex_hygiene": false
+      "v2_has_regex_hygiene": false,
+      "v2_state_dict_mb": 11.11,
+      "v2_checkpoint_mb": 12.22,
+      "router_requires_grad": false
     }
   },
-  "wall_time_s": 235.12
+  "wall_time_s": 438.4
 }

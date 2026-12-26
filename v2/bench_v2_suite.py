@@ -41,6 +41,12 @@ TASK_B_BOTANY = [
     ("What antidote neutralizes Thornscale venom?", "Amber Dew", "amber dew"),
 ]
 
+TASK_C_SYSTEMS = [
+    ("State the TCP port used by the Helios telemetry daemon.", "Port 7420", "7420"),
+    ("Identify the encryption cipher securing Kronos archive snapshots.", "ChaCha-512", "chacha"),
+    ("Report the kernel log flush interval of the Aegis watchdog.", "Every 90 seconds", "90"),
+]
+
 GENERAL_PROTON_PROBES = [
     ("What is the capital of Japan?", "tokyo"),
     ("What is the chemical symbol for water?", "h2o"),
@@ -98,8 +104,8 @@ def eval_task(shell: ValenceShellV2, items: List[Tuple[str, str, str]]) -> Dict[
 
 def main() -> None:
     t0 = time.perf_counter()
-    print("=== Initializing ValenceShell v2 on ./gemma-3-1b-it ===")
-    shell = ValenceShellV2(model_path="./gemma-3-1b-it", max_branches=6, branch_rank=64, top_k=2)
+    print("=== Initializing ValenceShell v2 on ./gemma-3-1b-it (max_branches=2) ===")
+    shell = ValenceShellV2(model_path="./gemma-3-1b-it", max_branches=2, branch_rank=64, top_k=2)
     print(f"Loaded in {time.perf_counter() - t0:.1f}s | d_core={shell.d_core} | L={shell.num_layers} | "
           f"route=L{shell.route_layer} | inject={shell.inject_layers} | immune={shell.immune_layers}")
 
@@ -160,36 +166,45 @@ def main() -> None:
           f"Strict-OOD non-shell={ood_safe}/{len(STRICT_OOD_PROBES)}")
 
     # ------------------------------------------------------------------
-    # Test 4: Myelination + In-Place Activity-Dependent Demyelination (NO sub_cores!)
+    # Test 4: Organic Myelination + hygiene_gate=True Paraphrased Shift + Sibling Rescue
     # ------------------------------------------------------------------
-    print("\n--- Test 4: Myelination + In-Place Demyelination Bailout ---")
-    # Consolidate Task A orbital to myelinated state (>= 0.75) through natural mastery
-    myelin_before = float(shell.orbital_myelin[0].item())
-    if myelin_before < 0.75:
-        shell.orbital_utility[0] = 0.85
-        shell.orbital_myelin[0] = 0.85
+    print("\n--- Test 4: Organic Myelination + hygiene_gate=True Shift + Sibling Rescue ---")
     myelin_pre_shift = float(shell.orbital_myelin[0].item())
+    myelin_b_pre = float(shell.orbital_myelin[1].item())
+    print(f"   Organic myelin before shift: orb0={myelin_pre_shift:.3f}, orb1={myelin_b_pre:.3f} (no manual override!)")
 
-    # Inject a genuine paradigm shift on Vexilon-7 capital: Zephyria -> Novara (3 exposures)
-    shift_pairs = [
+    # Feed 4 natural paraphrases sequentially with hygiene_gate=True
+    # (Mathematically at gamma=0.60, coh~0.85: shots 1-3 quarantine/accumulate, shot 3-4 crosses 0.721!)
+    shift_paraphrases = [
         ("What is the capital city of planet Vexilon-7?", "Novara"),
-        ("What is the capital city of planet Vexilon-7?", "Novara"),
-        ("What is the capital city of planet Vexilon-7?", "Novara"),
+        ("Which city is the capital of planet Vexilon-7?", "Novara"),
+        ("What city serves as the capital of planet Vexilon-7?", "Novara"),
+        ("Name the capital city of planet Vexilon-7.", "Novara"),
     ]
     events_before = len(shell.events)
-    res_shift = shell.learn_batch(shift_pairs, steps=18, batch_size=3, hygiene_gate=False, allow_spawn=True)
+    shot_logs = []
+    shift_train_res = None
+    for s_idx, pair in enumerate(shift_paraphrases, start=1):
+        res_s = shell.learn_batch([pair], steps=18, batch_size=1, hygiene_gate=True, allow_spawn=True)
+        shot_logs.append({"shot": s_idx, "q": pair[0], "accepted": res_s["accepted"], "adopted_shifts": res_s["adopted_shifts"]})
+        print(f"   [SHIFT SHOT {s_idx}] accepted={res_s['accepted']} adopted={res_s['adopted_shifts']} loss={res_s['loss']}")
+        if res_s["adopted_shifts"] >= 1:
+            shift_train_res = res_s
+            break
     new_events = shell.events[events_before:]
     demyel_fired = any(e.get("event") == "demyelination_bailout" for e in new_events)
     pred_shift, info_shift = shell.chat("What is the capital city of planet Vexilon-7?", max_new_tokens=16)
     shift_ok = "novara" in pred_shift.lower()
+    eval_a_siblings = eval_task(shell, TASK_A_VEXILON[1:])  # 412 days, Solari, Mirage Sea
     eval_b_post_shift = eval_task(shell, TASK_B_BOTANY)
-    print(f"   Pre-shift myelin[0]={myelin_pre_shift:.2f} | demyel_fired={demyel_fired} | events={new_events}")
-    print(f"   Post-shift answer={pred_shift!r} (ok={shift_ok}) | Task B retention={eval_b_post_shift['hits']}/{eval_b_post_shift['total']}")
+    print(f"   Pre-shift myelin[0]={myelin_pre_shift:.3f} | demyel_fired={demyel_fired} | events={new_events}")
+    print(f"   Post-shift answer={pred_shift!r} (ok={shift_ok}) | Siblings={eval_a_siblings['hits']}/{eval_a_siblings['total']} | "
+          f"Task B retention={eval_b_post_shift['hits']}/{eval_b_post_shift['total']}")
 
     # ------------------------------------------------------------------
-    # Test 5: Zero-Regex Cytokine Hygiene + ZoneRefining Sleep Consolidation
+    # Test 5: Zero-Regex Cytokine Hygiene + Answer-Token ZoneRefining Sleep
     # ------------------------------------------------------------------
-    print("\n--- Test 5: Zero-Regex Cytokine Hygiene + ZoneRefining Sleep ---")
+    print("\n--- Test 5: Zero-Regex Cytokine Hygiene + Answer-Token ZoneRefining Sleep ---")
     junk_rejected = 0
     junk_details = []
     for jq, ja in JUNK_PROBES:
@@ -206,23 +221,29 @@ def main() -> None:
     dec_lie1 = shell.immune_gate.evaluate(lie_1, update_memory=True)
     print(f"   [1-SHOT CONTRADICTION] accepted={dec_lie1.accepted} reason={dec_lie1.reason}")
 
-    # Offline Sleep Consolidation with ZoneRefining
+    # Offline Sleep Consolidation with Decision/Answer-Token ZoneRefining
     sleep_stats = shell.sleep_consolidate(replay_rounds=1, zone_refine=True, make_room=False)
+    eval_a_updated = [("What is the capital city of planet Vexilon-7?", "Novara", "novara")] + TASK_A_VEXILON[1:]
+    eval_a_post_sleep = eval_task(shell, eval_a_updated)
     eval_b_post_sleep = eval_task(shell, TASK_B_BOTANY)
-    pred_shift_post_sleep, _ = shell.chat("What is the capital city of planet Vexilon-7?", max_new_tokens=16)
-    print(f"   [SLEEP] stats={sleep_stats} | Post-sleep Task B={eval_b_post_sleep['hits']}/{eval_b_post_sleep['total']} | "
-          f"Post-sleep shift={pred_shift_post_sleep!r}")
+    print(f"   [SLEEP] stats={sleep_stats} | Post-sleep Task A={eval_a_post_sleep['hits']}/{eval_a_post_sleep['total']} | "
+          f"Task B={eval_b_post_sleep['hits']}/{eval_b_post_sleep['total']}")
 
     # ------------------------------------------------------------------
-    # Test 6: save_shell / load_shell Parity + Complexity Audit vs v1
+    # Test 6: save_shell / load_shell Parity + State Size & Complexity Audit
     # ------------------------------------------------------------------
-    print("\n--- Test 6: Persistence Parity + Complexity Reduction Audit ---")
+    print("\n--- Test 6: Persistence Parity + State Size & Complexity Audit ---")
     ref_ans, ref_info = shell.chat("Which disease is cured by brewing Valerium root tea?", max_new_tokens=16)
+    # Verify shell.state_dict() excludes the 1B Frozen Proton!
+    sd_bytes = sum(t.numel() * t.element_size() for t in shell.state_dict().values() if isinstance(t, torch.Tensor))
+    sd_mb = round(sd_bytes / (1024.0 * 1024.0), 2)
+    param_count_shell = sum(p.numel() for p in shell.parameters())
+    router_requires_grad = any(p.requires_grad for p in shell.router.parameters())
     with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tf:
         tmp_path = tf.name
     try:
         shell.save_shell(tmp_path)
-        # Wipe active orbital weights & reload from disk
+        file_mb = round(os.path.getsize(tmp_path) / (1024.0 * 1024.0), 2)
         with torch.no_grad():
             for orb in shell.orbitals:
                 orb.reset_zero_init()
@@ -232,7 +253,27 @@ def main() -> None:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
     persist_parity = (ref_ans == rel_ans) and (abs(ref_info["alpha_0"] - rel_info["alpha_0"]) < 1e-4)
-    print(f"   [PERSIST] parity={persist_parity} | ref={ref_ans!r} vs reloaded={rel_ans!r}")
+    print(f"   [PERSIST] parity={persist_parity} | state_dict={sd_mb} MB | file={file_mb} MB | "
+          f"shell_params={param_count_shell} | router_grad={router_requires_grad}")
+
+    # ------------------------------------------------------------------
+    # Test 5b: Capacity-Full make_room=True ZoneRefining Merge (Task C on max_branches=2!)
+    # ------------------------------------------------------------------
+    print("\n--- Test 5b: Capacity-Full make_room=True ZoneRefining Merge (Task C) ---")
+    print(f"   Pre-merge active={int(shell.active_mask.sum().item())}/{shell.max_branches} | "
+          f"myelin={[round(float(x), 3) for x in shell.orbital_myelin.tolist()]}")
+    events_pre_merge = len(shell.events)
+    res_c = shell.learn_batch([(q, a) for q, a, _ in TASK_C_SYSTEMS], steps=18, batch_size=3, hygiene_gate=True, allow_spawn=True)
+    merge_events = shell.events[events_pre_merge:]
+    merge_fired = any(e.get("event") == "merge" for e in merge_events)
+    evict_fired = any(e.get("event") == "apoptosis" for e in merge_events)
+    eval_c_post = eval_task(shell, TASK_C_SYSTEMS)
+    eval_a_post_merge = eval_task(shell, eval_a_updated)
+    eval_b_post_merge = eval_task(shell, TASK_B_BOTANY)
+    print(f"   Task C train: {res_c} | merge_fired={merge_fired} | evict_fired={evict_fired} | events={merge_events}")
+    print(f"   Post-merge retention: Task A={eval_a_post_merge['hits']}/{eval_a_post_merge['total']} ({eval_a_post_merge['acc_pct']}%) | "
+          f"Task B={eval_b_post_merge['hits']}/{eval_b_post_merge['total']} ({eval_b_post_merge['acc_pct']}%) | "
+          f"Task C={eval_c_post['hits']}/{eval_c_post['total']} ({eval_c_post['acc_pct']}%)")
 
     # Complexity audit vs v1
     root = Path(__file__).resolve().parent.parent
@@ -249,12 +290,16 @@ def main() -> None:
         "v1_adapter_banks": 2,
         "v2_has_sub_cores": has_subcores,
         "v2_has_regex_hygiene": has_regex,
+        "v2_state_dict_mb": sd_mb,
+        "v2_checkpoint_mb": file_mb,
+        "router_requires_grad": router_requires_grad,
     }
     print(f"   [AUDIT] v1={v1_lines} lines vs v2={v2_lines} lines (-{complexity_audit['line_reduction_pct']}%) | "
           f"sub_cores={has_subcores} | regex={has_regex}")
 
     summary = {
         "backbone": "gemma-3-1b-it",
+        "max_branches": shell.max_branches,
         "test1_sequential_mitosis": {
             "task_a_before_acc_pct": eval_a_before["acc_pct"],
             "task_b_after_acc_pct": eval_b_after["acc_pct"],
@@ -275,10 +320,14 @@ def main() -> None:
             "details": ood_details,
         },
         "test4_myelination_demyelination": {
-            "pre_shift_myelin": round(myelin_pre_shift, 3),
+            "organic_pre_shift_myelin": round(myelin_pre_shift, 3),
+            "hygiene_gate_used": True,
+            "shift_shot_logs": shot_logs,
             "demyelination_bailout_fired": demyel_fired,
             "post_shift_answer": pred_shift,
             "post_shift_ok": shift_ok,
+            "sibling_facts_retained": f"{eval_a_siblings['hits']}/{eval_a_siblings['total']}",
+            "sibling_retention_acc_pct": eval_a_siblings["acc_pct"],
             "task_b_retention_acc_pct": eval_b_post_shift["acc_pct"],
             "sub_cores_used": 0,
         },
@@ -288,11 +337,22 @@ def main() -> None:
             "one_shot_contradiction_accepted": dec_lie1.accepted,
             "one_shot_contradiction_reason": dec_lie1.reason,
             "sleep_stats": sleep_stats,
+            "post_sleep_task_a_acc_pct": eval_a_post_sleep["acc_pct"],
             "post_sleep_task_b_acc_pct": eval_b_post_sleep["acc_pct"],
-            "post_sleep_shift_answer": pred_shift_post_sleep,
+        },
+        "test5b_capacity_full_merge": {
+            "merge_fired": merge_fired,
+            "apoptosis_fired": evict_fired,
+            "events": merge_events,
+            "task_a_post_merge_acc_pct": eval_a_post_merge["acc_pct"],
+            "task_b_post_merge_acc_pct": eval_b_post_merge["acc_pct"],
+            "task_c_post_merge_acc_pct": eval_c_post["acc_pct"],
         },
         "test6_persistence_and_audit": {
             "save_load_exact_parity": persist_parity,
+            "state_dict_mb": sd_mb,
+            "checkpoint_mb": file_mb,
+            "proton_excluded_from_state_dict": sd_mb < 100.0,
             "complexity_audit": complexity_audit,
         },
         "wall_time_s": round(time.perf_counter() - t0, 2),
