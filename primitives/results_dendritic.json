@@ -1,0 +1,1484 @@
+{
+  "meta": {
+    "round": 2,
+    "seeds": [
+      42,
+      137,
+      2026
+    ],
+    "torch_version": "2.15.0+cpu",
+    "num_threads": 2,
+    "total_wall_s": 1224.26
+  },
+  "test_A1_multihop": {
+    "multi_layer_attn": false,
+    "canonical_proton_acc": {
+      "mean": 1.0,
+      "std": 0.0,
+      "values": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "param_counts": {
+      "FullBackpropAdapter": 24576,
+      "LastLayerOnlyAdapter": 24576,
+      "ForwardSPSA_Adapter": 24576,
+      "Dendritic_RandomDFA": 24576,
+      "Dendritic_IdentityDFA": 24576,
+      "Dendritic_ProtonAligned_SelfOnly": 24576,
+      "Dendritic_ProtonAligned_Full": 24576
+    },
+    "static_apical_mb": {
+      "FullBackpropAdapter": 0.0,
+      "LastLayerOnlyAdapter": 0.0,
+      "ForwardSPSA_Adapter": 0.0,
+      "Dendritic_RandomDFA": 0.25,
+      "Dendritic_IdentityDFA": 0.0,
+      "Dendritic_ProtonAligned_SelfOnly": 0.0938,
+      "Dendritic_ProtonAligned_Full": 0.375
+    },
+    "methods": {
+      "FullBackpropAdapter": {
+        "test_acc": {
+          "mean": 0.9857,
+          "std": 0.0023,
+          "values": [
+            0.9883,
+            0.9844,
+            0.9844
+          ]
+        },
+        "train_time_s": {
+          "mean": 13.9985,
+          "std": 1.8225,
+          "values": [
+            16.1027,
+            12.9192,
+            12.9737
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "LastLayerOnlyAdapter": {
+        "test_acc": {
+          "mean": 0.2943,
+          "std": 0.081,
+          "values": [
+            0.3672,
+            0.3086,
+            0.207
+          ]
+        },
+        "train_time_s": {
+          "mean": 6.8114,
+          "std": 0.064,
+          "values": [
+            6.8851,
+            6.7787,
+            6.7704
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "ForwardSPSA_Adapter": {
+        "test_acc": {
+          "mean": 0.8229,
+          "std": 0.0215,
+          "values": [
+            0.8438,
+            0.8008,
+            0.8242
+          ]
+        },
+        "train_time_s": {
+          "mean": 26.2883,
+          "std": 0.255,
+          "values": [
+            26.5827,
+            26.1356,
+            26.1468
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "Dendritic_RandomDFA": {
+        "test_acc": {
+          "mean": 0.2826,
+          "std": 0.0453,
+          "values": [
+            0.3047,
+            0.3125,
+            0.2305
+          ]
+        },
+        "train_time_s": {
+          "mean": 7.3937,
+          "std": 0.2014,
+          "values": [
+            7.6241,
+            7.3064,
+            7.2507
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "Dendritic_IdentityDFA": {
+        "test_acc": {
+          "mean": 0.2266,
+          "std": 0.0256,
+          "values": [
+            0.2305,
+            0.25,
+            0.1992
+          ]
+        },
+        "train_time_s": {
+          "mean": 7.2358,
+          "std": 0.0264,
+          "values": [
+            7.2549,
+            7.2469,
+            7.2057
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "Dendritic_ProtonAligned_SelfOnly": {
+        "test_acc": {
+          "mean": 0.2435,
+          "std": 0.0148,
+          "values": [
+            0.2539,
+            0.2266,
+            0.25
+          ]
+        },
+        "train_time_s": {
+          "mean": 7.3444,
+          "std": 0.0958,
+          "values": [
+            7.4549,
+            7.2943,
+            7.2839
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.7642,
+          "std": 0.0213,
+          "values": [
+            0.7772,
+            0.7395,
+            0.7758
+          ]
+        }
+      },
+      "Dendritic_ProtonAligned_Full": {
+        "test_acc": {
+          "mean": 0.9792,
+          "std": 0.0023,
+          "values": [
+            0.9805,
+            0.9766,
+            0.9805
+          ]
+        },
+        "train_time_s": {
+          "mean": 7.991,
+          "std": 0.1249,
+          "values": [
+            8.0218,
+            8.0976,
+            7.8536
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 5.6983,
+          "std": 0.0605,
+          "values": [
+            5.7667,
+            5.6758,
+            5.6522
+          ]
+        }
+      }
+    },
+    "gradient_alignment_seed0": {
+      "Dendritic_RandomDFA": {
+        "6": {
+          "cos_all": 0.0042906105518341064,
+          "cos_readout": 0.018877875059843063,
+          "cos_context": 0.0
+        },
+        "12": {
+          "cos_all": -0.008429552428424358,
+          "cos_readout": -0.036911677569150925,
+          "cos_context": 0.0
+        },
+        "18": {
+          "cos_all": -0.02246970683336258,
+          "cos_readout": -0.022469695657491684,
+          "cos_context": 0.0
+        },
+        "23": {
+          "cos_all": 0.04314896836876869,
+          "cos_readout": 0.04314896836876869,
+          "cos_context": 0.0
+        }
+      },
+      "Dendritic_IdentityDFA": {
+        "6": {
+          "cos_all": 0.0571787990629673,
+          "cos_readout": 0.2515758275985718,
+          "cos_context": 0.0
+        },
+        "12": {
+          "cos_all": 0.057000987231731415,
+          "cos_readout": 0.24959830939769745,
+          "cos_context": 0.0
+        },
+        "18": {
+          "cos_all": 0.6441353559494019,
+          "cos_readout": 0.6441353559494019,
+          "cos_context": 0.0
+        },
+        "23": {
+          "cos_all": 1.0000004768371582,
+          "cos_readout": 1.000000238418579,
+          "cos_context": 0.0
+        }
+      },
+      "Dendritic_ProtonAligned_SelfOnly": {
+        "6": {
+          "cos_all": 0.08582358062267303,
+          "cos_readout": 0.37760740518569946,
+          "cos_context": 0.0
+        },
+        "12": {
+          "cos_all": 0.08920175582170486,
+          "cos_readout": 0.3906003534793854,
+          "cos_context": 0.0
+        },
+        "18": {
+          "cos_all": 0.870512843132019,
+          "cos_readout": 0.870512843132019,
+          "cos_context": 0.0
+        },
+        "23": {
+          "cos_all": 1.0000004768371582,
+          "cos_readout": 1.000000238418579,
+          "cos_context": 0.0
+        }
+      },
+      "Dendritic_ProtonAligned_Full": {
+        "6": {
+          "cos_all": 0.7490969300270081,
+          "cos_readout": 0.5989487767219543,
+          "cos_context": 0.7566462159156799
+        },
+        "12": {
+          "cos_all": 0.747948408126831,
+          "cos_readout": 0.5705531239509583,
+          "cos_context": 0.7567378878593445
+        },
+        "18": {
+          "cos_all": 0.8792555928230286,
+          "cos_readout": 0.8792552947998047,
+          "cos_context": 0.5363060235977173
+        },
+        "23": {
+          "cos_all": 1.0000004768371582,
+          "cos_readout": 1.000000238418579,
+          "cos_context": 0.0
+        }
+      }
+    }
+  },
+  "test_A2_multilayer_active_attn": {
+    "multi_layer_attn": true,
+    "canonical_proton_acc": {
+      "mean": 1.0,
+      "std": 0.0,
+      "values": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "param_counts": {
+      "FullBackpropAdapter": 24576,
+      "LastLayerOnlyAdapter": 24576,
+      "ForwardSPSA_Adapter": 24576,
+      "Dendritic_RandomDFA": 24576,
+      "Dendritic_StaticCanonicalCal": 24576,
+      "Dendritic_UnsupStreamCal": 24576
+    },
+    "static_apical_mb": {
+      "FullBackpropAdapter": 0.0,
+      "LastLayerOnlyAdapter": 0.0,
+      "ForwardSPSA_Adapter": 0.0,
+      "Dendritic_RandomDFA": 0.25,
+      "Dendritic_StaticCanonicalCal": 0.4219,
+      "Dendritic_UnsupStreamCal": 0.4219
+    },
+    "methods": {
+      "FullBackpropAdapter": {
+        "test_acc": {
+          "mean": 0.9883,
+          "std": 0.0068,
+          "values": [
+            0.9961,
+            0.9844,
+            0.9844
+          ]
+        },
+        "train_time_s": {
+          "mean": 13.0312,
+          "std": 0.2037,
+          "values": [
+            12.9362,
+            13.265,
+            12.8924
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "LastLayerOnlyAdapter": {
+        "test_acc": {
+          "mean": 0.2956,
+          "std": 0.026,
+          "values": [
+            0.3086,
+            0.3125,
+            0.2656
+          ]
+        },
+        "train_time_s": {
+          "mean": 6.7534,
+          "std": 0.0556,
+          "values": [
+            6.7615,
+            6.8046,
+            6.6942
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "ForwardSPSA_Adapter": {
+        "test_acc": {
+          "mean": 0.5286,
+          "std": 0.1424,
+          "values": [
+            0.375,
+            0.5547,
+            0.6562
+          ]
+        },
+        "train_time_s": {
+          "mean": 26.0819,
+          "std": 0.0429,
+          "values": [
+            26.1184,
+            26.0927,
+            26.0347
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "Dendritic_RandomDFA": {
+        "test_acc": {
+          "mean": 0.2305,
+          "std": 0.0334,
+          "values": [
+            0.1992,
+            0.2266,
+            0.2656
+          ]
+        },
+        "train_time_s": {
+          "mean": 7.3182,
+          "std": 0.0464,
+          "values": [
+            7.2948,
+            7.3717,
+            7.2882
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "Dendritic_StaticCanonicalCal": {
+        "test_acc": {
+          "mean": 0.7734,
+          "std": 0.3282,
+          "values": [
+            0.3945,
+            0.957,
+            0.9688
+          ]
+        },
+        "train_time_s": {
+          "mean": 8.0759,
+          "std": 0.2065,
+          "values": [
+            7.89,
+            8.2982,
+            8.0396
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 5.6218,
+          "std": 0.0458,
+          "values": [
+            5.6027,
+            5.6741,
+            5.5888
+          ]
+        }
+      },
+      "Dendritic_UnsupStreamCal": {
+        "test_acc": {
+          "mean": 0.8906,
+          "std": 0.0678,
+          "values": [
+            0.9648,
+            0.875,
+            0.832
+          ]
+        },
+        "train_time_s": {
+          "mean": 7.9791,
+          "std": 0.039,
+          "values": [
+            7.9658,
+            7.9486,
+            8.0231
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 5.6838,
+          "std": 0.0591,
+          "values": [
+            5.6409,
+            5.6593,
+            5.7512
+          ]
+        }
+      }
+    },
+    "gradient_alignment_seed0": {
+      "Dendritic_RandomDFA": {
+        "6": {
+          "cos_all": 0.012856237590312958,
+          "cos_readout": 0.055613160133361816,
+          "cos_context": 0.0
+        },
+        "12": {
+          "cos_all": -0.01781127043068409,
+          "cos_readout": -0.07020575553178787,
+          "cos_context": 0.0
+        },
+        "18": {
+          "cos_all": -0.04782731086015701,
+          "cos_readout": -0.047828637063503265,
+          "cos_context": 0.0
+        },
+        "23": {
+          "cos_all": 0.04812169075012207,
+          "cos_readout": 0.048121705651283264,
+          "cos_context": 0.0
+        }
+      },
+      "Dendritic_StaticCanonicalCal": {
+        "6": {
+          "cos_all": 0.054185204207897186,
+          "cos_readout": 0.03835977241396904,
+          "cos_context": 0.06187758222222328
+        },
+        "12": {
+          "cos_all": 0.07026602327823639,
+          "cos_readout": 0.042164698243141174,
+          "cos_context": 0.14636379480361938
+        },
+        "18": {
+          "cos_all": 0.9418985247612,
+          "cos_readout": 0.941907525062561,
+          "cos_context": 0.6793965101242065
+        },
+        "23": {
+          "cos_all": 1.0000001192092896,
+          "cos_readout": 1.0000001192092896,
+          "cos_context": 0.0
+        }
+      },
+      "Dendritic_UnsupStreamCal": {
+        "6": {
+          "cos_all": 0.724774181842804,
+          "cos_readout": 0.7017230987548828,
+          "cos_context": 0.7260845303535461
+        },
+        "12": {
+          "cos_all": 0.6533803939819336,
+          "cos_readout": 0.7754876613616943,
+          "cos_context": 0.6444868445396423
+        },
+        "18": {
+          "cos_all": 0.9449643492698669,
+          "cos_readout": 0.94497150182724,
+          "cos_context": 0.7246774435043335
+        },
+        "23": {
+          "cos_all": 1.0000001192092896,
+          "cos_readout": 1.0000001192092896,
+          "cos_context": 0.0
+        }
+      }
+    }
+  },
+  "test_B_continual": {
+    "param_counts": {
+      "FullBackpropAdapter": 32768,
+      "FullBackprop_FusiFuseON": 32768,
+      "LastLayerOnlyAdapter": 32768,
+      "ForwardSPSA_Adapter": 32768,
+      "Dendritic_FuseOFF": 32768,
+      "Dendritic_FusiFuseON": 32768
+    },
+    "methods": {
+      "FullBackpropAdapter": {
+        "final_acc": {
+          "mean": 0.2974,
+          "std": 0.0415,
+          "values": [
+            0.2578,
+            0.2938,
+            0.3406
+          ]
+        },
+        "bwt": {
+          "mean": -0.5382,
+          "std": 0.1457,
+          "values": [
+            -0.4312,
+            -0.4792,
+            -0.7042
+          ]
+        },
+        "matrix_seed0": [
+          [
+            0.975,
+            0.1187,
+            0.4125,
+            0.2437
+          ],
+          [
+            0.3,
+            0.8438,
+            0.1313,
+            0.2313
+          ],
+          [
+            0.3,
+            0.2062,
+            0.2375,
+            0.2812
+          ],
+          [
+            0.2313,
+            0.2687,
+            0.2625,
+            0.2687
+          ]
+        ]
+      },
+      "FullBackprop_FusiFuseON": {
+        "final_acc": {
+          "mean": 0.9672,
+          "std": 0.0056,
+          "values": [
+            0.9688,
+            0.9719,
+            0.9609
+          ]
+        },
+        "bwt": {
+          "mean": -0.0069,
+          "std": 0.0073,
+          "values": [
+            -0.0,
+            -0.0063,
+            -0.0146
+          ]
+        },
+        "matrix_seed0": [
+          [
+            0.9625,
+            0.225,
+            0.3375,
+            0.25
+          ],
+          [
+            0.9563,
+            0.9375,
+            0.225,
+            0.2375
+          ],
+          [
+            0.9625,
+            0.9437,
+            0.9875,
+            0.3125
+          ],
+          [
+            0.95,
+            0.9437,
+            0.9938,
+            0.9875
+          ]
+        ]
+      },
+      "LastLayerOnlyAdapter": {
+        "final_acc": {
+          "mean": 0.2396,
+          "std": 0.0181,
+          "values": [
+            0.2562,
+            0.2422,
+            0.2203
+          ]
+        },
+        "bwt": {
+          "mean": -0.0264,
+          "std": 0.0359,
+          "values": [
+            -0.0583,
+            -0.0333,
+            0.0125
+          ]
+        },
+        "matrix_seed0": [
+          [
+            0.3125,
+            0.2625,
+            0.2062,
+            0.2125
+          ],
+          [
+            0.2188,
+            0.2812,
+            0.175,
+            0.2812
+          ],
+          [
+            0.2125,
+            0.25,
+            0.3312,
+            0.3812
+          ],
+          [
+            0.2062,
+            0.2437,
+            0.3,
+            0.275
+          ]
+        ]
+      },
+      "ForwardSPSA_Adapter": {
+        "final_acc": {
+          "mean": 0.3844,
+          "std": 0.0491,
+          "values": [
+            0.3625,
+            0.35,
+            0.4406
+          ]
+        },
+        "bwt": {
+          "mean": -0.3451,
+          "std": 0.0158,
+          "values": [
+            -0.3563,
+            -0.3521,
+            -0.3271
+          ]
+        },
+        "matrix_seed0": [
+          [
+            0.825,
+            0.2313,
+            0.3125,
+            0.3125
+          ],
+          [
+            0.525,
+            0.6813,
+            0.3063,
+            0.2625
+          ],
+          [
+            0.3375,
+            0.425,
+            0.5563,
+            0.275
+          ],
+          [
+            0.2938,
+            0.3125,
+            0.3875,
+            0.4562
+          ]
+        ]
+      },
+      "Dendritic_FuseOFF": {
+        "final_acc": {
+          "mean": 0.4109,
+          "std": 0.0311,
+          "values": [
+            0.4281,
+            0.4297,
+            0.375
+          ]
+        },
+        "bwt": {
+          "mean": -0.7271,
+          "std": 0.0581,
+          "values": [
+            -0.6792,
+            -0.7104,
+            -0.7917
+          ]
+        },
+        "matrix_seed0": [
+          [
+            0.9625,
+            0.1437,
+            0.3812,
+            0.2625
+          ],
+          [
+            0.3063,
+            0.9125,
+            0.1688,
+            0.2875
+          ],
+          [
+            0.325,
+            0.2188,
+            0.95,
+            0.225
+          ],
+          [
+            0.2313,
+            0.2687,
+            0.2875,
+            0.925
+          ]
+        ]
+      },
+      "Dendritic_FusiFuseON": {
+        "final_acc": {
+          "mean": 0.95,
+          "std": 0.0087,
+          "values": [
+            0.9406,
+            0.9516,
+            0.9578
+          ]
+        },
+        "bwt": {
+          "mean": 0.0042,
+          "std": 0.0055,
+          "values": [
+            0.0104,
+            0.0021,
+            0.0
+          ]
+        },
+        "matrix_seed0": [
+          [
+            0.9,
+            0.1437,
+            0.4,
+            0.2062
+          ],
+          [
+            0.8938,
+            0.9187,
+            0.2188,
+            0.3688
+          ],
+          [
+            0.9062,
+            0.9437,
+            0.975,
+            0.2188
+          ],
+          [
+            0.9062,
+            0.9437,
+            0.975,
+            0.9375
+          ]
+        ]
+      }
+    }
+  },
+  "test_C_gemma3_real": {
+    "d_model": 1152,
+    "layers": [
+      4,
+      8,
+      12,
+      18,
+      24
+    ],
+    "domains": [
+      "domain_python_async",
+      "domain_python_pandas",
+      "domain_cpp_memory",
+      "domain_rust_borrow",
+      "domain_json_tools",
+      "domain_quantum_physics",
+      "domain_organic_chem",
+      "domain_policy_alpha"
+    ],
+    "surrogate_fit_cos_seed0": [
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "param_counts": {
+      "FullBackpropAdapter": 147456,
+      "LastLayerOnlyAdapter": 147456,
+      "ForwardSPSA_Adapter": 147456,
+      "Dendritic_RandomDFA": 147456,
+      "Dendritic_ProtonAligned": 147456
+    },
+    "static_apical_mb": {
+      "FullBackpropAdapter": 0.0,
+      "LastLayerOnlyAdapter": 0.0,
+      "ForwardSPSA_Adapter": 0.0,
+      "Dendritic_RandomDFA": 20.25,
+      "Dendritic_ProtonAligned": 1.688
+    },
+    "methods": {
+      "FullBackpropAdapter": {
+        "test_acc": {
+          "mean": 0.8696,
+          "std": 0.0,
+          "values": [
+            0.8696,
+            0.8696,
+            0.8696
+          ]
+        },
+        "train_time_s": {
+          "mean": 3.0759,
+          "std": 0.2502,
+          "values": [
+            2.7882,
+            3.2428,
+            3.1965
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "LastLayerOnlyAdapter": {
+        "test_acc": {
+          "mean": 0.8696,
+          "std": 0.0,
+          "values": [
+            0.8696,
+            0.8696,
+            0.8696
+          ]
+        },
+        "train_time_s": {
+          "mean": 1.8836,
+          "std": 0.1086,
+          "values": [
+            1.7593,
+            1.9596,
+            1.932
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "ForwardSPSA_Adapter": {
+        "test_acc": {
+          "mean": 0.3478,
+          "std": 0.087,
+          "values": [
+            0.3478,
+            0.2609,
+            0.4348
+          ]
+        },
+        "train_time_s": {
+          "mean": 6.6889,
+          "std": 0.8204,
+          "values": [
+            5.7424,
+            7.1978,
+            7.1264
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "Dendritic_RandomDFA": {
+        "test_acc": {
+          "mean": 0.1014,
+          "std": 0.0664,
+          "values": [
+            0.0435,
+            0.087,
+            0.1739
+          ]
+        },
+        "train_time_s": {
+          "mean": 3.0309,
+          "std": 0.3857,
+          "values": [
+            2.5856,
+            3.2481,
+            3.2591
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.0,
+          "std": 0.0,
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "Dendritic_ProtonAligned": {
+        "test_acc": {
+          "mean": 0.8261,
+          "std": 0.087,
+          "values": [
+            0.913,
+            0.7391,
+            0.8261
+          ]
+        },
+        "train_time_s": {
+          "mean": 2.3885,
+          "std": 0.026,
+          "values": [
+            2.4018,
+            2.3585,
+            2.4052
+          ]
+        },
+        "calibration_time_s": {
+          "mean": 0.5302,
+          "std": 0.0101,
+          "values": [
+            0.5191,
+            0.539,
+            0.5324
+          ]
+        }
+      }
+    },
+    "gradient_alignment_seed0": {
+      "Dendritic_RandomDFA": {
+        "0": {
+          "cos_all": 0.004290224984288216
+        },
+        "1": {
+          "cos_all": 0.005284604616463184
+        },
+        "2": {
+          "cos_all": 0.007720404304563999
+        },
+        "3": {
+          "cos_all": -0.016147058457136154
+        }
+      },
+      "Dendritic_ProtonAligned": {
+        "0": {
+          "cos_all": 0.8207592368125916
+        },
+        "1": {
+          "cos_all": 0.9099711179733276
+        },
+        "2": {
+          "cos_all": 0.9781398773193359
+        },
+        "3": {
+          "cos_all": 1.0
+        }
+      }
+    }
+  },
+  "test_D_depth_scaling": {
+    "config": {
+      "d_model": 512,
+      "seq_len": 128,
+      "n_heads": 8,
+      "d_ff": 2048,
+      "batch_size": 2,
+      "rank": 16,
+      "apical_rank_self": 32,
+      "apical_rank_cross": 16,
+      "cal_config": {
+        "batch_size": 2,
+        "seq_len": 8,
+        "n_probes": 32
+      }
+    },
+    "depths": {
+      "8": {
+        "adapter_layers": [
+          2,
+          4,
+          6,
+          7
+        ],
+        "dendritic_onetime_calibration_s": 3.587,
+        "methods": {
+          "FullBackpropAdapter": {
+            "autograd_saved_mb": 30.147,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 30.147,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 30.147,
+            "step_time_ms": {
+              "mean": 159.6699,
+              "std": 2.044,
+              "values": [
+                161.7323,
+                157.6449,
+                159.6326
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "DendriticPlasticBlock": {
+            "autograd_saved_mb": 0.0,
+            "local_cache_mb": 4.148,
+            "saved_activation_mb": 4.148,
+            "static_apical_buffers_mb": 1.875,
+            "total_update_footprint_mb": 6.023,
+            "step_time_ms": {
+              "mean": 99.2145,
+              "std": 1.144,
+              "values": [
+                100.5164,
+                98.37,
+                98.757
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "LastLayerOnlyAdapter": {
+            "autograd_saved_mb": 1.127,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 1.127,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 1.127,
+            "step_time_ms": {
+              "mean": 94.8821,
+              "std": 0.8948,
+              "values": [
+                95.7761,
+                93.9866,
+                94.8837
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "ForwardSPSA_Adapter": {
+            "autograd_saved_mb": 0.0,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 0.0,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 0.0,
+            "step_time_ms": {
+              "mean": 187.9329,
+              "std": 3.207,
+              "values": [
+                191.0922,
+                184.6802,
+                188.0264
+              ]
+            },
+            "trainable_params": 65536
+          }
+        },
+        "dendritic_vs_backprop": {
+          "activation_memory_reduction_x": 7.27,
+          "total_footprint_reduction_x": 5.01,
+          "step_speedup_x": 1.61
+        }
+      },
+      "16": {
+        "adapter_layers": [
+          4,
+          8,
+          12,
+          15
+        ],
+        "dendritic_onetime_calibration_s": 8.235,
+        "methods": {
+          "FullBackpropAdapter": {
+            "autograd_saved_mb": 63.17,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 63.17,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 63.17,
+            "step_time_ms": {
+              "mean": 322.7586,
+              "std": 0.7728,
+              "values": [
+                323.6237,
+                322.1364,
+                322.5157
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "DendriticPlasticBlock": {
+            "autograd_saved_mb": 0.0,
+            "local_cache_mb": 4.148,
+            "saved_activation_mb": 4.148,
+            "static_apical_buffers_mb": 1.875,
+            "total_update_footprint_mb": 6.023,
+            "step_time_ms": {
+              "mean": 189.8889,
+              "std": 1.9809,
+              "values": [
+                187.6737,
+                190.5031,
+                191.4899
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "LastLayerOnlyAdapter": {
+            "autograd_saved_mb": 1.127,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 1.127,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 1.127,
+            "step_time_ms": {
+              "mean": 185.9215,
+              "std": 0.2836,
+              "values": [
+                186.2404,
+                185.6976,
+                185.8264
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "ForwardSPSA_Adapter": {
+            "autograd_saved_mb": 0.0,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 0.0,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 0.0,
+            "step_time_ms": {
+              "mean": 364.3994,
+              "std": 5.5993,
+              "values": [
+                362.2404,
+                360.2011,
+                370.7568
+              ]
+            },
+            "trainable_params": 65536
+          }
+        },
+        "dendritic_vs_backprop": {
+          "activation_memory_reduction_x": 15.23,
+          "total_footprint_reduction_x": 10.49,
+          "step_speedup_x": 1.7
+        }
+      },
+      "32": {
+        "adapter_layers": [
+          8,
+          16,
+          24,
+          31
+        ],
+        "dendritic_onetime_calibration_s": 17.527,
+        "methods": {
+          "FullBackpropAdapter": {
+            "autograd_saved_mb": 129.217,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 129.217,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 129.217,
+            "step_time_ms": {
+              "mean": 710.8904,
+              "std": 6.8618,
+              "values": [
+                708.3451,
+                705.6649,
+                718.6611
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "DendriticPlasticBlock": {
+            "autograd_saved_mb": 0.0,
+            "local_cache_mb": 4.148,
+            "saved_activation_mb": 4.148,
+            "static_apical_buffers_mb": 1.875,
+            "total_update_footprint_mb": 6.023,
+            "step_time_ms": {
+              "mean": 390.3969,
+              "std": 10.1791,
+              "values": [
+                379.746,
+                391.4173,
+                400.0274
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "LastLayerOnlyAdapter": {
+            "autograd_saved_mb": 1.127,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 1.127,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 1.127,
+            "step_time_ms": {
+              "mean": 362.5578,
+              "std": 3.2102,
+              "values": [
+                363.0793,
+                359.1187,
+                365.4753
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "ForwardSPSA_Adapter": {
+            "autograd_saved_mb": 0.0,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 0.0,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 0.0,
+            "step_time_ms": {
+              "mean": 721.5965,
+              "std": 7.5013,
+              "values": [
+                717.3159,
+                717.2156,
+                730.2581
+              ]
+            },
+            "trainable_params": 65536
+          }
+        },
+        "dendritic_vs_backprop": {
+          "activation_memory_reduction_x": 31.15,
+          "total_footprint_reduction_x": 21.45,
+          "step_speedup_x": 1.82
+        }
+      },
+      "64": {
+        "adapter_layers": [
+          16,
+          32,
+          48,
+          63
+        ],
+        "dendritic_onetime_calibration_s": 36.158,
+        "methods": {
+          "FullBackpropAdapter": {
+            "autograd_saved_mb": 261.311,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 261.311,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 261.311,
+            "step_time_ms": {
+              "mean": 1346.8006,
+              "std": 25.1231,
+              "values": [
+                1358.0651,
+                1364.32,
+                1318.0166
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "DendriticPlasticBlock": {
+            "autograd_saved_mb": 0.0,
+            "local_cache_mb": 4.148,
+            "saved_activation_mb": 4.148,
+            "static_apical_buffers_mb": 1.875,
+            "total_update_footprint_mb": 6.023,
+            "step_time_ms": {
+              "mean": 740.3558,
+              "std": 7.3772,
+              "values": [
+                734.2342,
+                738.2864,
+                748.5467
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "LastLayerOnlyAdapter": {
+            "autograd_saved_mb": 1.127,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 1.127,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 1.127,
+            "step_time_ms": {
+              "mean": 744.3846,
+              "std": 9.5701,
+              "values": [
+                733.4401,
+                751.18,
+                748.5338
+              ]
+            },
+            "trainable_params": 65536
+          },
+          "ForwardSPSA_Adapter": {
+            "autograd_saved_mb": 0.0,
+            "local_cache_mb": 0.0,
+            "saved_activation_mb": 0.0,
+            "static_apical_buffers_mb": 0.0,
+            "total_update_footprint_mb": 0.0,
+            "step_time_ms": {
+              "mean": 1455.0174,
+              "std": 0.6386,
+              "values": [
+                1455.6106,
+                1455.1001,
+                1454.3415
+              ]
+            },
+            "trainable_params": 65536
+          }
+        },
+        "dendritic_vs_backprop": {
+          "activation_memory_reduction_x": 63.0,
+          "total_footprint_reduction_x": 43.39,
+          "step_speedup_x": 1.82
+        }
+      }
+    },
+    "llama3_8b_projection": {
+      "config": {
+        "d_model": 4096,
+        "n_heads": 32,
+        "active_apical_layers": 3,
+        "r_self": 64,
+        "r_cross": 32
+      },
+      "dense_fp32_mb": 6528.0,
+      "factored_fp32_mb": 102.0,
+      "factored_bf16_mb": 51.0,
+      "compression_ratio_fp32_x": 64.0,
+      "compression_ratio_bf16_x": 128.0
+    }
+  }
+}

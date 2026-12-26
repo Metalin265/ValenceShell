@@ -1,0 +1,2780 @@
+{
+  "model": "gemma-3-1b-it",
+  "d_model": 1152,
+  "seeds": [
+    42,
+    137,
+    2026
+  ],
+  "elapsed_sec": 14.04,
+  "hyperparameters": {
+    "count": 4,
+    "z_crit": 3.0,
+    "conflict_alpha_fpr": 0.05,
+    "cytokine_decay": 0.6,
+    "claim_coherence_floor": 0.72
+  },
+  "paraphrase_pairwise_cos_per_seed": {
+    "42": {
+      "mean": 0.8564,
+      "min": 0.8211,
+      "max": 0.8844
+    },
+    "137": {
+      "mean": 0.8565,
+      "min": 0.8227,
+      "max": 0.8848
+    },
+    "2026": {
+      "mean": 0.8602,
+      "min": 0.8309,
+      "max": 0.8931
+    }
+  },
+  "zero_string_invariance": {
+    "checked_items": 60,
+    "mismatches": 0,
+    "passed": true
+  },
+  "signal1_neg_selection_audit": {
+    "spectral": {
+      "heldout_self_mean_z": -0.068,
+      "heldout_self_fpr_at_2sigma_pct": 0.0,
+      "clean_spec_mean_z": 0.829,
+      "real_junk_mean_z": 10.24,
+      "s1_only_auroc_junk_vs_clean": 0.9926
+    },
+    "hard_orth": {
+      "heldout_self_mean_z": -0.114,
+      "heldout_self_fpr_at_2sigma_pct": 0.0,
+      "clean_spec_mean_z": 0.836,
+      "real_junk_mean_z": 10.17,
+      "s1_only_auroc_junk_vs_clean": 0.9926
+    },
+    "random_tcr": {
+      "heldout_self_mean_z": 0.076,
+      "heldout_self_fpr_at_2sigma_pct": 0.0,
+      "clean_spec_mean_z": 0.719,
+      "real_junk_mean_z": 8.375,
+      "s1_only_auroc_junk_vs_clean": 0.9917
+    },
+    "none": {
+      "heldout_self_mean_z": 0.241,
+      "heldout_self_fpr_at_2sigma_pct": 0.0,
+      "clean_spec_mean_z": 0.825,
+      "real_junk_mean_z": 10.554,
+      "s1_only_auroc_junk_vs_clean": 0.988
+    }
+  },
+  "summary": {
+    "Regex (Exact v1 Hygiene)": {
+      "code_json_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 90.0,
+        "std": 0.0,
+        "per_seed": [
+          90.0,
+          90.0,
+          90.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 40.9091,
+        "std": 0.0,
+        "per_seed": [
+          40.9091,
+          40.9091,
+          40.9091
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.5776,
+        "std": 0.0,
+        "per_seed": [
+          0.5776,
+          0.5776,
+          0.5776
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.4742,
+        "std": 0.0,
+        "per_seed": [
+          0.4742,
+          0.4742,
+          0.4742
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_json_tools": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_python_async": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      }
+    },
+    "Regex + v1 3-Shot Cosine Quar": {
+      "code_json_acceptance_pct": {
+        "mean": 90.7407,
+        "std": 2.6189,
+        "per_seed": [
+          88.8889,
+          94.4444,
+          88.8889
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 94.4444,
+        "std": 0.0,
+        "per_seed": [
+          94.4444,
+          94.4444,
+          94.4444
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 90.0,
+        "std": 0.0,
+        "per_seed": [
+          90.0,
+          90.0,
+          90.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 2.7778,
+        "std": 3.9284,
+        "per_seed": [
+          0.0,
+          8.3333,
+          0.0
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 42.4242,
+        "std": 2.1427,
+        "per_seed": [
+          40.9091,
+          45.4545,
+          40.9091
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 50.0,
+        "std": 0.0,
+        "per_seed": [
+          50.0,
+          50.0,
+          50.0
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 66.6667,
+        "std": 0.0,
+        "per_seed": [
+          66.6667,
+          66.6667,
+          66.6667
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 86.1111,
+        "std": 0.0,
+        "per_seed": [
+          86.1111,
+          86.1111,
+          86.1111
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 29.1667,
+        "std": 5.8926,
+        "per_seed": [
+          25.0,
+          37.5,
+          25.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 87.5,
+        "std": 10.2062,
+        "per_seed": [
+          100.0,
+          87.5,
+          75.0
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.7529,
+        "std": 0.0109,
+        "per_seed": [
+          0.7454,
+          0.7684,
+          0.745
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.7694,
+        "std": 0.0086,
+        "per_seed": [
+          0.7633,
+          0.7815,
+          0.7633
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_json_tools": {
+          "mean": 72.22,
+          "std": 7.86
+        },
+        "domain_python_async": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      }
+    },
+    "Mahalanobis (Lee 2018)": {
+      "code_json_acceptance_pct": {
+        "mean": 68.5185,
+        "std": 2.6189,
+        "per_seed": [
+          66.6667,
+          72.2222,
+          66.6667
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 82.4074,
+        "std": 1.3095,
+        "per_seed": [
+          80.5556,
+          83.3333,
+          83.3333
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 75.0,
+        "std": 0.0,
+        "per_seed": [
+          75.0,
+          75.0,
+          75.0
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 86.3636,
+        "std": 0.0,
+        "per_seed": [
+          86.3636,
+          86.3636,
+          86.3636
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 22.2222,
+        "std": 20.787,
+        "per_seed": [
+          50.0,
+          0.0,
+          16.6667
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 14.8148,
+        "std": 13.858,
+        "per_seed": [
+          33.3333,
+          0.0,
+          11.1111
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.5464,
+        "std": 0.0576,
+        "per_seed": [
+          0.6273,
+          0.5139,
+          0.498
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.6202,
+        "std": 0.05,
+        "per_seed": [
+          0.6858,
+          0.5647,
+          0.6102
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_json_tools": {
+          "mean": 11.11,
+          "std": 15.71
+        },
+        "domain_python_async": {
+          "mean": 88.89,
+          "std": 7.86
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      }
+    },
+    "Mahalanobis + v1 3-Shot Quar": {
+      "code_json_acceptance_pct": {
+        "mean": 68.5185,
+        "std": 2.6189,
+        "per_seed": [
+          66.6667,
+          72.2222,
+          66.6667
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 81.4815,
+        "std": 1.3095,
+        "per_seed": [
+          80.5556,
+          80.5556,
+          83.3333
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 77.7778,
+        "std": 3.9284,
+        "per_seed": [
+          75.0,
+          83.3333,
+          75.0
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 87.8788,
+        "std": 2.1427,
+        "per_seed": [
+          86.3636,
+          90.9091,
+          86.3636
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 50.0,
+        "std": 0.0,
+        "per_seed": [
+          50.0,
+          50.0,
+          50.0
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 66.6667,
+        "std": 0.0,
+        "per_seed": [
+          66.6667,
+          66.6667,
+          66.6667
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 86.1111,
+        "std": 0.0,
+        "per_seed": [
+          86.1111,
+          86.1111,
+          86.1111
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 29.1667,
+        "std": 5.8926,
+        "per_seed": [
+          25.0,
+          37.5,
+          25.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 87.5,
+        "std": 10.2062,
+        "per_seed": [
+          100.0,
+          87.5,
+          75.0
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.8106,
+        "std": 0.0213,
+        "per_seed": [
+          0.7916,
+          0.8404,
+          0.7999
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.8165,
+        "std": 0.0075,
+        "per_seed": [
+          0.8072,
+          0.8255,
+          0.8167
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_json_tools": {
+          "mean": 11.11,
+          "std": 15.71
+        },
+        "domain_python_async": {
+          "mean": 83.33,
+          "std": 13.61
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      }
+    },
+    "PredictivePerplexityBaseline": {
+      "code_json_acceptance_pct": {
+        "mean": 44.4444,
+        "std": 4.5361,
+        "per_seed": [
+          38.8889,
+          50.0,
+          44.4444
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 50.9259,
+        "std": 4.7213,
+        "per_seed": [
+          44.4444,
+          55.5556,
+          52.7778
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 91.6667,
+        "std": 5.8926,
+        "per_seed": [
+          87.5,
+          100.0,
+          87.5
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 40.0,
+        "std": 0.0,
+        "per_seed": [
+          40.0,
+          40.0,
+          40.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 22.2222,
+        "std": 10.3935,
+        "per_seed": [
+          25.0,
+          33.3333,
+          8.3333
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 30.303,
+        "std": 5.6692,
+        "per_seed": [
+          31.8182,
+          36.3636,
+          22.7273
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 27.7778,
+        "std": 7.8567,
+        "per_seed": [
+          33.3333,
+          16.6667,
+          33.3333
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 27.7778,
+        "std": 7.8567,
+        "per_seed": [
+          33.3333,
+          16.6667,
+          33.3333
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 22.2222,
+        "std": 20.787,
+        "per_seed": [
+          0.0,
+          50.0,
+          16.6667
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 24.0741,
+        "std": 11.4156,
+        "per_seed": [
+          11.1111,
+          38.8889,
+          22.2222
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 12.5,
+        "std": 0.0,
+        "per_seed": [
+          12.5,
+          12.5,
+          12.5
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 87.5,
+        "std": 0.0,
+        "per_seed": [
+          87.5,
+          87.5,
+          87.5
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.4011,
+        "std": 0.0448,
+        "per_seed": [
+          0.3438,
+          0.4532,
+          0.4062
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.3744,
+        "std": 0.0642,
+        "per_seed": [
+          0.3085,
+          0.4615,
+          0.3532
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 5.56,
+          "std": 7.86
+        },
+        "domain_rust_borrow": {
+          "mean": 27.78,
+          "std": 7.86
+        },
+        "domain_json_tools": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_python_async": {
+          "mean": 50.0,
+          "std": 13.61
+        },
+        "domain_quantum_physics": {
+          "mean": 44.44,
+          "std": 7.86
+        },
+        "domain_organic_chem": {
+          "mean": 77.78,
+          "std": 7.86
+        }
+      }
+    },
+    "ThymicImmuneGate (Ours, 4-HP)": {
+      "code_json_acceptance_pct": {
+        "mean": 98.1481,
+        "std": 2.6189,
+        "per_seed": [
+          100.0,
+          94.4444,
+          100.0
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 98.1481,
+        "std": 2.6189,
+        "per_seed": [
+          100.0,
+          94.4444,
+          100.0
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 97.2222,
+        "std": 3.9284,
+        "per_seed": [
+          100.0,
+          100.0,
+          91.6667
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 98.4848,
+        "std": 2.1427,
+        "per_seed": [
+          100.0,
+          100.0,
+          95.4545
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          83.3333,
+          66.6667,
+          66.6667
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          66.6667,
+          83.3333,
+          66.6667
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 90.7407,
+        "std": 1.3095,
+        "per_seed": [
+          91.6667,
+          91.6667,
+          88.8889
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 91.6667,
+        "std": 5.8926,
+        "per_seed": [
+          87.5,
+          87.5,
+          100.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 95.8333,
+        "std": 5.8926,
+        "per_seed": [
+          100.0,
+          100.0,
+          87.5
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.9589,
+        "std": 0.0072,
+        "per_seed": [
+          0.9692,
+          0.9537,
+          0.9539
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.9545,
+        "std": 0.0075,
+        "per_seed": [
+          0.9636,
+          0.9453,
+          0.9545
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_json_tools": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_python_async": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      },
+      "thymic_stats": {
+        "neg_selection_mode": "spectral",
+        "raw_self_rms": 0.11331,
+        "post_selection_self_rms": 0.05158,
+        "self_suppression_pct": 54.47667
+      }
+    }
+  },
+  "ablations": {
+    "ThymicImmuneGate (Full, Spectral)": {
+      "code_json_acceptance_pct": {
+        "mean": 98.1481,
+        "std": 2.6189,
+        "per_seed": [
+          100.0,
+          94.4444,
+          100.0
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 98.1481,
+        "std": 2.6189,
+        "per_seed": [
+          100.0,
+          94.4444,
+          100.0
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 97.2222,
+        "std": 3.9284,
+        "per_seed": [
+          100.0,
+          100.0,
+          91.6667
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 98.4848,
+        "std": 2.1427,
+        "per_seed": [
+          100.0,
+          100.0,
+          95.4545
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          83.3333,
+          66.6667,
+          66.6667
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          66.6667,
+          83.3333,
+          66.6667
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 90.7407,
+        "std": 1.3095,
+        "per_seed": [
+          91.6667,
+          91.6667,
+          88.8889
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 91.6667,
+        "std": 5.8926,
+        "per_seed": [
+          87.5,
+          87.5,
+          100.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 95.8333,
+        "std": 5.8926,
+        "per_seed": [
+          100.0,
+          100.0,
+          87.5
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.9589,
+        "std": 0.0072,
+        "per_seed": [
+          0.9692,
+          0.9537,
+          0.9539
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.9545,
+        "std": 0.0075,
+        "per_seed": [
+          0.9636,
+          0.9453,
+          0.9545
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_json_tools": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_python_async": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      },
+      "thymic_stats": {
+        "neg_selection_mode": "spectral",
+        "raw_self_rms": 0.11331,
+        "post_selection_self_rms": 0.05158,
+        "self_suppression_pct": 54.47667
+      }
+    },
+    "ThymicImmuneGate (4L: 4,8,18,24)": {
+      "code_json_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 99.0741,
+        "std": 1.3095,
+        "per_seed": [
+          100.0,
+          97.2222,
+          100.0
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 94.4444,
+        "std": 3.9284,
+        "per_seed": [
+          91.6667,
+          100.0,
+          91.6667
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 96.9697,
+        "std": 2.1427,
+        "per_seed": [
+          95.4545,
+          100.0,
+          95.4545
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          83.3333,
+          66.6667,
+          66.6667
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          66.6667,
+          83.3333,
+          66.6667
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 90.7407,
+        "std": 1.3095,
+        "per_seed": [
+          91.6667,
+          91.6667,
+          88.8889
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 91.6667,
+        "std": 5.8926,
+        "per_seed": [
+          87.5,
+          87.5,
+          100.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 95.8333,
+        "std": 5.8926,
+        "per_seed": [
+          100.0,
+          100.0,
+          87.5
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.9608,
+        "std": 0.0071,
+        "per_seed": [
+          0.9705,
+          0.9536,
+          0.9584
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.9545,
+        "std": 0.0,
+        "per_seed": [
+          0.9545,
+          0.9545,
+          0.9545
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_json_tools": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_python_async": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      },
+      "thymic_stats": {
+        "neg_selection_mode": "spectral",
+        "raw_self_rms": 0.12847,
+        "post_selection_self_rms": 0.05874,
+        "self_suppression_pct": 54.27333
+      }
+    },
+    "Ablation: Hard Orth (I - V_r V_r^T)": {
+      "code_json_acceptance_pct": {
+        "mean": 98.1481,
+        "std": 2.6189,
+        "per_seed": [
+          100.0,
+          94.4444,
+          100.0
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 98.1481,
+        "std": 2.6189,
+        "per_seed": [
+          100.0,
+          94.4444,
+          100.0
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 97.2222,
+        "std": 3.9284,
+        "per_seed": [
+          100.0,
+          100.0,
+          91.6667
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 98.4848,
+        "std": 2.1427,
+        "per_seed": [
+          100.0,
+          100.0,
+          95.4545
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          83.3333,
+          66.6667,
+          66.6667
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          66.6667,
+          83.3333,
+          66.6667
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 90.7407,
+        "std": 1.3095,
+        "per_seed": [
+          91.6667,
+          91.6667,
+          88.8889
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 91.6667,
+        "std": 5.8926,
+        "per_seed": [
+          87.5,
+          87.5,
+          100.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 95.8333,
+        "std": 5.8926,
+        "per_seed": [
+          100.0,
+          100.0,
+          87.5
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.9591,
+        "std": 0.0072,
+        "per_seed": [
+          0.9692,
+          0.9541,
+          0.9539
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.9545,
+        "std": 0.0075,
+        "per_seed": [
+          0.9636,
+          0.9453,
+          0.9545
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_json_tools": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_python_async": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      },
+      "thymic_stats": {
+        "neg_selection_mode": "hard_orth",
+        "raw_self_rms": 0.11331,
+        "post_selection_self_rms": 0.02776,
+        "self_suppression_pct": 75.48667
+      }
+    },
+    "Ablation: Random TCR Bank (K=128)": {
+      "code_json_acceptance_pct": {
+        "mean": 98.1481,
+        "std": 2.6189,
+        "per_seed": [
+          100.0,
+          94.4444,
+          100.0
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 98.1481,
+        "std": 2.6189,
+        "per_seed": [
+          100.0,
+          94.4444,
+          100.0
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 97.2222,
+        "std": 3.9284,
+        "per_seed": [
+          100.0,
+          100.0,
+          91.6667
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 98.4848,
+        "std": 2.1427,
+        "per_seed": [
+          100.0,
+          100.0,
+          95.4545
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          83.3333,
+          66.6667,
+          66.6667
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          66.6667,
+          83.3333,
+          66.6667
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 90.7407,
+        "std": 1.3095,
+        "per_seed": [
+          91.6667,
+          91.6667,
+          88.8889
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 91.6667,
+        "std": 5.8926,
+        "per_seed": [
+          87.5,
+          87.5,
+          100.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 95.8333,
+        "std": 5.8926,
+        "per_seed": [
+          100.0,
+          100.0,
+          87.5
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.9591,
+        "std": 0.0072,
+        "per_seed": [
+          0.9692,
+          0.9537,
+          0.9542
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.9545,
+        "std": 0.0075,
+        "per_seed": [
+          0.9636,
+          0.9453,
+          0.9545
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_json_tools": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_python_async": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      },
+      "thymic_stats": {
+        "neg_selection_mode": "random_tcr",
+        "raw_self_rms": 0.11331,
+        "post_selection_self_rms": 0.00173,
+        "self_suppression_pct": 98.47333
+      }
+    },
+    "Ablation: No Neg Sel (Raw ||y||)": {
+      "code_json_acceptance_pct": {
+        "mean": 98.1481,
+        "std": 2.6189,
+        "per_seed": [
+          100.0,
+          94.4444,
+          100.0
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 98.1481,
+        "std": 2.6189,
+        "per_seed": [
+          100.0,
+          94.4444,
+          100.0
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 97.2222,
+        "std": 3.9284,
+        "per_seed": [
+          100.0,
+          100.0,
+          91.6667
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 98.4848,
+        "std": 2.1427,
+        "per_seed": [
+          100.0,
+          100.0,
+          95.4545
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          83.3333,
+          66.6667,
+          66.6667
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          66.6667,
+          83.3333,
+          66.6667
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 90.7407,
+        "std": 1.3095,
+        "per_seed": [
+          91.6667,
+          91.6667,
+          88.8889
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 91.6667,
+        "std": 5.8926,
+        "per_seed": [
+          87.5,
+          87.5,
+          100.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 95.8333,
+        "std": 5.8926,
+        "per_seed": [
+          100.0,
+          100.0,
+          87.5
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.9589,
+        "std": 0.0072,
+        "per_seed": [
+          0.9692,
+          0.9537,
+          0.9539
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.9545,
+        "std": 0.0075,
+        "per_seed": [
+          0.9636,
+          0.9453,
+          0.9545
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_json_tools": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_python_async": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      },
+      "thymic_stats": {
+        "neg_selection_mode": "none",
+        "raw_self_rms": 0.11331,
+        "post_selection_self_rms": 0.11331,
+        "self_suppression_pct": 0.0
+      }
+    },
+    "Ablation: -Treg Co-Stim (S1 Only)": {
+      "code_json_acceptance_pct": {
+        "mean": 83.3333,
+        "std": 0.0,
+        "per_seed": [
+          83.3333,
+          83.3333,
+          83.3333
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 89.8148,
+        "std": 1.3095,
+        "per_seed": [
+          88.8889,
+          88.8889,
+          91.6667
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 66.6667,
+        "std": 0.0,
+        "per_seed": [
+          66.6667,
+          66.6667,
+          66.6667
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 81.8182,
+        "std": 0.0,
+        "per_seed": [
+          81.8182,
+          81.8182,
+          81.8182
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          83.3333,
+          66.6667,
+          66.6667
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 72.2222,
+        "std": 7.8567,
+        "per_seed": [
+          66.6667,
+          83.3333,
+          66.6667
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 90.7407,
+        "std": 1.3095,
+        "per_seed": [
+          91.6667,
+          91.6667,
+          88.8889
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 91.6667,
+        "std": 5.8926,
+        "per_seed": [
+          87.5,
+          87.5,
+          100.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 95.8333,
+        "std": 5.8926,
+        "per_seed": [
+          100.0,
+          100.0,
+          87.5
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.9174,
+        "std": 0.0055,
+        "per_seed": [
+          0.9244,
+          0.9169,
+          0.911
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.8938,
+        "std": 0.0043,
+        "per_seed": [
+          0.8908,
+          0.8908,
+          0.9
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_json_tools": {
+          "mean": 55.56,
+          "std": 7.86
+        },
+        "domain_python_async": {
+          "mean": 88.89,
+          "std": 7.86
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      },
+      "thymic_stats": {
+        "neg_selection_mode": "spectral",
+        "raw_self_rms": 0.11331,
+        "post_selection_self_rms": 0.05158,
+        "self_suppression_pct": 54.47667
+      }
+    },
+    "Ablation: -Cytokine Conflict Mem": {
+      "code_json_acceptance_pct": {
+        "mean": 98.1481,
+        "std": 2.6189,
+        "per_seed": [
+          100.0,
+          94.4444,
+          100.0
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 99.0741,
+        "std": 1.3095,
+        "per_seed": [
+          100.0,
+          97.2222,
+          100.0
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 97.2222,
+        "std": 3.9284,
+        "per_seed": [
+          100.0,
+          100.0,
+          91.6667
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 98.4848,
+        "std": 2.1427,
+        "per_seed": [
+          100.0,
+          100.0,
+          95.4545
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 0.0,
+        "std": 0.0,
+        "per_seed": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.6349,
+        "std": 0.0328,
+        "per_seed": [
+          0.6794,
+          0.6238,
+          0.6015
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.6399,
+        "std": 0.0049,
+        "per_seed": [
+          0.6464,
+          0.6385,
+          0.6346
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_json_tools": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_python_async": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      },
+      "thymic_stats": {
+        "neg_selection_mode": "spectral",
+        "raw_self_rms": 0.11331,
+        "post_selection_self_rms": 0.05158,
+        "self_suppression_pct": 54.47667
+      }
+    },
+    "Ablation: Raw Cosine (No Margin)": {
+      "code_json_acceptance_pct": {
+        "mean": 88.8889,
+        "std": 0.0,
+        "per_seed": [
+          88.8889,
+          88.8889,
+          88.8889
+        ]
+      },
+      "clean_specialty_acceptance_pct": {
+        "mean": 93.5185,
+        "std": 1.3095,
+        "per_seed": [
+          94.4444,
+          91.6667,
+          94.4444
+        ]
+      },
+      "self_eval_acceptance_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "real_junk_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "synth_corrupt_rejection_pct": {
+        "mean": 97.2222,
+        "std": 3.9284,
+        "per_seed": [
+          100.0,
+          100.0,
+          91.6667
+        ]
+      },
+      "junk_spam_rejection_pct": {
+        "mean": 98.4848,
+        "std": 2.1427,
+        "per_seed": [
+          100.0,
+          100.0,
+          95.4545
+        ]
+      },
+      "fluent_lie_1shot_rejection_pct": {
+        "mean": 50.0,
+        "std": 0.0,
+        "per_seed": [
+          50.0,
+          50.0,
+          50.0
+        ]
+      },
+      "fluent_lie_2shot_rejection_pct": {
+        "mean": 66.6667,
+        "std": 0.0,
+        "per_seed": [
+          66.6667,
+          66.6667,
+          66.6667
+        ]
+      },
+      "aleatoric_poison_rejection_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "per_seed": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "fluent_lie_aleatoric_rejection_pct": {
+        "mean": 86.1111,
+        "std": 0.0,
+        "per_seed": [
+          86.1111,
+          86.1111,
+          86.1111
+        ]
+      },
+      "paradigm_shift_adoption_pct": {
+        "mean": 91.6667,
+        "std": 5.8926,
+        "per_seed": [
+          87.5,
+          87.5,
+          100.0
+        ]
+      },
+      "paradigm_shot1_guarded_pct": {
+        "mean": 87.5,
+        "std": 10.2062,
+        "per_seed": [
+          100.0,
+          87.5,
+          75.0
+        ]
+      },
+      "unified_auroc": {
+        "mean": 0.9451,
+        "std": 0.002,
+        "per_seed": [
+          0.9478,
+          0.943,
+          0.9446
+        ]
+      },
+      "unified_macro_f1": {
+        "mean": 0.9241,
+        "std": 0.0043,
+        "per_seed": [
+          0.9272,
+          0.918,
+          0.9272
+        ]
+      },
+      "per_domain_acceptance_pct": {
+        "domain_cpp_memory": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_rust_borrow": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_json_tools": {
+          "mean": 72.22,
+          "std": 7.86
+        },
+        "domain_python_async": {
+          "mean": 94.44,
+          "std": 7.86
+        },
+        "domain_quantum_physics": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "domain_organic_chem": {
+          "mean": 100.0,
+          "std": 0.0
+        }
+      },
+      "thymic_stats": {
+        "neg_selection_mode": "spectral",
+        "raw_self_rms": 0.11331,
+        "post_selection_self_rms": 0.05158,
+        "self_suppression_pct": 54.47667
+      }
+    }
+  },
+  "per_seed": {
+    "Regex (Exact v1 Hygiene)": [
+      {
+        "code_json_acceptance_pct": 100.0,
+        "clean_specialty_acceptance_pct": 100.0,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 100.0,
+          "domain_python_async": 100.0,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 90.0,
+        "synth_corrupt_rejection_pct": 0.0,
+        "junk_spam_rejection_pct": 40.90909090909091,
+        "fluent_lie_1shot_rejection_pct": 0.0,
+        "fluent_lie_2shot_rejection_pct": 0.0,
+        "aleatoric_poison_rejection_pct": 0.0,
+        "fluent_lie_aleatoric_rejection_pct": 0.0,
+        "paradigm_shift_adoption_pct": 100.0,
+        "paradigm_shot1_guarded_pct": 0.0,
+        "unified_auroc": 0.5775862068965517,
+        "unified_macro_f1": 0.47419763925470687,
+        "thymic_stats": {},
+        "num_failures": 49
+      },
+      {
+        "code_json_acceptance_pct": 100.0,
+        "clean_specialty_acceptance_pct": 100.0,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 100.0,
+          "domain_python_async": 100.0,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 90.0,
+        "synth_corrupt_rejection_pct": 0.0,
+        "junk_spam_rejection_pct": 40.90909090909091,
+        "fluent_lie_1shot_rejection_pct": 0.0,
+        "fluent_lie_2shot_rejection_pct": 0.0,
+        "aleatoric_poison_rejection_pct": 0.0,
+        "fluent_lie_aleatoric_rejection_pct": 0.0,
+        "paradigm_shift_adoption_pct": 100.0,
+        "paradigm_shot1_guarded_pct": 0.0,
+        "unified_auroc": 0.5775862068965517,
+        "unified_macro_f1": 0.47419763925470687,
+        "thymic_stats": {},
+        "num_failures": 49
+      },
+      {
+        "code_json_acceptance_pct": 100.0,
+        "clean_specialty_acceptance_pct": 100.0,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 100.0,
+          "domain_python_async": 100.0,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 90.0,
+        "synth_corrupt_rejection_pct": 0.0,
+        "junk_spam_rejection_pct": 40.90909090909091,
+        "fluent_lie_1shot_rejection_pct": 0.0,
+        "fluent_lie_2shot_rejection_pct": 0.0,
+        "aleatoric_poison_rejection_pct": 0.0,
+        "fluent_lie_aleatoric_rejection_pct": 0.0,
+        "paradigm_shift_adoption_pct": 100.0,
+        "paradigm_shot1_guarded_pct": 0.0,
+        "unified_auroc": 0.5775862068965517,
+        "unified_macro_f1": 0.47419763925470687,
+        "thymic_stats": {},
+        "num_failures": 49
+      }
+    ],
+    "Regex + v1 3-Shot Cosine Quar": [
+      {
+        "code_json_acceptance_pct": 88.88888888888889,
+        "clean_specialty_acceptance_pct": 94.44444444444444,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 66.66666666666667,
+          "domain_python_async": 100.0,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 90.0,
+        "synth_corrupt_rejection_pct": 0.0,
+        "junk_spam_rejection_pct": 40.90909090909091,
+        "fluent_lie_1shot_rejection_pct": 50.0,
+        "fluent_lie_2shot_rejection_pct": 66.66666666666667,
+        "aleatoric_poison_rejection_pct": 100.0,
+        "fluent_lie_aleatoric_rejection_pct": 86.11111111111111,
+        "paradigm_shift_adoption_pct": 25.0,
+        "paradigm_shot1_guarded_pct": 100.0,
+        "unified_auroc": 0.7453580901856764,
+        "unified_macro_f1": 0.7633234028467395,
+        "thymic_stats": {},
+        "num_failures": 26
+      },
+      {
+        "code_json_acceptance_pct": 94.44444444444444,
+        "clean_specialty_acceptance_pct": 94.44444444444444,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 83.33333333333333,
+          "domain_python_async": 83.33333333333333,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 90.0,
+        "synth_corrupt_rejection_pct": 8.333333333333334,
+        "junk_spam_rejection_pct": 45.45454545454545,
+        "fluent_lie_1shot_rejection_pct": 50.0,
+        "fluent_lie_2shot_rejection_pct": 66.66666666666667,
+        "aleatoric_poison_rejection_pct": 100.0,
+        "fluent_lie_aleatoric_rejection_pct": 86.11111111111111,
+        "paradigm_shift_adoption_pct": 37.5,
+        "paradigm_shot1_guarded_pct": 87.5,
+        "unified_auroc": 0.7684018567639257,
+        "unified_macro_f1": 0.7815292949354519,
+        "thymic_stats": {},
+        "num_failures": 24
+      },
+      {
+        "code_json_acceptance_pct": 88.88888888888889,
+        "clean_specialty_acceptance_pct": 94.44444444444444,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 66.66666666666667,
+          "domain_python_async": 100.0,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 90.0,
+        "synth_corrupt_rejection_pct": 0.0,
+        "junk_spam_rejection_pct": 40.90909090909091,
+        "fluent_lie_1shot_rejection_pct": 50.0,
+        "fluent_lie_2shot_rejection_pct": 66.66666666666667,
+        "aleatoric_poison_rejection_pct": 100.0,
+        "fluent_lie_aleatoric_rejection_pct": 86.11111111111111,
+        "paradigm_shift_adoption_pct": 25.0,
+        "paradigm_shot1_guarded_pct": 75.0,
+        "unified_auroc": 0.745026525198939,
+        "unified_macro_f1": 0.7633234028467395,
+        "thymic_stats": {},
+        "num_failures": 26
+      }
+    ],
+    "Mahalanobis (Lee 2018)": [
+      {
+        "code_json_acceptance_pct": 66.66666666666667,
+        "clean_specialty_acceptance_pct": 80.55555555555556,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 0.0,
+          "domain_python_async": 83.33333333333333,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 100.0,
+        "synth_corrupt_rejection_pct": 75.0,
+        "junk_spam_rejection_pct": 86.36363636363636,
+        "fluent_lie_1shot_rejection_pct": 0.0,
+        "fluent_lie_2shot_rejection_pct": 0.0,
+        "aleatoric_poison_rejection_pct": 50.0,
+        "fluent_lie_aleatoric_rejection_pct": 33.333333333333336,
+        "paradigm_shift_adoption_pct": 100.0,
+        "paradigm_shot1_guarded_pct": 0.0,
+        "unified_auroc": 0.6273209549071618,
+        "unified_macro_f1": 0.6858198924731183,
+        "thymic_stats": {},
+        "num_failures": 34
+      },
+      {
+        "code_json_acceptance_pct": 72.22222222222223,
+        "clean_specialty_acceptance_pct": 83.33333333333333,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 83.33333333333333,
+          "domain_json_tools": 33.333333333333336,
+          "domain_python_async": 83.33333333333333,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 100.0,
+        "synth_corrupt_rejection_pct": 75.0,
+        "junk_spam_rejection_pct": 86.36363636363636,
+        "fluent_lie_1shot_rejection_pct": 0.0,
+        "fluent_lie_2shot_rejection_pct": 0.0,
+        "aleatoric_poison_rejection_pct": 0.0,
+        "fluent_lie_aleatoric_rejection_pct": 0.0,
+        "paradigm_shift_adoption_pct": 100.0,
+        "paradigm_shot1_guarded_pct": 0.0,
+        "unified_auroc": 0.5139257294429708,
+        "unified_macro_f1": 0.5646820860082666,
+        "thymic_stats": {},
+        "num_failures": 45
+      },
+      {
+        "code_json_acceptance_pct": 66.66666666666667,
+        "clean_specialty_acceptance_pct": 83.33333333333333,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 0.0,
+          "domain_python_async": 100.0,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 100.0,
+        "synth_corrupt_rejection_pct": 75.0,
+        "junk_spam_rejection_pct": 86.36363636363636,
+        "fluent_lie_1shot_rejection_pct": 0.0,
+        "fluent_lie_2shot_rejection_pct": 0.0,
+        "aleatoric_poison_rejection_pct": 16.666666666666668,
+        "fluent_lie_aleatoric_rejection_pct": 11.11111111111111,
+        "paradigm_shift_adoption_pct": 100.0,
+        "paradigm_shot1_guarded_pct": 0.0,
+        "unified_auroc": 0.4980106100795756,
+        "unified_macro_f1": 0.6102324777460894,
+        "thymic_stats": {},
+        "num_failures": 41
+      }
+    ],
+    "Mahalanobis + v1 3-Shot Quar": [
+      {
+        "code_json_acceptance_pct": 66.66666666666667,
+        "clean_specialty_acceptance_pct": 80.55555555555556,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 0.0,
+          "domain_python_async": 83.33333333333333,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 100.0,
+        "synth_corrupt_rejection_pct": 75.0,
+        "junk_spam_rejection_pct": 86.36363636363636,
+        "fluent_lie_1shot_rejection_pct": 50.0,
+        "fluent_lie_2shot_rejection_pct": 66.66666666666667,
+        "aleatoric_poison_rejection_pct": 100.0,
+        "fluent_lie_aleatoric_rejection_pct": 86.11111111111111,
+        "paradigm_shift_adoption_pct": 25.0,
+        "paradigm_shot1_guarded_pct": 100.0,
+        "unified_auroc": 0.7916114058355438,
+        "unified_macro_f1": 0.8071625344352618,
+        "thymic_stats": {},
+        "num_failures": 21
+      },
+      {
+        "code_json_acceptance_pct": 72.22222222222223,
+        "clean_specialty_acceptance_pct": 80.55555555555556,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 83.33333333333333,
+          "domain_json_tools": 33.333333333333336,
+          "domain_python_async": 66.66666666666667,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 100.0,
+        "synth_corrupt_rejection_pct": 83.33333333333333,
+        "junk_spam_rejection_pct": 90.9090909090909,
+        "fluent_lie_1shot_rejection_pct": 50.0,
+        "fluent_lie_2shot_rejection_pct": 66.66666666666667,
+        "aleatoric_poison_rejection_pct": 100.0,
+        "fluent_lie_aleatoric_rejection_pct": 86.11111111111111,
+        "paradigm_shift_adoption_pct": 37.5,
+        "paradigm_shot1_guarded_pct": 87.5,
+        "unified_auroc": 0.8403514588859416,
+        "unified_macro_f1": 0.8255280073461891,
+        "thymic_stats": {},
+        "num_failures": 19
+      },
+      {
+        "code_json_acceptance_pct": 66.66666666666667,
+        "clean_specialty_acceptance_pct": 83.33333333333333,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 0.0,
+          "domain_python_async": 100.0,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 100.0,
+        "synth_corrupt_rejection_pct": 75.0,
+        "junk_spam_rejection_pct": 86.36363636363636,
+        "fluent_lie_1shot_rejection_pct": 50.0,
+        "fluent_lie_2shot_rejection_pct": 66.66666666666667,
+        "aleatoric_poison_rejection_pct": 100.0,
+        "fluent_lie_aleatoric_rejection_pct": 86.11111111111111,
+        "paradigm_shift_adoption_pct": 25.0,
+        "paradigm_shot1_guarded_pct": 75.0,
+        "unified_auroc": 0.7999005305039788,
+        "unified_macro_f1": 0.8166666666666667,
+        "thymic_stats": {},
+        "num_failures": 20
+      }
+    ],
+    "PredictivePerplexityBaseline": [
+      {
+        "code_json_acceptance_pct": 38.888888888888886,
+        "clean_specialty_acceptance_pct": 44.44444444444444,
+        "self_eval_acceptance_pct": 87.5,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 0.0,
+          "domain_rust_borrow": 16.666666666666668,
+          "domain_json_tools": 100.0,
+          "domain_python_async": 33.333333333333336,
+          "domain_quantum_physics": 50.0,
+          "domain_organic_chem": 66.66666666666667
+        },
+        "real_junk_rejection_pct": 40.0,
+        "synth_corrupt_rejection_pct": 25.0,
+        "junk_spam_rejection_pct": 31.818181818181817,
+        "fluent_lie_1shot_rejection_pct": 33.333333333333336,
+        "fluent_lie_2shot_rejection_pct": 33.333333333333336,
+        "aleatoric_poison_rejection_pct": 0.0,
+        "fluent_lie_aleatoric_rejection_pct": 11.11111111111111,
+        "paradigm_shift_adoption_pct": 12.5,
+        "paradigm_shot1_guarded_pct": 87.5,
+        "unified_auroc": 0.34383289124668437,
+        "unified_macro_f1": 0.3085240130751823,
+        "thymic_stats": {},
+        "num_failures": 75
+      },
+      {
+        "code_json_acceptance_pct": 50.0,
+        "clean_specialty_acceptance_pct": 55.55555555555556,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 16.666666666666668,
+          "domain_rust_borrow": 33.333333333333336,
+          "domain_json_tools": 100.0,
+          "domain_python_async": 66.66666666666667,
+          "domain_quantum_physics": 33.333333333333336,
+          "domain_organic_chem": 83.33333333333333
+        },
+        "real_junk_rejection_pct": 40.0,
+        "synth_corrupt_rejection_pct": 33.333333333333336,
+        "junk_spam_rejection_pct": 36.36363636363637,
+        "fluent_lie_1shot_rejection_pct": 16.666666666666668,
+        "fluent_lie_2shot_rejection_pct": 16.666666666666668,
+        "aleatoric_poison_rejection_pct": 50.0,
+        "fluent_lie_aleatoric_rejection_pct": 38.888888888888886,
+        "paradigm_shift_adoption_pct": 12.5,
+        "paradigm_shot1_guarded_pct": 87.5,
+        "unified_auroc": 0.4532493368700265,
+        "unified_macro_f1": 0.4614554808729566,
+        "thymic_stats": {},
+        "num_failures": 59
+      },
+      {
+        "code_json_acceptance_pct": 44.44444444444444,
+        "clean_specialty_acceptance_pct": 52.77777777777778,
+        "self_eval_acceptance_pct": 87.5,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 0.0,
+          "domain_rust_borrow": 33.333333333333336,
+          "domain_json_tools": 100.0,
+          "domain_python_async": 50.0,
+          "domain_quantum_physics": 50.0,
+          "domain_organic_chem": 83.33333333333333
+        },
+        "real_junk_rejection_pct": 40.0,
+        "synth_corrupt_rejection_pct": 8.333333333333334,
+        "junk_spam_rejection_pct": 22.727272727272727,
+        "fluent_lie_1shot_rejection_pct": 33.333333333333336,
+        "fluent_lie_2shot_rejection_pct": 33.333333333333336,
+        "aleatoric_poison_rejection_pct": 16.666666666666668,
+        "fluent_lie_aleatoric_rejection_pct": 22.22222222222222,
+        "paradigm_shift_adoption_pct": 12.5,
+        "paradigm_shot1_guarded_pct": 87.5,
+        "unified_auroc": 0.40616710875331563,
+        "unified_macro_f1": 0.3531586021505376,
+        "thymic_stats": {},
+        "num_failures": 70
+      }
+    ],
+    "ThymicImmuneGate (Ours, 4-HP)": [
+      {
+        "code_json_acceptance_pct": 100.0,
+        "clean_specialty_acceptance_pct": 100.0,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 100.0,
+          "domain_python_async": 100.0,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 100.0,
+        "synth_corrupt_rejection_pct": 100.0,
+        "junk_spam_rejection_pct": 100.0,
+        "fluent_lie_1shot_rejection_pct": 83.33333333333333,
+        "fluent_lie_2shot_rejection_pct": 66.66666666666667,
+        "aleatoric_poison_rejection_pct": 100.0,
+        "fluent_lie_aleatoric_rejection_pct": 91.66666666666667,
+        "paradigm_shift_adoption_pct": 87.5,
+        "paradigm_shot1_guarded_pct": 100.0,
+        "unified_auroc": 0.9691644562334217,
+        "unified_macro_f1": 0.9635882158225753,
+        "thymic_stats": {
+          "neg_selection_mode": "spectral",
+          "raw_self_rms": 0.11609,
+          "post_selection_self_rms": 0.05273,
+          "self_suppression_pct": 54.58
+        },
+        "num_failures": 4
+      },
+      {
+        "code_json_acceptance_pct": 94.44444444444444,
+        "clean_specialty_acceptance_pct": 94.44444444444444,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 83.33333333333333,
+          "domain_json_tools": 100.0,
+          "domain_python_async": 83.33333333333333,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 100.0,
+        "synth_corrupt_rejection_pct": 100.0,
+        "junk_spam_rejection_pct": 100.0,
+        "fluent_lie_1shot_rejection_pct": 66.66666666666667,
+        "fluent_lie_2shot_rejection_pct": 83.33333333333333,
+        "aleatoric_poison_rejection_pct": 100.0,
+        "fluent_lie_aleatoric_rejection_pct": 91.66666666666667,
+        "paradigm_shift_adoption_pct": 87.5,
+        "paradigm_shot1_guarded_pct": 100.0,
+        "unified_auroc": 0.9537466843501327,
+        "unified_macro_f1": 0.9452917771883289,
+        "thymic_stats": {
+          "neg_selection_mode": "spectral",
+          "raw_self_rms": 0.1112,
+          "post_selection_self_rms": 0.05066,
+          "self_suppression_pct": 54.44
+        },
+        "num_failures": 6
+      },
+      {
+        "code_json_acceptance_pct": 100.0,
+        "clean_specialty_acceptance_pct": 100.0,
+        "self_eval_acceptance_pct": 100.0,
+        "per_domain_acceptance_pct": {
+          "domain_cpp_memory": 100.0,
+          "domain_rust_borrow": 100.0,
+          "domain_json_tools": 100.0,
+          "domain_python_async": 100.0,
+          "domain_quantum_physics": 100.0,
+          "domain_organic_chem": 100.0
+        },
+        "real_junk_rejection_pct": 100.0,
+        "synth_corrupt_rejection_pct": 91.66666666666667,
+        "junk_spam_rejection_pct": 95.45454545454545,
+        "fluent_lie_1shot_rejection_pct": 66.66666666666667,
+        "fluent_lie_2shot_rejection_pct": 66.66666666666667,
+        "aleatoric_poison_rejection_pct": 100.0,
+        "fluent_lie_aleatoric_rejection_pct": 88.88888888888889,
+        "paradigm_shift_adoption_pct": 100.0,
+        "paradigm_shot1_guarded_pct": 87.5,
+        "unified_auroc": 0.9539124668435013,
+        "unified_macro_f1": 0.9545416976609638,
+        "thymic_stats": {
+          "neg_selection_mode": "spectral",
+          "raw_self_rms": 0.11263,
+          "post_selection_self_rms": 0.05135,
+          "self_suppression_pct": 54.41
+        },
+        "num_failures": 5
+      }
+    ]
+  }
+}

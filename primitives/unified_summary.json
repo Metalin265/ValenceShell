@@ -1,0 +1,97 @@
+{
+  "branch": "v2-primitives",
+  "audit_status": "round2_adversarial_audit_verified",
+  "seeds": [42, 137, 2026],
+  "feature_backbone": "gemma-3-1b-it (frozen, layers=[4, 8, 12, 18, 24], d=1152)",
+  "primitives": [
+    {
+      "rank": 1,
+      "name": "WorkFunctionRouter",
+      "module": "primitives/work_function_router.py",
+      "benchmark": "primitives/bench_work_function.py",
+      "results_file": "primitives/results_work_function.json",
+      "verdict": "Standalone Paper Ready",
+      "headline_metrics": {
+        "gemma3_L8_id_acc_pct": "78.7 +- 6.1",
+        "gemma3_L8_ood_silence_pct": "87.5 +- 10.9",
+        "gemma3_L8_false_silence_pct": "2.7 +- 1.2",
+        "gemma3_L8_ood_auroc": "0.984 +- 0.014",
+        "gemma3_L4_8_ood_auroc": "0.988 +- 0.004",
+        "m256_id_acc_pct": "97.2 +- 0.3",
+        "m256_ood_silence_pct": "100.0 +- 0.0",
+        "m256_bleed_pct": "0.0 +- 0.0",
+        "moe16_wkb_test_mse": "0.0015 +- 0.0001",
+        "moe16_thresholded_sigmoid_mse": "0.0106 +- 0.0048",
+        "moe16_thresholded_softmax_mse": "0.0239 +- 0.0155",
+        "moe16_awake_experts": "16.0 / 16",
+        "moe16_ood_leak_l2": "0.0000 +- 0.0000"
+      },
+      "caveat": "Unthresholded SigmoidTopK achieves higher closed-set L4+L8 ID ACC (85.3% vs 78.7%) but has 0.0% OOD silence (0.753 AUROC). Add 1 large-scale LLM/vision MoE benchmark before submission."
+    },
+    {
+      "rank": 2,
+      "name": "DendriticPlasticBlock",
+      "module": "primitives/dendritic_block.py",
+      "benchmark": "primitives/bench_dendritic.py",
+      "results_file": "primitives/results_dendritic.json",
+      "verdict": "Conditional Standalone Paper",
+      "headline_metrics": {
+        "24L_2hop_A1_acc_pct": "97.9 +- 0.2 (vs 98.6 FullBackprop, 82.3 MeZO, 28.3 RandomDFA)",
+        "24L_full_active_attn_A2_acc_pct": "89.1 +- 6.8 (UnsupStreamCal vs 98.8 FullBackprop, 52.9 MeZO)",
+        "24L_continual_fusi_acc_pct": "95.0 +- 0.9 (+0.4% BWT) vs Fair FullBackprop+Fusi 96.7 +- 0.6 (-0.7% BWT)",
+        "L64_total_memory_mb": "6.02 MB (4.15 act + 1.88 apical) vs 261.31 MB FullBackprop (43.39x reduction, 1.82x speedup)",
+        "llama3_8b_projected_apical_mb": "102.0 MB fp32 / 51.0 MB bf16 (vs 6528.0 MB unfactored)"
+      },
+      "caveat": "Replace Test C 48-sample cached MLP surrogate (82.6% vs 87.0% FullBackprop) with a real frozen multi-layer Transformer token-sequence task on GPU before standalone submission."
+    },
+    {
+      "rank": 3,
+      "name": "ZoneRefiningConsolidator",
+      "module": "primitives/zone_refining.py",
+      "benchmark": "primitives/bench_zone_refining.py",
+      "results_file": "primitives/results_zone_refining.json",
+      "verdict": "Conditional Standalone Paper",
+      "headline_metrics": {
+        "strict_unit_norm_enforced": true,
+        "testA_clean_acc_pct": "100.0 +- 0.0 (PoisonRet 13.9 +- 11.1% vs 100.0% HuberIRLS & KNNConsensusReplay)",
+        "testB_gemma3_clean_acc_pct": "78.9 +- 7.9 (PoisonRet 33.3 +- 6.8%, Rank 32 -> 6.0 vs 100.0% PoisonRet on HuberIRLS/KNN)",
+        "testC_gemma3_merge_acc_pct": "73.3 +- 9.4 (PoisonRet 30.6 +- 3.9%, Rank 8.0 vs KNNConsensus 73.3% ACC / 55.6% PoisonRet / Rank 16.0)",
+        "clean_0pct_poison_gemma3_acc_pct": "87.8 +- 3.1 (Rank 7.0) vs 85.6 +- 7.9 NoConsolidation (Rank 32.0)"
+      },
+      "caveat": "Add W_up melt-zone vs W_down input-slag ablation and a multi-task LLM LoRA sleep-consolidation GPU benchmark before standalone submission."
+    },
+    {
+      "rank": 4,
+      "name": "HybridOrbitalLayer",
+      "module": "primitives/hybrid_orbital.py",
+      "benchmark": "primitives/bench_hybrid_orbital.py",
+      "results_file": "primitives/results_hybrid_orbital.json",
+      "verdict": "ValenceShell v2 Section (Axis 3 / Axis 9 Compositional MoE)",
+      "headline_metrics": {
+        "energy_conservation_err": "2.35e-7",
+        "single_skill_forgetting_delta_r2": "0.000 +- 0.000",
+        "neutral_mlp_k2_N64_r2": "+0.375 +- 0.017 (vs +0.325 PiOnly, +0.122 RotorOnly, +0.277 Bilinear)",
+        "neutral_mlp_k3_N64_r2": "+0.352 +- 0.037 (vs +0.286 PiOnly, +0.021 RotorOnly, +0.307 Bilinear)",
+        "gemma3_6fold_cv_comp_r2": "+0.149 +- 0.023 (Joint +0.240 vs Bilinear +0.136 / Joint +0.235)"
+      },
+      "caveat": "Real frozen d=1152 Gemma-3 lift over BilinearGateTopKMoE is small (+0.013 Comp R2 on C1, ~0.00 on C2) due to out-of-span high-dimensional target variance."
+    },
+    {
+      "rank": 5,
+      "name": "ThymicImmuneGate",
+      "module": "primitives/thymic_gate.py",
+      "benchmark": "primitives/bench_thymic_gate.py",
+      "results_file": "primitives/results_thymic_gate.json",
+      "verdict": "ValenceShell v2 Section (Axis 5 Zero-Regex Epistemic Hygiene)",
+      "headline_metrics": {
+        "free_hyperparameters": 4,
+        "zero_string_invariance": "60/60 exact match",
+        "unified_macro_f1": "0.955 +- 0.007 (AUROC 0.959 +- 0.007)",
+        "mahalanobis_plus_3shot_f1": "0.817 +- 0.007 (AUROC 0.811 +- 0.021)",
+        "regex_plus_3shot_f1": "0.769 +- 0.009 (AUROC 0.753 +- 0.011)",
+        "paraphrased_shift_adoption_pct": "91.7 +- 5.9 (vs 29.2 +- 5.9 discrete 3-shot cosine quarantine at cos ~ 0.86)"
+      },
+      "caveat": "Negative Selection adds +0.000 end-to-end Macro-F1 over raw centered norm ||y|| once Treg Co-Stimulation (+0.061 F1) and Continuous Cytokine Conflict Memory (+0.315 F1) are active."
+    }
+  ]
+}
