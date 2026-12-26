@@ -12,7 +12,11 @@
 \usepackage{microtype}
 \usepackage{enumitem}
 \usepackage{subcaption}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
 
+\renewcommand{\algorithmicrequire}{\textbf{Require:}}
+\renewcommand{\algorithmicensure}{\textbf{Ensure:}}
 \emergencystretch=2.2em
 
 \definecolor{tealaccent}{HTML}{0F766E}
@@ -173,6 +177,44 @@ Starting from a single zygote branch, persistent novelty below adaptive ART vigi
   \end{equation}
   using zero hardcoded domain or exploit blacklists while remaining structurally immune to RL reward corruption.
 \end{itemize}
+Algorithm~\ref{alg:lifecycle} summarizes the end-to-end online inference, neuroplastic adaptation, and offline sleep consolidation lifecycle.
+
+\begin{algorithm}[t]
+\caption{ValenceShell Continual Lifecycle (Inference, Online Plasticity \& Sleep Consolidation)}
+\label{alg:lifecycle}
+\small
+\begin{algorithmic}[1]
+\Require Frozen Proton $f_{\theta_0}$, calibrated neutral whitener $W(\cdot)$, active branches $\{B_i, \mathbf{k}_i, h_i\}_{i=1}^M$, Neutrons $\{N_j, \mathbf{k}_j^{\text{sc}}\}_{j=1}^{N_{\text{sc}}}$, 2-hash Engram Bloom table $E$, episodic buffer $\mathcal{B}$.
+\Statex \textbf{Phase 1: Inference \& Epistemic Gating} (given prompt $\mathbf{x}$)
+\State Extract mid-layer states $\mathbf{H}_{\ell_r}$; compute content-anchored $\mathbf{p} \gets W(\text{mean}(\mathbf{H}_{c_{\text{start}}:c_{\text{end}}}))$ and template-clean $\mathbf{q}_t$ ($\mathbf{q}_t \equiv \mathbf{p}$ on template tokens and decode $T{=}1$).
+\State Compute sparse Top-$k$ weights $\boldsymbol{\alpha}_t$, effective resonance $r_{\text{eff}} = \max(\text{prompt\_res}, r_{\text{subspace}})$, 2-hash bigram familiarity $\text{engram\_ratio}$, and gate $g_{\text{OOD}}$.
+\If{$g_{\text{OOD}} = 0.0$} \Comment{\texttt{proton\_fallback}: zero shell interference}
+  \State \Return pure Frozen Proton output $f_{\theta_0}(\mathbf{x})$
+\ElsIf{$g_{\text{OOD}} < 0.45 \wedge r_{\text{eff}} \ge 0.40 \wedge \text{engram\_ratio} \ge 0.12$} \Comment{\texttt{domain\_ood\_unknown}}
+  \State \Return honest epistemic abstention (or wake System~2 deliberation under \texttt{dual\_process\_solve})
+\Else \Comment{\texttt{shell\_known}: unified norm-capped residual injection}
+  \State Inject $\mathbf{h}' \gets \mathbf{h} + \text{cap}_{\rho_s}(\boldsymbol{\Delta}_{\text{raw}}^{(s)})$ via Eqs.~(\ref{eq:raw_delta})--(\ref{eq:norm_cap}) across $s \in \{1,\dots,S\}$; \Return output
+\EndIf
+\Statex \textbf{Phase 2: Online Plasticity} (given mini-batch $\mathcal{D}_b$ of supervised or Proton-audited RL episodes)
+\State Screen $\mathcal{D}_b$ via Epistemic Hygiene (structural junk filter, aleatoric contradiction blocker, 3-confirmation hippocampal quarantine); drop rejected items with zero Engram/buffer writes.
+\If{a Neutron $N_j$ suffers $\ge 3$ high-loss strikes on its own domain ($r_{\text{sc}} \ge 0.85$)}
+  \State Deactivate $N_j$ (\textbf{speculative JIT bailout}) so outer plastic shells re-absorb the paradigm shift.
+\EndIf
+\If{persistent novelty below ART vigilance ($r_{\text{eff}} < \gamma_{\text{vig}}$) with high task loss}
+  \State Spawn zero-initialized Valence branch $B_{M+1}$ anchored at $\mathbf{p}$ (\textbf{ART mitosis}).
+\EndIf
+\State Compute mean CE loss $\bar{\ell}$ and worst decision-token loss $\ell_{\max}$ under whole-sequence Engram Dropout.
+\If{$\bar{\ell} \le 0.05 \wedge \ell_{\max} \le 0.15$} \Comment{Biological habituation gate}
+  \State Skip parameter update ($\Delta w \equiv 0.000000$); continue consolidation bookkeeping only.
+\Else
+  \State Update responsible branches ($\text{resp}_i \ge 0.25$) via Fusi soft-thresholded Adam-Fuse + Pauli repulsion ($m_p{=}0.78$); advance hardness $h_i$ if $\bar{\ell} < 0.35 \wedge \ell_{\max} < 0.45$ (promote to Inner Shell at $h_i \ge 0.75$).
+  \State Defer Engram \texttt{mark\_seen} and $\mathcal{B}$ episode commit until post-step learnability is confirmed.
+\EndIf
+\Statex \textbf{Phase 3: Offline Sleep Consolidation} (\texttt{sleep\_consolidate})
+\State Run cluster-balanced hippocampal replay over $\mathcal{B}$ with early-stop habituation guard ($\bar{\ell} \le 0.05$).
+\State Enforce 4-tier bounded hardware lifecycle when slots fill: (1) lossless \textbf{Electron Capture} (Inner $\to$ Neutron), (2) \textbf{Neutron eviction} ($\text{idle} \ge 200$), (3) weak Valence \textbf{apoptosis} ($\text{utility} < 0.15$), (4) \textbf{anti-centroid functional replay merge}.
+\end{algorithmic}
+\end{algorithm}
 
 % ==============================================================================
 % 4. EXPERIMENTAL EVALUATION
