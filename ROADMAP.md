@@ -16,10 +16,10 @@ To prevent scope drift and keep every claim grounded in persisted artifacts, thi
 | **Context-Bound Semantic Engram (`SimHashEngramMemory`)** | **Solved** | Per-orbital 4D SimHash tables hold `0.000000` general-OOD leak across `10→1,000` domains (vs. `100%` false boost on v1 global bigram Bloom). |
 | **Spectral Sleep Consolidation (`ZoneRefiningConsolidator`)** | **Mostly Solved** | Cuts unit-norm orthogonal-subspace poison from `100%` (`HuberIRLS`/`KNN`) to `13.9–33.3%` while purifying clean Gemma-3 buffers; verified on decision+answer tokens in v2. |
 | **Low-VRAM Local Plasticity (`DendriticPlasticBlock`)** | **Standalone Only** | Verified `43.4×` memory reduction standalone, but **not yet wired** into `valenceshell_v2.py` (which still uses standard backprop through upper frozen layers). |
-| **Continuous Vector-Space Whitening & Sub-Prototype Geometry** | **Still v1 PoC** | Currently still uses ~40-sentence flat global vector whitening (`All-but-the-Top`) + 1 centroid/orbital; needs multi-prototype / local vector-space whitening or native co-trained routing coordinates (not word-based). |
+| **Continuous Vector-Space Whitening & Sub-Prototype Geometry** | **Solved in `native/` (Mini-Native)** | Replaced flat 40-sentence whitening + 1 centroid with SVD **Vacuum Subspace Projection** + **multi-prototype Yukawa balls** in `native/valenceshell_native.py`, jumping template-matched entity-swap blocking to **`12/12 (100.0%)` / `AUROC = 1.0000`** on Mini-Native (pending real-text GPU scaling). |
 | **Autonomous RLVR / Verifiable Sandbox Apprenticeship (Axes 6–7)** | **Still v1 PoC** | Untouched since v1's 4-action `Mini-VendingBench`; real manual + isolated coding/math sandbox RLVR & context distillation is not yet built. |
 | **Mid-Generation Dynamic Re-Routing (Lifting `T=1` Lock)** | **Untouched** | Routing still locks on the initial prompt vector; long CoT and multi-turn agent trajectories cannot switch orbitals mid-rollout yet. |
-| **Adaptive Latent Resonance (Latent Thinking + Myelinated Halting)** | **Phase 3 Target** | Requires co-trained recurrent-depth core (*Prelude → Recurrent Core $R \in [1, 8]$ → Coda*) in Native ValenceShell. |
+| **Adaptive Latent Resonance (Latent Thinking + Myelinated Halting)** | **Prototype Verified (`native/`)** | Verified end-to-end on `0.69M` Mini-Native CPU (`R=1 -> R=4` zero-CoT lift `45.0% -> 97.5%` easy / `0.0% -> 32.5%` deep, `0.0%` Proton forgetting across 3 domains, `R=4 -> R=1` `myelin_reflex_R1` sleep distillation at `100.0%` acc) + `preset_1b()` (`1,032.2M` params, `56L` eff. depth) audited; GPU `15M–30M` / `1B` upcycling next. |
 
 ---
 
@@ -42,9 +42,9 @@ The 4-organ hook-attached **ValenceShell v2** core (`WorkFunctionRouter`, `Myeli
 
 ---
 
-## Phase 3 — Native ValenceShell (`Axis 9` — Primary Scientific Frontier)
+## Phase 3 — Native ValenceShell (`Axis 9` — Primary Scientific Frontier, Active)
 
-Transition from external forward hooks on frozen pretrained LLMs to a **shell-native, co-trained architecture** — validated first as a **Mini-Native (`15M–30M`) causal Transformer prototype** on multi-step reasoning + continual rule-learning tasks before scaling to **`150M–300M`**:
+Transition from external forward hooks on frozen pretrained LLMs to a **shell-native, co-trained architecture** — validated locally on **Mini-Native (`0.69M` CPU)** in [`native/`](native/README.md) before GPU scaling to **`15M–30M` (from scratch)** and **`1B` (`preset_1b()`, `1,032.2M` params, `56L` effective depth @ $R=8$ via recurrent upcycling)**:
 
 1. **Adaptive Latent Resonance Core (*Recurrent Depth + Myelinated Halting*):**
    - Inspired by depth-recurrent transformers (*Huginn*) and continuous latent thought (*COCONUT*), structure the Native Proton as **Prelude → Recurrent Resonance Core ($R \in [1, 8]$ continuous latent cycles) → Coda**.
