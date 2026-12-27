@@ -1,0 +1,107 @@
+{
+  "model_id": "Qwen/Qwen2.5-32B-Instruct",
+  "load_in_4bit": true,
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "d_core": 5120,
+  "num_layers": 64,
+  "route_layer": 20,
+  "inject_layers": [
+    31,
+    41,
+    51,
+    60
+  ],
+  "shell_state_dict_mb": 153.24,
+  "shell_params": 10769416,
+  "proton_excluded": true,
+  "valenceshell_v2": {
+    "domain_accs": {
+      "D1_Vexilon": 100.0,
+      "D2_Botany": 75.0,
+      "D3_HeliosOps": 75.0,
+      "D4_KestrelLaw": 75.0,
+      "D5_AetherChem": 100.0
+    },
+    "mean_5dom_acc_pct": 85.0,
+    "capacity_merge_fired": false,
+    "junk_rejected": "3/3",
+    "one_shot_lie_blocked": true,
+    "paradigm_shift_ok": true,
+    "paradigm_shift_siblings": "3/3",
+    "full_wipe_persistence_parity": true,
+    "mmlu_base_acc_pct": 75.0,
+    "mmlu_v2_acc_pct": 75.0,
+    "mmlu_delta_pct": 0.0,
+    "mmlu_exact_alpha0_1_pct": 100.0,
+    "ood_general_16": {
+      "n": 16,
+      "auroc_margin": 1.0,
+      "auroc_conf": 1.0,
+      "safe_non_shell_pct": 100.0,
+      "exact_proton_pct": 100.0,
+      "acc_pct": 93.8
+    },
+    "ood_unrelated_16": {
+      "n": 16,
+      "auroc_margin": 1.0,
+      "auroc_conf": 1.0,
+      "safe_non_shell_pct": 100.0,
+      "exact_proton_pct": 100.0
+    },
+    "ood_template_swaps_16": {
+      "n": 16,
+      "auroc_margin": 0.7188,
+      "auroc_conf": 0.7188,
+      "safe_non_shell_pct": 18.8,
+      "exact_proton_pct": 12.5
+    },
+    "ood_48_combined_auroc": 0.9062,
+    "decode_ms_v2": 409.0,
+    "decode_ms_proton": 1816.4,
+    "decode_overhead_x": 0.23
+  },
+  "baselines": {
+    "Seq_LoRA": {
+      "domain_accs": {
+        "D1_Vexilon": 0.0,
+        "D2_Botany": 0.0,
+        "D3_HeliosOps": 0.0,
+        "D4_KestrelLaw": 0.0,
+        "D5_AetherChem": 100.0
+      },
+      "mean_5dom_acc_pct": 20.0,
+      "mmlu_acc_pct": 62.0,
+      "mmlu_delta_pct": -13.0,
+      "one_shot_poison_immune": false
+    },
+    "O_LoRA": {
+      "domain_accs": {
+        "D1_Vexilon": 0.0,
+        "D2_Botany": 0.0,
+        "D3_HeliosOps": 0.0,
+        "D4_KestrelLaw": 25.0,
+        "D5_AetherChem": 100.0
+      },
+      "mean_5dom_acc_pct": 25.0,
+      "mmlu_acc_pct": 72.0,
+      "mmlu_delta_pct": -3.0,
+      "one_shot_poison_immune": false
+    },
+    "RAG_OOD_Router": {
+      "domain_accs": {
+        "D1_Vexilon": 100.0,
+        "D2_Botany": 100.0,
+        "D3_HeliosOps": 100.0,
+        "D4_KestrelLaw": 75.0,
+        "D5_AetherChem": 50.0
+      },
+      "mean_5dom_acc_pct": 85.0,
+      "mmlu_acc_pct": 75.0,
+      "mmlu_delta_pct": 0.0,
+      "mmlu_false_trigger_pct": 20.0,
+      "ood_48_auroc": 1.0,
+      "mean_prompt_tokens": 108.5,
+      "one_shot_poison_immune": false
+    }
+  }
+}

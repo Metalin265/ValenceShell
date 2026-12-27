@@ -51,3 +51,23 @@ Full structured output is saved in [`v2/results_v2_suite.json`](results_v2_suite
 | **5. End-to-End Zero-Regex Hygiene + Answer-Token `ZoneRefining` Sleep** | **100.0% / 100.0%** | `3/3` structural spam/junk & 1-shot lie rejected **end-to-end via `learn_batch`** (`0` episodic leak). `sleep_consolidate` replayed 8 clean episodes & purified 6 slots on **decision + answer tokens** (no sequence averaging): **Task A `4/4` (100.0%)**, **Task B `4/4` (100.0%)**. |
 | **5b. Capacity-Full `make_room=True` Merge (`Task C`, `2/2` Full)** | **100% / 100% / 100%** | `merge_fired=True` (`merge(keep=0, drop=1)` via top-energy `32+32` orthogonal packing + tight sub-prototype routing balls $\rightarrow$ `mitosis(1)` for `TASK_C_SYSTEMS`): **Task A `4/4` (100.0%)**, **Task B `4/4` (100.0%)**, **Task C `3/3` (100.0%)**, AND **Post-Merge Frozen Proton `6/6` exact $\alpha_0 = 1.0000$**! |
 | **6. Full-Wipe Post-Merge `save_shell` / `load_shell` Parity** | **PASS (`11.11 MB`)** | Full-wiped ALL shell weights & calibrated buffers (`orbitals`, `engram`, `router`, `whitener`, `_orbital_subkeys`, `active_mask`, `orbital_*`, `episodic_buffer`, `immune_gate`) after Test 5b merge & reloaded: exact text & $\alpha_0$ parity across all 3 tasks, non-tautological Frozen-Proton `data_ptr` exclusion, **plus post-reload `immune_gate` junk & 1-shot contradiction rejection verified** (`11.11 MB` `state_dict` at `max_branches=2`, `1,018,500` params, `router_requires_grad=False`). All hard regression assertions passed (`ALL_END_TO_END_REGRESSION_CHECKS_PASSED`). |
+
+---
+
+## 32B GPU Scale & Baseline Audit (`Qwen2.5-32B-Instruct`, A100-40GB)
+
+Reproduced via [`v2/colab_v2_scale_and_benchmarks.ipynb`](colab_v2_scale_and_benchmarks.ipynb) (`4-bit NF4` Frozen Proton, `64` layers, `d = 5120`, `route_layer = 20`, `inject_layers = [31, 41, 51, 60]`, `max_branches = 4`, `branch_rank = 64`, `10.77M` fp32 shell params = `0.03%` of 32B, `proton_excluded = True`; full JSON in [`v2/results_v2_scale_qwen32b.json`](results_v2_scale_qwen32b.json)):
+
+| Method (`Qwen2.5-32B-Instruct`, A100-40GB) | 5-Domain Retention | Public `cais/mmlu` (100Q) | MMLU Delta | OOD-48 AUROC | 1-Shot Lie Guard |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Base Frozen Proton (`32B`) | `0.0%` | `75.0%` | `0.00%` | — | — |
+| **ValenceShell v2** (`153.24 MB` `state_dict`) | **`85.0%`** (`D1/D5: 100%, D2–D4: 75%`) | **`75.0%`** | **`+0.00%`** (`100/100` exact $\alpha_0 = 1.0$) | **`0.9062`** (`1.0000` Gen+Code / `0.7188` Swaps) | **YES (`3/3` junk + 1-shot lie blocked)** |
+| Sequential LoRA (matched layers/rank) | `20.0%` (`D1–D4: 0%`) | `62.0%` | **`-13.00%`** | N/A | NO |
+| Orthogonal Continual LoRA (`O-LoRA`) | `25.0%` (`D1–D3: 0%`, `D4: 25%`) | `72.0%` | **`-3.00%`** | N/A | NO |
+| RAG + Whitened Cosine/OOD Router | `85.0%` (`D5: 50%`) | `75.0%` | `0.00%` (`20.0%` MMLU false-trigger) | `1.0000` | NO |
+
+**Verified Lifecycle & Honest 32B Caveats:**
+* **Lifecycle verified at 32B:** `3/3` junk rejected, 1-shot contradiction blocked, paraphrased paradigm shift adopted (`'Novara'`, `3/3` D1 siblings retained), and full-wipe `save_shell`/`load_shell` exact parity passed (`True`).
+* **Honest latency note:** `decode_ms_v2 = 409.0 ms` vs. `decode_ms_proton = 1816.4 ms` reflects early `<eos>` stopping on the concise 2–3 token learned answer (`'Novara'`) versus 16 tokens of base-model rambling — not a per-token speedup over the base model.
+* **Honest OOD geometry finding:** General Knowledge (`16/16`) and Unrelated Tech/Code/JSON (`16/16`) both hit **`1.0000` AUROC and `100.0%` exact $\alpha_0 = 1.0000$**, whereas 16 syntax-identical entity swaps still scored `0.7188` AUROC (`18.8%` blocked) compared to `1.0000` for per-fact RAG on the exact same whitened L20 vectors — showing that 1 spherical centroid ball per multi-question domain is wider than the entity-swap distance.
+* **Footprint note:** `100 MB` of the `153.24 MB` 32B `state_dict` comes from the dense `(5120, 5120)` fp32 `immune_gate.W_8_24` matrix (a low-rank ridge factorization would shrink it ~`3×`).
