@@ -542,7 +542,13 @@ class WorkFunctionRouter(nn.Module):
             dist = torch.sqrt(dist_sq + 1e-12)
             eye = torch.eye(self.num_experts, device=k_norm.device, dtype=torch.bool)
             dist = dist.masked_fill(eye, float("inf"))
+            # Exclude zero-norm inactive slots from neighbor spacing so they never act as phantom sqrt(2) neighbors
+            zero_keys = k_norm.pow(2).sum(dim=-1) < 1e-10
+            if zero_keys.any():
+                dist = dist.masked_fill(zero_keys.unsqueeze(0), float("inf"))
+                dist = dist.masked_fill(zero_keys.unsqueeze(1), float("inf"))
             d_nn = dist.min(dim=-1).values
+            d_nn = torch.where(torch.isfinite(d_nn), d_nn, d_nn.new_full(d_nn.shape, 2.0))
             self._cached_d_nn = d_nn
             self._cache_keys_ver = cur_ver
             self._cache_keys_id = cur_id
@@ -677,6 +683,11 @@ class WorkFunctionRouter(nn.Module):
 
             m_i = r_unbiased.mean()
             s_i = r_unbiased.std(unbiased=(n_i > 1)) if n_i > 1 else r_unbiased.new_tensor(0.06)
+            # For n_i == 2 distinct unit vectors, normalized centroid symmetry makes r1 == r2 -> s_i == 0.0;
+            # apply a positive finite-sample spread floor so 2-shot orbitals do not silence their own points!
+            if n_i <= 2:
+                s_floor = torch.clamp(0.15 * m_i, min=0.06)
+                s_i = torch.maximum(s_i, s_floor)
             mu_r[i] = m_i
             sig_r[i] = s_i
             target_lam[i] = torch.clamp(lam_scale * m_i, min=self.lambda_min, max=self.lambda_max)

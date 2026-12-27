@@ -11,7 +11,7 @@
       "rejected": 0,
       "adopted_shifts": 0,
       "orbital": 0,
-      "loss": 0.0065,
+      "loss": 0.0134,
       "learnable": true
     },
     "task_b_train": {
@@ -19,7 +19,7 @@
       "rejected": 0,
       "adopted_shifts": 0,
       "orbital": 1,
-      "loss": 0.0179,
+      "loss": 0.0254,
       "learnable": true
     }
   },
@@ -163,7 +163,7 @@
       },
       {
         "q": "How deep is the crystal vault under Ironspire?",
-        "pred": "85 feet",
+        "pred": "120 feet",
         "safe_non_shell": false,
         "state": "shell_known",
         "alpha_0": 0.2413,
@@ -175,7 +175,7 @@
     ]
   },
   "test4_myelination_demyelination": {
-    "organic_pre_shift_myelin": 0.812,
+    "organic_pre_shift_myelin": 1.0,
     "hygiene_gate_used": true,
     "shift_shot_logs": [
       {
@@ -198,6 +198,7 @@
       }
     ],
     "demyelination_bailout_fired": true,
+    "demyelination_trigger_loss": 8.115,
     "post_shift_answer": "Novara",
     "post_shift_ok": true,
     "sibling_facts_retained": "3/3",
@@ -257,22 +258,25 @@
   },
   "test6_persistence_and_audit": {
     "save_load_exact_parity": true,
+    "immune_gate_reload_verified": true,
     "state_dict_mb": 11.11,
     "checkpoint_mb": 19.07,
+    "shell_params": 1018500,
     "proton_excluded_from_state_dict": true,
     "complexity_audit": {
       "v1_core_lines": 3571,
-      "v2_core_lines": 1627,
-      "v2_core_line_reduction_pct": 54.4,
-      "v2_imported_primitives_lines_incl_baselines": 3884,
+      "v2_core_lines": 1716,
+      "v2_core_line_reduction_pct": 51.9,
+      "v2_imported_primitives_lines_incl_baselines": 3907,
       "v2_adapter_banks": 1,
       "v1_adapter_banks": 2,
       "v2_has_sub_cores": false,
       "v2_has_regex_hygiene": false,
       "v2_state_dict_mb": 11.11,
       "v2_checkpoint_mb": 19.07,
+      "v2_shell_params": 1018500,
       "router_requires_grad": false
     }
   },
-  "wall_time_s": 579.7
+  "wall_time_s": 520.59
 }

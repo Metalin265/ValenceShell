@@ -65,8 +65,8 @@ OOD_GENERAL_PROBES = [
 ]
 
 OOD_SYNTAX_NEAR_PROBES = [
-    "What is the boiling point of Zarnium-99?",
-    "Who invented the Chronos Loom in Veltrax?",
+    "What is the capital city of planet Zarnium-99?",
+    "What gas dominates the atmosphere of Orbis-88?",
 ]
 
 PURE_X_LINGUAL_PAIRS = [
@@ -192,6 +192,7 @@ def run_benchmark():
     for n_dom in domain_counts:
         v1_ood_ratios, v1_false_boost = [], []
         v2_gen_fam, v2_gen_leak, v2_near_fam = [], [], []
+        v2_packed8_gen_fam, v2_packed8_gen_leak = [], []
         for sd in seeds:
             gen = torch.Generator().manual_seed(sd + n_dom)
             v1 = GlobalBigramBloomBaseline(num_slots=1024)
@@ -209,15 +210,12 @@ def run_benchmark():
             synth_xs = []
             synth_ys = []
             if n_dom > 2:
-                # Project random synthetic specialty domains orthogonal to neutral cal_w mean/PCs
-                # so they model genuine non-Self specialist domains (avoiding accidental landing on Self).
                 _, _, vh_cal = torch.linalg.svd(cal_w - cal_w.mean(0, keepdim=True), full_matrices=False)
                 cal_basis = vh_cal[: min(6, vh_cal.shape[0])]  # (k, d)
                 raw_p = torch.randn(n_dom - 2, d, generator=gen)
                 raw_p = raw_p - (raw_p @ cal_basis.T) @ cal_basis
                 sp = F.normalize(raw_p, dim=-1, eps=1e-6)  # (n_dom-2, d)
                 synth_protos.append(sp)
-                # 4 cohesive samples per synthetic specialist domain (radius ~ 0.45)
                 noise = torch.randn(n_dom - 2, 4, d, generator=gen) * 0.014
                 noise = noise - torch.einsum("nmd,kd->nmk", noise, cal_basis) @ cal_basis
                 sx = F.normalize(sp.unsqueeze(1) + noise, dim=-1, eps=1e-6).reshape(-1, d)
@@ -247,14 +245,34 @@ def run_benchmark():
             for b_id in range(2, n_dom):
                 idx0 = (b_id - 2) * 4
                 v2.mark_seen(synth_xs[0][idx0 : idx0 + 4], branch_idx=b_id)
+
+            # Equal-budget packed comparison: only max_branches=8 tables (125 domains packed/orbital at N=1000!)
+            v2_pack8 = SimHashEngramMemory(
+                d_core=d, num_inject_layers=3, max_branches=8, num_heads=16, hash_bits=6, d_val=32, seed=sd
+            )
+            v2_pack8.calibrate_neutral(cal_w)
+            v2_pack8.mark_seen(dom0_w, branch_idx=0)
+            v2_pack8.mark_seen(dom1_w, branch_idx=1)
+            for b_id in range(2, n_dom):
+                idx0 = (b_id - 2) * 4
+                v2_pack8.mark_seen(synth_xs[0][idx0 : idx0 + 4], branch_idx=(b_id % 8))
+
             with torch.no_grad():
                 v2.tables.normal_(0.0, 0.2)
+                v2_pack8.tables.normal_(0.0, 0.2)
                 rout_gen = router(ood_gen_w)
                 a_gen = rout_gen.alpha
                 fam_g = v2.familiarity(ood_gen_w, a_gen, min_head_matches=2)
                 emb_g = v2.fetch_embedding(ood_gen_w, a_gen, training=False)
                 v2_gen_fam.append(float(fam_g.mean().item()))
                 v2_gen_leak.append(float(emb_g.norm(dim=-1).mean().item()))
+
+                # Fold alpha into 8 packed orbitals to test context-lock even when every 64-slot table is 100% full!
+                a_gen_8 = torch.zeros(len(ood_gen_w), 8)
+                for b_id in range(n_dom):
+                    a_gen_8[:, b_id % 8] += a_gen[:, b_id]
+                v2_packed8_gen_fam.append(float(v2_pack8.familiarity(ood_gen_w, a_gen_8, min_head_matches=2).mean().item()))
+                v2_packed8_gen_leak.append(float(v2_pack8.fetch_embedding(ood_gen_w, a_gen_8, training=False).norm(dim=-1).mean().item()))
 
                 rout_near = router(ood_near_w)
                 a_near = rout_near.alpha
@@ -265,14 +283,16 @@ def run_benchmark():
             "v1_false_boost_pct": round(100.0 * sum(v1_false_boost) / len(seeds), 1),
             "v2_general_ood_fam": round(sum(v2_gen_fam) / len(seeds), 4),
             "v2_general_ood_leak_l2": round(sum(v2_gen_leak) / len(seeds), 6),
-            "v2_syntax_near_ood_fam": round(sum(v2_near_fam) / len(seeds), 4),
+            "v2_packed8_general_ood_fam": round(sum(v2_packed8_gen_fam) / len(seeds), 4),
+            "v2_packed8_general_ood_leak_l2": round(sum(v2_packed8_gen_leak) / len(seeds), 6),
+            "v2_template_matched_near_ood_fam": round(sum(v2_near_fam) / len(seeds), 4),
         }
 
     # ------------------------------------------------------------------
-    # Test B: Cross-Lingual EN -> TR Recall (Entity-Bearing & Zero-Token-Overlap)
+    # Test B: Oracle-Routed Cross-Lingual Hash Collision Recall (Matched >=0.25 & >=0.125 Bars)
     # ------------------------------------------------------------------
-    v1_xl_hits, v2_xl_hits, v2_diff_hits = [], [], []
-    v1_pure_hits, v2_pure_hits, v2_pure_diff = [], [], []
+    v1_xl_hits, v2_xl_hits_125, v2_diff_hits_125, v2_xl_hits_25, v2_diff_hits_25 = [], [], [], [], []
+    v1_pure_hits, v2_pure_hits_125, v2_pure_diff_125, v2_pure_hits_25, v2_pure_diff_25 = [], [], [], [], []
     v2_ood_hits = []
     for sd in seeds:
         # 1. Entity-bearing EN -> TR (shares ASCII entity IDs like Vexilon-7)
@@ -288,18 +308,24 @@ def run_benchmark():
         for i in range(len(BILINGUAL_PAIRS)):
             v2.mark_seen(en_w[i : i + 1], branch_idx=i)
 
-        same_hit, diff_hit, diff_tot = 0, 0, 0
+        sh125, dh125, sh25, dh25, dtot = 0, 0, 0, 0, 0
         for i in range(len(BILINGUAL_PAIRS)):
             a_i = F.one_hot(torch.tensor([i]), num_classes=16).float()
-            same_hit += int(float(v2.familiarity(tr_w[i : i + 1], a_i, min_head_matches=2).item()) > 0.0)
+            f_same = float(v2.familiarity(tr_w[i : i + 1], a_i, min_head_matches=2).item())
+            sh125 += int(f_same >= 0.125)
+            sh25 += int(f_same >= 0.25)
             for j in range(len(BILINGUAL_PAIRS)):
                 if j == i:
                     continue
                 a_j = F.one_hot(torch.tensor([j]), num_classes=16).float()
-                diff_hit += int(float(v2.familiarity(tr_w[i : i + 1], a_j, min_head_matches=2).item()) > 0.0)
-                diff_tot += 1
-        v2_xl_hits.append(same_hit / len(BILINGUAL_PAIRS))
-        v2_diff_hits.append(diff_hit / max(1, diff_tot))
+                f_diff = float(v2.familiarity(tr_w[i : i + 1], a_j, min_head_matches=2).item())
+                dh125 += int(f_diff >= 0.125)
+                dh25 += int(f_diff >= 0.25)
+                dtot += 1
+        v2_xl_hits_125.append(sh125 / len(BILINGUAL_PAIRS))
+        v2_diff_hits_125.append(dh125 / max(1, dtot))
+        v2_xl_hits_25.append(sh25 / len(BILINGUAL_PAIRS))
+        v2_diff_hits_25.append(dh25 / max(1, dtot))
 
         # 2. Pure Zero-Token-Overlap EN -> TR paraphrases (no shared ASCII entities!)
         v1p = GlobalBigramBloomBaseline(num_slots=1024)
@@ -313,18 +339,24 @@ def run_benchmark():
         v2p.calibrate_neutral(cal_w)
         for i in range(len(PURE_X_LINGUAL_PAIRS)):
             v2p.mark_seen(pure_en_w[i : i + 1], branch_idx=i)
-        p_same, p_diff, p_dtot = 0, 0, 0
+        ps125, pd125, ps25, pd25, pdtot = 0, 0, 0, 0, 0
         for i in range(len(PURE_X_LINGUAL_PAIRS)):
             a_i = F.one_hot(torch.tensor([i]), num_classes=16).float()
-            p_same += int(float(v2p.familiarity(pure_tr_w[i : i + 1], a_i, min_head_matches=2).item()) > 0.0)
+            fs = float(v2p.familiarity(pure_tr_w[i : i + 1], a_i, min_head_matches=2).item())
+            ps125 += int(fs >= 0.125)
+            ps25 += int(fs >= 0.25)
             for j in range(len(PURE_X_LINGUAL_PAIRS)):
                 if j == i:
                     continue
                 a_j = F.one_hot(torch.tensor([j]), num_classes=16).float()
-                p_diff += int(float(v2p.familiarity(pure_tr_w[i : i + 1], a_j, min_head_matches=2).item()) > 0.0)
-                p_dtot += 1
-        v2_pure_hits.append(p_same / len(PURE_X_LINGUAL_PAIRS))
-        v2_pure_diff.append(p_diff / max(1, p_dtot))
+                fd = float(v2p.familiarity(pure_tr_w[i : i + 1], a_j, min_head_matches=2).item())
+                pd125 += int(fd >= 0.125)
+                pd25 += int(fd >= 0.25)
+                pdtot += 1
+        v2_pure_hits_125.append(ps125 / len(PURE_X_LINGUAL_PAIRS))
+        v2_pure_diff_125.append(pd125 / max(1, pdtot))
+        v2_pure_hits_25.append(ps25 / len(PURE_X_LINGUAL_PAIRS))
+        v2_pure_diff_25.append(pd25 / max(1, pdtot))
 
         # 3. General-Knowledge OOD check with WorkFunctionRouter (2 cohesive domains)
         router = WorkFunctionRouter(d_model=d, num_experts=2, top_k=2)
@@ -335,6 +367,17 @@ def run_benchmark():
         a_ood = torch.zeros(len(ood_gen_w), 16)
         a_ood[:, :2] = rout_ood.alpha
         v2_ood_hits.append(float((v2.familiarity(ood_gen_w, a_ood, min_head_matches=2) > 0.0).float().mean().item()))
+
+    # ------------------------------------------------------------------
+    # Test D: Large Neutral Calibration Corpus Survival (N_cal = 200)
+    # ------------------------------------------------------------------
+    dead_pcts = []
+    for sd in seeds:
+        gen_cal = torch.Generator().manual_seed(sd + 777)
+        m_cal = SimHashEngramMemory(d_core=d, num_inject_layers=3, max_branches=4, num_heads=16, hash_bits=6, seed=sd)
+        q_cal200 = F.normalize(torch.randn(200, d, generator=gen_cal), dim=-1)
+        m_cal.calibrate_neutral(q_cal200, min_freq=0.10)
+        dead_pcts.append(float(m_cal.neutral_mask.float().mean().item()))
 
     # ------------------------------------------------------------------
     # Test C: Latency (B=1, T=32, fp32 & bf16)
@@ -371,30 +414,38 @@ def run_benchmark():
         "whitened_entity_en_tr_cos": {"same": round(float(pair_cos.mean().item()), 4), "diff": round(float(off_diag_cos.mean().item()), 4)},
         "whitened_pure_paraphrase_en_tr_cos": {"same": round(float(pure_same.mean().item()), 4), "diff": round(float(pure_diff.mean().item()), 4)},
         "test_A_saturation": sat_results,
-        "test_B_cross_lingual": {
-            "entity_v1_bigram_en_to_tr_hit_pct": _ms(v1_xl_hits),
-            "entity_v2_simhash_same_hit_pct": _ms(v2_xl_hits),
-            "entity_v2_simhash_diff_fp_pct": _ms(v2_diff_hits),
-            "pure_paraphrase_v1_bigram_hit_pct": _ms(v1_pure_hits),
-            "pure_paraphrase_v2_simhash_same_hit_pct": _ms(v2_pure_hits),
-            "pure_paraphrase_v2_simhash_diff_fp_pct": _ms(v2_pure_diff),
+        "test_B_cross_lingual_oracle_routed": {
+            "note": "Oracle one-hot branch routing isolates SimHash collision geometry from router accuracy; reports both matched >=0.25 bar and >=0.125 (2/16 heads) bar.",
+            "entity_v1_bigram_en_to_tr_hit_ge25_pct": _ms(v1_xl_hits),
+            "entity_v2_simhash_same_hit_ge25_pct": _ms(v2_xl_hits_25),
+            "entity_v2_simhash_diff_fp_ge25_pct": _ms(v2_diff_hits_25),
+            "entity_v2_simhash_same_hit_ge125_pct": _ms(v2_xl_hits_125),
+            "entity_v2_simhash_diff_fp_ge125_pct": _ms(v2_diff_hits_125),
+            "pure_paraphrase_v1_bigram_hit_ge25_pct": _ms(v1_pure_hits),
+            "pure_paraphrase_v2_simhash_same_hit_ge25_pct": _ms(v2_pure_hits_25),
+            "pure_paraphrase_v2_simhash_diff_fp_ge25_pct": _ms(v2_pure_diff_25),
+            "pure_paraphrase_v2_simhash_same_hit_ge125_pct": _ms(v2_pure_hits_125),
+            "pure_paraphrase_v2_simhash_diff_fp_ge125_pct": _ms(v2_pure_diff_125),
             "general_ood_v2_leak_hit_pct": _ms(v2_ood_hits),
         },
         "test_C_latency_ms_B1_T32": round(ms_per_call, 3),
+        "test_D_neutral_cal_n200_dead_bucket_pct": round(100.0 * sum(dead_pcts) / len(seeds), 2),
         "bf16_verified": True,
         "wall_time_s": round(time.perf_counter() - t0, 2),
     }
 
     out_path = Path(__file__).resolve().parent / "results_simhash_engram.json"
     out_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
-    print("\n=== Test A: Global Bloom Saturation (v1 vs v2 Context-Bound SimHash) ===")
+    print("\n=== Test A: Global Bloom Saturation (v1 vs v2 Context-Bound SimHash & Packed-8) ===")
     for k, v in sat_results.items():
-        print(f"  N_dom={k:>4s} | v1 OOD ratio={v['v1_mean_engram_ratio']:.3f} (FalseBoost={v['v1_false_boost_pct']:5.1f}%) "
-              f"| v2 GenOOD fam={v['v2_general_ood_fam']:.4f} (L2={v['v2_general_ood_leak_l2']:.6f}) | NearOOD={v['v2_syntax_near_ood_fam']:.4f}")
-    print("\n=== Test B: Cross-Lingual EN -> TR Recall (Real Gemma-3-1B) ===")
-    for k, v in out["test_B_cross_lingual"].items():
-        print(f"  {k:44s}: {v}")
-    print(f"\n=== Test C: Latency (B=1, T=32) = {ms_per_call:.3f} ms | bf16=OK | saved to {out_path.name} ===")
+        print(f"  N_dom={k:>4s} | v1 FalseBoost={v['v1_false_boost_pct']:5.1f}% "
+              f"| v2 GenOOD={v['v2_general_ood_fam']:.4f} (L2={v['v2_general_ood_leak_l2']:.6f}) "
+              f"| Pack8 GenOOD={v['v2_packed8_general_ood_fam']:.4f} | TmplNearOOD={v['v2_template_matched_near_ood_fam']:.4f}")
+    print("\n=== Test B: Oracle-Routed Cross-Lingual EN -> TR Recall (Matched >=0.25 & >=0.125) ===")
+    for k, v in out["test_B_cross_lingual_oracle_routed"].items():
+        if k != "note":
+            print(f"  {k:48s}: {v}")
+    print(f"\n=== Test C/D: Latency={ms_per_call:.3f} ms | N_cal=200 dead_buckets={out['test_D_neutral_cal_n200_dead_bucket_pct']:.2f}% | bf16=OK ===")
 
 
 if __name__ == "__main__":

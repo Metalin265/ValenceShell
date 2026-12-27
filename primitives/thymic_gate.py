@@ -595,24 +595,27 @@ class ThymicImmuneGate(nn.Module):
         self._eff_conflict_thresh = None
 
     def _apply(self, fn):
-        # Move all statistical buffers, ridge maps, anchors, and quarantine states to target device
-        # while preserving float32 precision under `.bfloat16()` / `.half()` calls!
-        def _fp32_fn(t: torch.Tensor) -> torch.Tensor:
-            out = fn(t)
-            return out.float() if (isinstance(out, torch.Tensor) and out.is_floating_point()) else out
+        # Lossless device-only movement: never quantize fp32 statistical buffers/anchors under .half()/.bfloat16()!
+        cur_dev = self.damp_mu.device
+        probe = fn(torch.zeros(1, device=cur_dev, dtype=torch.float32))
+        target_dev = probe.device
+        if target_dev == cur_dev:
+            return self
 
-        super()._apply(_fp32_fn)
+        def _move_fp32(t: torch.Tensor) -> torch.Tensor:
+            if not isinstance(t, torch.Tensor):
+                return t
+            return t.to(device=target_dev, dtype=torch.float32 if t.is_floating_point() else t.dtype)
+
+        super()._apply(_move_fp32)
         for l, (mu_l, m_l, w_l) in list(self._neg_ops.items()):
-            new_mu = _fp32_fn(mu_l)
-            new_m = _fp32_fn(m_l) if isinstance(m_l, torch.Tensor) else m_l
-            new_w = _fp32_fn(w_l) if isinstance(w_l, torch.Tensor) else w_l
-            self._neg_ops[l] = (new_mu, new_m, new_w)
-        self._anchors_18 = [_fp32_fn(t) for t in self._anchors_18]
-        self._anchors_24 = [_fp32_fn(t) for t in self._anchors_24]
-        self._anchors_24l = [_fp32_fn(t) for t in self._anchors_24l]
+            self._neg_ops[l] = (_move_fp32(mu_l), _move_fp32(m_l), _move_fp32(w_l))
+        self._anchors_18 = [_move_fp32(t) for t in self._anchors_18]
+        self._anchors_24 = [_move_fp32(t) for t in self._anchors_24]
+        self._anchors_24l = [_move_fp32(t) for t in self._anchors_24l]
         for q_pool in self._quarantine.values():
             if isinstance(q_pool.get("cand_vec"), torch.Tensor):
-                q_pool["cand_vec"] = _fp32_fn(q_pool["cand_vec"])
+                q_pool["cand_vec"] = _move_fp32(q_pool["cand_vec"])
         return self
 
     def get_extra_state(self) -> Dict[str, Any]:
@@ -1035,9 +1038,9 @@ class ThymicImmuneGate(nn.Module):
             c_score = self.z_crit + 0.8 + 4.0 * max(0.0, 1.0 - cyto / eff_thresh)
             return True, c_score, cyto, top_i, False, "synaptic_conflict_accumulating"
         else:
-            # Incoherent / mutually contradictory claim -> Treg antagonism!
+            # Incoherent / mutually contradictory claim -> bounded Treg antagonism (prevents DoS anchor lock!)
             pool["cytokine"] = pool["cytokine"] * self._antagonism_factor
-            pool["antagonism"] += 1
+            pool["antagonism"] = min(3, pool["antagonism"] + 1)
             pool["coherent_streak"] = 0
             # Track the new challenger vector: persistent random claims keep coherent_streak=0;
             # a genuine new paradigm arriving after an old stale lie can recover over 3-4 coherent shots.
@@ -1118,17 +1121,21 @@ class ThymicImmuneGate(nn.Module):
 
 
 class TwoSignalCytokineGate(ThymicImmuneGate):
-    """Streamlined ValenceShell v2 Epistemic Hygiene Gate (Zero-Regex, 4 HPs).
+    """Streamlined ValenceShell v2 Epistemic Hygiene Gate (Zero-Regex).
 
-    Omits the zero-lift SVD Negative Selection step (Round-2 ablation proved +0.000
-    end-to-end Macro-F1 over raw centered L2 norm ||u - mu|| once Two-Signal Treg
-    Co-Stimulation and Continuous Cytokine Conflict Quarantine are active),
-    cutting calibration overhead while preserving identical 0.955 Macro-F1 / 0.959 AUROC.
+    Omits the zero-lift SVD Negative Selection step (`neg_selection_mode="none"`),
+    cutting calibration overhead while retaining Two-Signal Treg Co-Stimulation and
+    Continuous Cytokine Conflict Quarantine.
 
-    Uses direct `top1` anchor similarity (`use_competitive_margin=False`, floored at `0.82`)
-    plus penultimate-layer subject match (`s18[top_i] >= subject_match_floor`) so
-    multi-fact entities whose sibling attributes occupy `top2..5` cannot suppress
-    conflict quarantine on a contradicted fact.
+    Differs from standalone `ThymicImmuneGate` in two multi-fact continual-learning
+    adaptations:
+      - Uses direct `top1` anchor similarity (`use_competitive_margin=False`) with
+        pre-filtered penultimate-layer subject match (`s18 >= subject_match_floor`)
+        so multi-fact entities whose sibling attributes occupy `top2..5` cannot
+        suppress conflict quarantine on a contradicted fact.
+      - Uses `claim_coherence_floor = 0.74 > _cytokine_adopt_thresh (0.721)` to
+        eliminate any fixed-point dead band between coherence admission and adoption,
+        plus final-token (`v24l`) divergence guard for long-question / 1-token-answer shifts.
     """
 
     def __init__(
@@ -1138,7 +1145,7 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
         z_crit: float = 3.0,
         conflict_alpha_fpr: float = 0.05,
         cytokine_decay: float = 0.60,
-        claim_coherence_floor: float = 0.72,
+        claim_coherence_floor: float = 0.74,
         subject_match_floor: float = 0.80,
         seed: int = 42,
     ):
@@ -1170,6 +1177,7 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
         S18 = A18 @ A18.T
         S = 0.5 * (S18 + A24 @ A24.T)
         S.fill_diagonal_(-10.0)
+        # Calibrate LOO null quantile on distinct-subject anchor pairs
         S = S.masked_fill(S18 >= self.subject_match_floor, -10.0)
         top1 = S.max(dim=1).values
         valid = top1[top1 > -5.0]
@@ -1187,20 +1195,24 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
         A18 = torch.stack(self._anchors_18, dim=0)
         A24 = torch.stack(self._anchors_24, dim=0)
         s18 = A18 @ v18
-        s24 = A24 @ v24
-        top_i = int((0.5 * (s18 + s24)).argmax().item())
-        if float(s18[top_i].item()) < self.subject_match_floor:
+        # Pre-filter to genuine subject-matched anchors so a non-subject anchor can never shadow the true match
+        subj_mask = s18 >= self.subject_match_floor
+        if not bool(subj_mask.any().item()):
             return False, 0.0, 0.0, -1, False, "ok"
-        # Protect long-question / 1-token-answer contradictions from anchor_reinforce bypass
-        # without deadlocking: feed genuine final-token conflicts through cytokine accumulation!
-        res = super()._check_synaptic_conflict(record, update_memory)
-        if res[5] == "anchor_reinforce":
-            div_last = 1.0 - float(torch.dot(self._anchors_24l[top_i], v24l).item())
-            if div_last >= 0.05:
-                spec_thresh = self._get_conflict_threshold()
-                specificity = float((0.5 * (s18[top_i] + s24[top_i])).item())
-                if specificity >= spec_thresh:
-                    return self._update_cytokine_quarantine(
-                        top_i, v18, v24, v24l, specificity, spec_thresh, div_last, update_memory
-                    )
-        return res
+        s24 = A24 @ v24
+        sims = (0.5 * (s18 + s24)).masked_fill(~subj_mask, -10.0)
+        top_i = int(sims.argmax().item())
+        specificity = float(sims[top_i].item())
+        claim_div = float(1.0 - s24[top_i].item())
+        div_last = 1.0 - float(torch.dot(self._anchors_24l[top_i], v24l).item())
+        spec_thresh = self._get_conflict_threshold()
+
+        # True reinforcement only when BOTH mean-L24 and final-token-L24 agree
+        if claim_div < 0.025 and div_last < 0.05:
+            return False, 0.0, 0.0, top_i, False, "anchor_reinforce"
+        if specificity < spec_thresh:
+            return False, max(0.0, specificity - 0.5), 0.0, top_i, False, "ok"
+        eff_div = max(claim_div, div_last)
+        return self._update_cytokine_quarantine(
+            top_i, v18, v24, v24l, specificity, spec_thresh, eff_div, update_memory
+        )

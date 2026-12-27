@@ -24,40 +24,54 @@
       "v1_false_boost_pct": 0.0,
       "v2_general_ood_fam": 0.0,
       "v2_general_ood_leak_l2": 0.0,
-      "v2_syntax_near_ood_fam": 0.0
+      "v2_packed8_general_ood_fam": 0.0,
+      "v2_packed8_general_ood_leak_l2": 0.0,
+      "v2_template_matched_near_ood_fam": 0.346
     },
     "50": {
-      "v1_mean_engram_ratio": 0.2162,
+      "v1_mean_engram_ratio": 0.2135,
       "v1_false_boost_pct": 0.0,
       "v2_general_ood_fam": 0.0,
       "v2_general_ood_leak_l2": 0.0,
-      "v2_syntax_near_ood_fam": 0.0
+      "v2_packed8_general_ood_fam": 0.0,
+      "v2_packed8_general_ood_leak_l2": 0.0,
+      "v2_template_matched_near_ood_fam": 0.346
     },
     "200": {
-      "v1_mean_engram_ratio": 0.8922,
-      "v1_false_boost_pct": 87.5,
+      "v1_mean_engram_ratio": 0.8941,
+      "v1_false_boost_pct": 83.3,
       "v2_general_ood_fam": 0.0,
       "v2_general_ood_leak_l2": 0.0,
-      "v2_syntax_near_ood_fam": 0.0
+      "v2_packed8_general_ood_fam": 0.0,
+      "v2_packed8_general_ood_leak_l2": 0.0,
+      "v2_template_matched_near_ood_fam": 0.346
     },
     "1000": {
       "v1_mean_engram_ratio": 1.0,
       "v1_false_boost_pct": 100.0,
       "v2_general_ood_fam": 0.0,
       "v2_general_ood_leak_l2": 0.0,
-      "v2_syntax_near_ood_fam": 0.0
+      "v2_packed8_general_ood_fam": 0.0,
+      "v2_packed8_general_ood_leak_l2": 0.0,
+      "v2_template_matched_near_ood_fam": 0.346
     }
   },
-  "test_B_cross_lingual": {
-    "entity_v1_bigram_en_to_tr_hit_pct": "30.0 +/- 0.0%",
-    "entity_v2_simhash_same_hit_pct": "36.7 +/- 15.3%",
-    "entity_v2_simhash_diff_fp_pct": "11.1 +/- 1.1%",
-    "pure_paraphrase_v1_bigram_hit_pct": "0.0 +/- 0.0%",
-    "pure_paraphrase_v2_simhash_same_hit_pct": "11.1 +/- 9.6%",
-    "pure_paraphrase_v2_simhash_diff_fp_pct": "1.1 +/- 1.9%",
+  "test_B_cross_lingual_oracle_routed": {
+    "note": "Oracle one-hot branch routing isolates SimHash collision geometry from router accuracy; reports both matched >=0.25 bar and >=0.125 (2/16 heads) bar.",
+    "entity_v1_bigram_en_to_tr_hit_ge25_pct": "30.0 +/- 0.0%",
+    "entity_v2_simhash_same_hit_ge25_pct": "3.3 +/- 5.8%",
+    "entity_v2_simhash_diff_fp_ge25_pct": "0.4 +/- 0.6%",
+    "entity_v2_simhash_same_hit_ge125_pct": "36.7 +/- 15.3%",
+    "entity_v2_simhash_diff_fp_ge125_pct": "11.1 +/- 1.1%",
+    "pure_paraphrase_v1_bigram_hit_ge25_pct": "0.0 +/- 0.0%",
+    "pure_paraphrase_v2_simhash_same_hit_ge25_pct": "0.0 +/- 0.0%",
+    "pure_paraphrase_v2_simhash_diff_fp_ge25_pct": "0.0 +/- 0.0%",
+    "pure_paraphrase_v2_simhash_same_hit_ge125_pct": "11.1 +/- 9.6%",
+    "pure_paraphrase_v2_simhash_diff_fp_ge125_pct": "1.1 +/- 1.9%",
     "general_ood_v2_leak_hit_pct": "0.0 +/- 0.0%"
   },
-  "test_C_latency_ms_B1_T32": 1.815,
+  "test_C_latency_ms_B1_T32": 1.808,
+  "test_D_neutral_cal_n200_dead_bucket_pct": 0.0,
   "bf16_verified": true,
-  "wall_time_s": 36.37
+  "wall_time_s": 44.05
 }

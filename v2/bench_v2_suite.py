@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import sys
 import tempfile
 import time
@@ -103,6 +104,8 @@ def eval_task(shell: ValenceShellV2, items: List[Tuple[str, str, str]]) -> Dict[
 
 
 def main() -> None:
+    random.seed(42)
+    torch.manual_seed(42)
     t0 = time.perf_counter()
     print("=== Initializing ValenceShell v2 on ./gemma-3-1b-it (max_branches=2) ===")
     shell = ValenceShellV2(model_path="./gemma-3-1b-it", max_branches=2, branch_rank=64, top_k=2)
@@ -113,7 +116,7 @@ def main() -> None:
     # Test 1: Sequential Task A -> Task B + alpha_0-Driven Mitosis
     # ------------------------------------------------------------------
     print("\n--- Test 1: Task A (Vexilon-7 Exoplanet) -> Task B (Botanical Alchemy) + Mitosis ---")
-    res_a_train = shell.learn_batch([(q, a) for q, a, _ in TASK_A_VEXILON], steps=20, batch_size=4, hygiene_gate=True)
+    res_a_train = shell.learn_batch([(q, a) for q, a, _ in TASK_A_VEXILON], steps=24, batch_size=4, hygiene_gate=True)
     eval_a_before = eval_task(shell, TASK_A_VEXILON)
     print(f"Task A train: {res_a_train} | Eval A: {eval_a_before['hits']}/{eval_a_before['total']} ({eval_a_before['acc_pct']}%)")
     for d in eval_a_before["details"]:
@@ -192,7 +195,9 @@ def main() -> None:
             shift_train_res = res_s
             break
     new_events = shell.events[events_before:]
-    demyel_fired = any(e.get("event") == "demyelination_bailout" for e in new_events)
+    demyel_ev = next((e for e in new_events if e.get("event") == "demyelination_bailout"), None)
+    demyel_fired = demyel_ev is not None
+    demyel_loss = float(demyel_ev["loss"]) if demyel_ev is not None else 0.0
     pred_shift, info_shift = shell.chat("What is the capital city of planet Vexilon-7?", max_new_tokens=16)
     shift_ok = "novara" in pred_shift.lower()
     eval_a_siblings = eval_task(shell, TASK_A_VEXILON[1:])  # 412 days, Solari, Mirage Sea
@@ -294,15 +299,25 @@ def main() -> None:
             shell.router._invalidate_cache()
         shell.load_shell(tmp_path)
         rels = [shell.chat(pq, max_new_tokens=16) for pq in probe_qs]
+        # Also verify restored immune_gate still rejects junk & 1-shot contradiction post-reload!
+        res_post_reload_junk = shell.learn_batch([JUNK_PROBES[0]], steps=2, batch_size=1, hygiene_gate=True, allow_spawn=False)
+        res_post_reload_lie = shell.learn_batch(
+            [("Which disease is cured by brewing Valerium root tea?", "Sunburn and hiccups")],
+            steps=2,
+            batch_size=1,
+            hygiene_gate=True,
+            allow_spawn=False,
+        )
+        immune_reload_ok = (res_post_reload_junk["rejected"] == 1) and (res_post_reload_lie["rejected"] == 1)
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
-    persist_parity = all(
-        (ra == la) and (abs(ri["alpha_0"] - li["alpha_0"]) < 1e-4)
-        for (ra, ri), (la, li) in zip(refs, rels)
+    persist_parity = (
+        all((ra == la) and (abs(ri["alpha_0"] - li["alpha_0"]) < 1e-4) for (ra, ri), (la, li) in zip(refs, rels))
+        and immune_reload_ok
     )
-    print(f"   [PERSIST FULL-WIPE POST-MERGE] parity={persist_parity} | state_dict={sd_mb} MB | file={file_mb} MB | "
-          f"shell_params={param_count_shell} | router_grad={router_requires_grad}")
+    print(f"   [PERSIST FULL-WIPE POST-MERGE] parity={persist_parity} (immune_reload_ok={immune_reload_ok}) | "
+          f"state_dict={sd_mb} MB | file={file_mb} MB | shell_params={param_count_shell} | router_grad={router_requires_grad}")
 
     # Honest complexity audit (reports both core runtime LOC and imported primitive module LOC!)
     root = Path(__file__).resolve().parent.parent
@@ -329,19 +344,21 @@ def main() -> None:
         "v2_has_regex_hygiene": has_regex,
         "v2_state_dict_mb": sd_mb,
         "v2_checkpoint_mb": file_mb,
+        "v2_shell_params": param_count_shell,
         "router_requires_grad": router_requires_grad,
     }
     print(f"   [AUDIT] v1_core={v1_lines} lines vs v2_core={v2_lines} lines (-{complexity_audit['v2_core_line_reduction_pct']}%; "
           f"imported primitives w/ baselines={v2_primitives_total_lines} lines) | sub_cores={has_subcores} | regex={has_regex}")
 
-    # Hard pass/fail regression assertions
+    # Hard pass/fail regression assertions (including Test 3 OOD AUROC & immune reload!)
     assert eval_a_before["hits"] == 4 and eval_b_after["hits"] == 4 and eval_a_after["hits"] == 4
     assert gen_hits == len(GENERAL_PROTON_PROBES) and gen_exact_fallback == len(GENERAL_PROTON_PROBES)
+    assert auroc_margin >= 0.80 and auroc_alpha >= 0.80 and ood_safe >= 3
     assert myelin_pre_shift >= 0.75 and demyel_fired and shift_ok and eval_a_siblings["hits"] == 3 and eval_b_post_shift["hits"] == 4
     assert junk_rejected == len(JUNK_PROBES) and eval_a_post_sleep["hits"] == 4 and eval_b_post_sleep["hits"] == 4
     assert merge_fired and eval_c_post["hits"] == 3 and eval_a_post_merge["hits"] == 4 and eval_b_post_merge["hits"] == 4
     assert post_merge_proton_exact == len(GENERAL_PROTON_PROBES)
-    assert persist_parity and sd_mb < 25.0 and not router_requires_grad
+    assert persist_parity and immune_reload_ok and sd_mb < 25.0 and not router_requires_grad
     print("   [ASSERTIONS] ALL_END_TO_END_REGRESSION_CHECKS_PASSED!")
 
     summary = {
@@ -371,6 +388,7 @@ def main() -> None:
             "hygiene_gate_used": True,
             "shift_shot_logs": shot_logs,
             "demyelination_bailout_fired": demyel_fired,
+            "demyelination_trigger_loss": round(demyel_loss, 3),
             "post_shift_answer": pred_shift,
             "post_shift_ok": shift_ok,
             "sibling_facts_retained": f"{eval_a_siblings['hits']}/{eval_a_siblings['total']}",
@@ -398,8 +416,10 @@ def main() -> None:
         },
         "test6_persistence_and_audit": {
             "save_load_exact_parity": persist_parity,
+            "immune_gate_reload_verified": immune_reload_ok,
             "state_dict_mb": sd_mb,
             "checkpoint_mb": file_mb,
+            "shell_params": param_count_shell,
             "proton_excluded_from_state_dict": sd_mb < 100.0,
             "complexity_audit": complexity_audit,
         },
