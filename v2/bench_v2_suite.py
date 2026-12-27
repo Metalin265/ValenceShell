@@ -278,24 +278,44 @@ def main() -> None:
     sd_mb = round(sd_bytes / (1024.0 * 1024.0), 2)
     param_count_shell = sum(p.numel() for p in shell.parameters())
     router_requires_grad = any(p.requires_grad for p in shell.router.parameters())
+    sd_now = shell.state_dict()
+    proton_ptrs = {p.data_ptr() for p in shell.backbone.parameters()} | {p.data_ptr() for p in shell.lm_head.parameters()}
+    proton_excluded = (
+        not any(k.startswith(("backbone.", "lm_head.", "_layers.", "model.", "_proton.")) for k in sd_now)
+        and not any(isinstance(t, torch.Tensor) and t.data_ptr() in proton_ptrs for t in sd_now.values())
+    )
     with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tf:
         tmp_path = tf.name
     try:
         shell.save_shell(tmp_path)
         file_mb = round(os.path.getsize(tmp_path) / (1024.0 * 1024.0), 2)
-        # Wipe EVERY stateful shell component (orbitals, engram, router, subkeys, active_mask, episodes, immune)
+        # Wipe EVERY stateful shell component & calibrated buffer before load_shell!
         with torch.no_grad():
             for orb in shell.orbitals:
                 orb.reset_zero_init()
             shell.engram.tables.zero_()
             shell.engram.branch_seen.zero_()
+            shell.engram.neutral_mask.zero_()
             shell.router.keys.zero_()
+            shell.router.raw_lambda.zero_()
+            shell.router.raw_phi.zero_()
+            shell.whitener.mean.zero_()
+            shell.whitener.top_pcs.zero_()
+            shell.whitener.calibrated.fill_(False)
             shell.active_mask.zero_()
+            shell.orbital_myelin.zero_()
+            shell.orbital_utility.zero_()
+            shell.orbital_shocks.zero_()
+            shell.orbital_idle.zero_()
+            shell.orbital_merges.zero_()
             shell._orbital_subkeys.clear()
             shell._orbital_samples.clear()
             shell.episodic_buffer.clear()
             shell._episode_vecs.clear()
             shell.immune_gate.reset_memory()
+            shell.immune_gate.W_8_24.zero_()
+            shell.immune_gate.damp_mu.zero_()
+            shell.immune_gate.damp_std.fill_(1.0)
             shell.router._invalidate_cache()
         shell.load_shell(tmp_path)
         rels = [shell.chat(pq, max_new_tokens=16) for pq in probe_qs]
@@ -350,15 +370,17 @@ def main() -> None:
     print(f"   [AUDIT] v1_core={v1_lines} lines vs v2_core={v2_lines} lines (-{complexity_audit['v2_core_line_reduction_pct']}%; "
           f"imported primitives w/ baselines={v2_primitives_total_lines} lines) | sub_cores={has_subcores} | regex={has_regex}")
 
-    # Hard pass/fail regression assertions (including Test 3 OOD AUROC & immune reload!)
-    assert eval_a_before["hits"] == 4 and eval_b_after["hits"] == 4 and eval_a_after["hits"] == 4
+    # Hard pass/fail regression assertions (including Test 1 mitosis, Test 3 OOD AUROC, Test 4 quarantine, Test 5 sleep & Test 6 reload!)
+    assert active_cnt == 2 and eval_a_before["hits"] == 4 and eval_b_after["hits"] == 4 and eval_a_after["hits"] == 4
     assert gen_hits == len(GENERAL_PROTON_PROBES) and gen_exact_fallback == len(GENERAL_PROTON_PROBES)
     assert auroc_margin >= 0.80 and auroc_alpha >= 0.80 and ood_safe >= 3
+    assert len(shot_logs) >= 3 and shot_logs[0]["accepted"] == 0 and shot_logs[1]["accepted"] == 0 and shift_train_res is not None
     assert myelin_pre_shift >= 0.75 and demyel_fired and shift_ok and eval_a_siblings["hits"] == 3 and eval_b_post_shift["hits"] == 4
-    assert junk_rejected == len(JUNK_PROBES) and eval_a_post_sleep["hits"] == 4 and eval_b_post_sleep["hits"] == 4
+    assert junk_rejected == len(JUNK_PROBES) and sleep_stats["replayed"] > 0 and sleep_stats["refined_slots"] > 0
+    assert eval_a_post_sleep["hits"] == 4 and eval_b_post_sleep["hits"] == 4
     assert merge_fired and eval_c_post["hits"] == 3 and eval_a_post_merge["hits"] == 4 and eval_b_post_merge["hits"] == 4
     assert post_merge_proton_exact == len(GENERAL_PROTON_PROBES)
-    assert persist_parity and immune_reload_ok and sd_mb < 25.0 and not router_requires_grad
+    assert persist_parity and immune_reload_ok and proton_excluded and sd_mb < 25.0 and not router_requires_grad
     print("   [ASSERTIONS] ALL_END_TO_END_REGRESSION_CHECKS_PASSED!")
 
     summary = {
@@ -420,7 +442,7 @@ def main() -> None:
             "state_dict_mb": sd_mb,
             "checkpoint_mb": file_mb,
             "shell_params": param_count_shell,
-            "proton_excluded_from_state_dict": sd_mb < 100.0,
+            "proton_excluded_from_state_dict": proton_excluded,
             "complexity_audit": complexity_audit,
         },
         "wall_time_s": round(time.perf_counter() - t0, 2),

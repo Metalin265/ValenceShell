@@ -375,11 +375,13 @@ class MahalanobisAnomalyBaseline(nn.Module):
 
     @torch.no_grad()
     def calibrate(self, self_records: Sequence[Dict[str, Any]]) -> None:
+        n = len(self_records)
+        if n < 4:
+            raise ValueError(f"calibrate requires at least 4 self_records (got {n}).")
         dev = self.mu.device
         X = torch.stack(
             [F.normalize(_extract_layer_tensor(r, "layer_means", self.layer, dev), dim=-1) for r in self_records]
         )
-        n = X.shape[0]
         folds = min(4, n)
         oos_dists = []
         for f in range(folds):
@@ -565,8 +567,11 @@ class ThymicImmuneGate(nn.Module):
             self.register_buffer(f"s1_mu_{l}", torch.tensor(0.0))
             self.register_buffer(f"s1_std_{l}", torch.tensor(1.0))
 
-        # Spectral Negative Selection operators per layer (populated during calibrate)
-        self._neg_ops: Dict[int, Tuple[torch.Tensor, Optional[torch.Tensor], Any]] = {}
+        # Spectral Negative Selection operators per layer (initialized safe for uncalibrated use)
+        self._neg_ops: Dict[int, Tuple[torch.Tensor, Optional[torch.Tensor], Any]] = {
+            l: (getattr(self, f"self_mu_{l}"), None, None) for l in self.layers
+        }
+        self._is_calibrated: bool = False
 
         # Regularized cross-layer trajectory predictor W_{8->24} (fit strictly on Self)
         self.register_buffer("W_8_24", torch.zeros(d_model, d_model))
@@ -620,6 +625,7 @@ class ThymicImmuneGate(nn.Module):
 
     def get_extra_state(self) -> Dict[str, Any]:
         return {
+            "is_calibrated": bool(self._is_calibrated),
             "neg_ops": {
                 l: (
                     mu.detach().cpu(),
@@ -648,14 +654,19 @@ class ThymicImmuneGate(nn.Module):
         if not state:
             return
         dev = self.damp_mu.device
+        raw_ops = state.get("neg_ops", {})
+        self._is_calibrated = bool(state.get("is_calibrated", bool(raw_ops)))
         self._neg_ops = {
             int(l): (
                 mu.to(device=dev, dtype=torch.float32),
                 m.to(device=dev, dtype=torch.float32) if isinstance(m, torch.Tensor) else m,
                 w.to(device=dev, dtype=torch.float32) if isinstance(w, torch.Tensor) else w,
             )
-            for l, (mu, m, w) in state.get("neg_ops", {}).items()
+            for l, (mu, m, w) in raw_ops.items()
         }
+        for l in self.layers:
+            if l not in self._neg_ops:
+                self._neg_ops[l] = (getattr(self, f"self_mu_{l}"), None, None)
         self._anchors_18 = [t.to(device=dev, dtype=torch.float32) for t in state.get("anchors_18", [])]
         self._anchors_24 = [t.to(device=dev, dtype=torch.float32) for t in state.get("anchors_24", [])]
         self._anchors_24l = [t.to(device=dev, dtype=torch.float32) for t in state.get("anchors_24l", [])]
@@ -778,6 +789,8 @@ class ThymicImmuneGate(nn.Module):
         """Mature strictly on unlabeled `self_general` via 4-fold OOS calibration."""
         dev = self.damp_mu.device
         n = len(self_records)
+        if n < 4:
+            raise ValueError(f"ThymicImmuneGate.calibrate requires at least 4 self_records (got {n}).")
         folds = min(4, n)
 
         X_by_l = {
@@ -854,6 +867,7 @@ class ThymicImmuneGate(nn.Module):
                 100.0 * (1.0 - (sum(surv_affs) / max(1e-8, sum(raw_affs)))), 2
             ),
         }
+        self._is_calibrated = True
 
     # ------------------------------------------------------------------
     # Stage 1: Zero-Magic-Weight Two-Signal Co-Stimulation
@@ -862,6 +876,8 @@ class ThymicImmuneGate(nn.Module):
     def _compute_structural_signals(
         self, record: Dict[str, Any]
     ) -> Tuple[float, float, float]:
+        if not self._is_calibrated:
+            return 0.0, 0.0, 0.0
         dev = self.damp_mu.device
         mus = {l: getattr(self, f"self_mu_{l}") for l in self.layers}
 
@@ -968,8 +984,13 @@ class ThymicImmuneGate(nn.Module):
         claim_div = float(1.0 - s24[top_i].item())
         spec_thresh = self._get_conflict_threshold()
 
-        # Exact reinforcement of an already-verified anchor
+        # Exact reinforcement of an already-verified anchor (decays stale quarantine to prevent slow-drip hijack)
         if claim_div < 0.025:
+            if update_memory and top_i in self._quarantine:
+                self._quarantine[top_i]["cytokine"] *= self.cytokine_decay
+                self._quarantine[top_i]["coherent_streak"] = 0
+                if self._quarantine[top_i]["cytokine"] < 0.05:
+                    del self._quarantine[top_i]
             return False, 0.0, 0.0, top_i, False, "anchor_reinforce"
 
         # Clean novel fact/domain with no sharp clash against a specific anchor
@@ -1207,8 +1228,13 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
         div_last = 1.0 - float(torch.dot(self._anchors_24l[top_i], v24l).item())
         spec_thresh = self._get_conflict_threshold()
 
-        # True reinforcement only when BOTH mean-L24 and final-token-L24 agree
+        # True reinforcement only when BOTH mean-L24 and final-token-L24 agree (decays stale quarantine)
         if claim_div < 0.025 and div_last < 0.05:
+            if update_memory and top_i in self._quarantine:
+                self._quarantine[top_i]["cytokine"] *= self.cytokine_decay
+                self._quarantine[top_i]["coherent_streak"] = 0
+                if self._quarantine[top_i]["cytokine"] < 0.05:
+                    del self._quarantine[top_i]
             return False, 0.0, 0.0, top_i, False, "anchor_reinforce"
         if specificity < spec_thresh:
             return False, max(0.0, specificity - 0.5), 0.0, top_i, False, "ok"

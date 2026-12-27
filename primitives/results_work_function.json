@@ -6,7 +6,7 @@
     2026
   ],
   "unified_calibration_rule": "Blom order-statistic predictive quantile: z(n_i) = Phi^{-1}((n_i - 3/8)/(n_i + 1/4)) * sqrt(1 + 1/n_i) with exact LOO radius debiasing",
-  "elapsed_seconds": 129.19,
+  "elapsed_seconds": 123.51,
   "test_a_gemma3_1b": {
     "L8": {
       "StandardTopKSoftmax": {
@@ -3075,28 +3075,28 @@
   },
   "latency_m256": {
     "StandardTopKSoftmax": {
-      "B1_ms": 0.2845,
-      "B64_ms": 0.5781
+      "B1_ms": 0.1713,
+      "B64_ms": 0.3456
     },
     "ThresholdedTopKSoftmax": {
-      "B1_ms": 0.3093,
-      "B64_ms": 0.6332
+      "B1_ms": 0.2071,
+      "B64_ms": 0.3913
     },
     "SigmoidTopK": {
-      "B1_ms": 0.2027,
-      "B64_ms": 0.465
+      "B1_ms": 0.128,
+      "B64_ms": 0.2751
     },
     "ThresholdedSigmoidTopK": {
-      "B1_ms": 0.2585,
-      "B64_ms": 0.5819
+      "B1_ms": 0.1647,
+      "B64_ms": 0.3311
     },
     "GlobalCosineGate": {
-      "B1_ms": 0.2462,
-      "B64_ms": 0.5143
+      "B1_ms": 0.164,
+      "B64_ms": 0.3009
     },
     "WorkFunctionRouter": {
-      "B1_ms": 0.4118,
-      "B64_ms": 0.753
+      "B1_ms": 0.2946,
+      "B64_ms": 0.6684
     }
   }
 }

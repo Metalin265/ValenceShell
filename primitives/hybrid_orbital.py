@@ -496,7 +496,9 @@ class HybridOrbitalLayer(_CosineKeyRouterBase):
         nn.init.uniform_(self.w_down, -bd, bd)
         if self.zero_init_output:
             nn.init.zeros_(self.w_up)
-            nn.init.zeros_(self.w_pi)
+            # Keep w_pi non-zero: pi_scale == 0 already guarantees exact 0.0 initial output (tanh(0)==0)
+            # while avoiding a permanent zero-gradient saddle point on the pi-bond head!
+            nn.init.uniform_(self.w_pi, -bpi, bpi)
         else:
             nn.init.uniform_(self.w_up, -bu, bu)
             nn.init.uniform_(self.w_pi, -bpi, bpi)
@@ -604,7 +606,7 @@ class HybridOrbitalLayer(_CosineKeyRouterBase):
 
         if eff_k == 1:
             z = F.silu(u)
-            y = torch.einsum("nkr,nkdr->nd", z, wu)
+            y = torch.einsum("nk,nkr,nkdr->nd", alpha.to(z.dtype), z, wu)
             out = y.reshape(orig_shape)
             if return_diagnostics:
                 return out, {"beta_mean": 0.0, "norm_err": 0.0}

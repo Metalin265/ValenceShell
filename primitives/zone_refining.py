@@ -188,29 +188,31 @@ def build_angular_lattice_field(
       - ang_coherence: (N,) in [-1, 1], angular agreement cos(y_i, y_lat_i)
       - impurity_frac: float in [0, 1], detected fraction of severe angular defects
     """
-    n = buffer_x.shape[0]
+    orig_dtype = buffer_x.dtype if buffer_x.is_floating_point() else torch.float32
+    bx = buffer_x.float()
+    n = bx.shape[0]
     if loss_type == "ce" and buffer_y.ndim == 1:
         c = int(num_classes or (int(buffer_y.max().item()) + 1))
-        y_vec = F.one_hot(buffer_y.long(), num_classes=c).to(buffer_x.dtype)
+        y_vec = F.one_hot(buffer_y.long(), num_classes=c).float()
     else:
-        y_vec = buffer_y.to(buffer_x.dtype)
+        y_vec = buffer_y.float()
 
     if n <= 1:
-        ones = torch.ones(n, device=buffer_x.device, dtype=buffer_x.dtype)
-        return y_vec.clone(), ones, ones.clone(), 0.0
+        ones = torch.ones(n, device=bx.device, dtype=orig_dtype)
+        return y_vec.to(orig_dtype).clone(), ones, ones.clone(), 0.0
 
-    x_unit = F.normalize(buffer_x, dim=-1)
+    x_unit = F.normalize(bx, dim=-1)
     y_unit = F.normalize(y_vec, dim=-1) if loss_type == "mse" else y_vec
     y_norms = y_vec.norm(dim=-1)
     y_med_norm = float(y_norms.median().item())
 
     # Mild norm-anomaly factor ONLY if genuine non-trivial spread exists (>2% relative MAD)
     # Under equal-norm data (||x||=||y||=1.0), norm_rho is identically 1.0000!
-    x_norms = buffer_x.norm(dim=-1)
+    x_norms = bx.norm(dim=-1)
     x_med = x_norms.median()
     x_mad = (x_norms - x_med).abs().median() * 1.4826
     y_mad = (y_norms - y_med_norm).abs().median() * 1.4826
-    norm_rho = torch.ones(n, device=buffer_x.device, dtype=buffer_x.dtype)
+    norm_rho = torch.ones(n, device=bx.device, dtype=torch.float32)
     if float(x_mad.item()) > 0.02 * float(x_med.item() + 1e-6):
         z_x = torch.clamp((x_norms - x_med) / (2.0 * x_mad), min=0.0)
         norm_rho = norm_rho / (1.0 + z_x.pow(2))
@@ -268,7 +270,7 @@ def build_angular_lattice_field(
     if impurity_frac < 0.04:
         crys_rho = 0.5 + 0.5 * crys_rho
 
-    return y_lat, crys_rho, ang_coh, impurity_frac
+    return y_lat.to(orig_dtype), crys_rho.to(orig_dtype), ang_coh.to(orig_dtype), impurity_frac
 
 
 # ---------------------------------------------------------------------------
@@ -347,23 +349,24 @@ class HardSVDTruncationBaseline(nn.Module):
         )
         k = max(1, min(k, r))
 
+        orig_dt = branch.up.weight.dtype
         if branch.activation == "identity":
-            mat = branch.up.weight @ branch.down.weight
+            mat = branch.up.weight.float() @ branch.down.weight.float()
             u, s, vh = torch.linalg.svd(mat, full_matrices=False)
             k_eff = min(k, s.numel())
             sq = torch.sqrt(s[:k_eff].clamp_min(0.0))
-            new_up = torch.zeros_like(branch.up.weight)
-            new_down = torch.zeros_like(branch.down.weight)
+            new_up = torch.zeros_like(branch.up.weight, dtype=torch.float32)
+            new_down = torch.zeros_like(branch.down.weight, dtype=torch.float32)
             new_up[:, :k_eff] = u[:, :k_eff] * sq.unsqueeze(0)
             new_down[:k_eff, :] = sq.unsqueeze(1) * vh[:k_eff, :]
-            branch.up.weight.copy_(new_up)
-            branch.down.weight.copy_(new_down)
+            branch.up.weight.copy_(new_up.to(orig_dt))
+            branch.down.weight.copy_(new_down.to(orig_dt))
             return k_eff
 
-        u, s, vh = torch.linalg.svd(branch.up.weight, full_matrices=False)
+        u, s, vh = torch.linalg.svd(branch.up.weight.float(), full_matrices=False)
         k_eff = min(k, s.numel())
         recon = (u[:, :k_eff] * s[:k_eff].unsqueeze(0)) @ vh[:k_eff, :]
-        branch.up.weight.copy_(recon)
+        branch.up.weight.copy_(recon.to(orig_dt))
         return k_eff
 
     def consolidate(
@@ -1229,31 +1232,33 @@ class ZoneRefiningConsolidator(nn.Module):
 
         opt = torch.optim.AdamW(param_groups)
         weights = crys_rho.clone()
+        clip_params = [u_pure, branch.down.weight] + (
+            [branch.down.bias] if (self.anneal_down_lr_scale > 0.0 and branch.down.bias is not None) else []
+        )
 
-        for step in range(self.anneal_steps):
-            if step % 5 == 0 and not is_clean_buf:
-                with torch.no_grad():
-                    a_cur = branch.hidden_activations(buffer_x)
-                    preds_cur = (a_cur @ Q_pure) @ u_pure.T
-                    losses_cur = _per_sample_loss(preds_cur, buffer_y, loss_type)
-                    med = losses_cur.median()
-                    mad = torch.clamp((losses_cur - med).abs().median() * 1.4826, min=1e-4)
-                    z_pos = torch.clamp(
-                        (losses_cur - med) / (self.affinity_scale * mad), min=0.0
-                    )
-                    res_w = 1.0 / (1.0 + z_pos.pow(2)).pow(2)
-                    weights = crys_rho * res_w
+        with torch.enable_grad():
+            for step in range(self.anneal_steps):
+                if step % 5 == 0 and not is_clean_buf:
+                    with torch.no_grad():
+                        a_cur = branch.hidden_activations(buffer_x)
+                        preds_cur = (a_cur @ Q_pure) @ u_pure.T
+                        losses_cur = _per_sample_loss(preds_cur, buffer_y, loss_type)
+                        med = losses_cur.median()
+                        mad = torch.clamp((losses_cur - med).abs().median() * 1.4826, min=1e-4)
+                        z_pos = torch.clamp(
+                            (losses_cur - med) / (self.affinity_scale * mad), min=0.0
+                        )
+                        res_w = 1.0 / (1.0 + z_pos.pow(2)).pow(2)
+                        weights = crys_rho * res_w
 
-            opt.zero_grad(set_to_none=True)
-            a_hid = branch.hidden_activations(buffer_x)
-            preds = (a_hid @ Q_pure) @ u_pure.T
-            losses = _per_sample_loss(preds, buffer_y, loss_type)
-            loss = (weights * losses).sum() / (weights.sum() + 1e-6)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                [u_pure, branch.down.weight], max_norm=2.0
-            )
-            opt.step()
+                opt.zero_grad(set_to_none=True)
+                a_hid = branch.hidden_activations(buffer_x)
+                preds = (a_hid @ Q_pure) @ u_pure.T
+                losses = _per_sample_loss(preds, buffer_y, loss_type)
+                loss = (weights * losses).sum() / (weights.sum() + 1e-6)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(clip_params, max_norm=2.0)
+                opt.step()
 
         with torch.no_grad():
             branch.up.weight.copy_(u_pure.detach() @ Q_pure.T)

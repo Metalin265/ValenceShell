@@ -164,6 +164,7 @@ class SimHashEngramMemory(nn.Module):
         for h in range(self.num_heads):
             counts = torch.bincount(idx[:, h], minlength=self.num_slots)
             self.neutral_mask[h] = counts >= thresh
+        self.branch_seen &= ~self.neutral_mask.unsqueeze(0)
 
     @torch.no_grad()
     def mark_seen(self, q_white: torch.Tensor, branch_idx: int) -> int:
@@ -228,9 +229,9 @@ class SimHashEngramMemory(nn.Module):
             `(...,)` familiarity score in `[0, 1]`. Strictly `0.0` whenever `alpha.sum(-1) == 0.0`!
         """
         idx = self.hash_vectors(q_white)  # (..., H)
-        orig_prefix = idx.shape[:-1]
-        flat_idx = idx.reshape(-1, self.num_heads)           # (N, H)
-        flat_alpha = alpha.float().reshape(-1, alpha.shape[-1])  # (N, M)
+        orig_prefix = torch.broadcast_shapes(idx.shape[:-1], alpha.shape[:-1])
+        flat_idx = idx.expand(*orig_prefix, self.num_heads).reshape(-1, self.num_heads)      # (N, H)
+        flat_alpha = alpha.float().expand(*orig_prefix, alpha.shape[-1]).reshape(-1, alpha.shape[-1])  # (N, M)
         n = flat_idx.shape[0]
         m_act = min(flat_alpha.shape[1], self.max_branches)
 
@@ -265,9 +266,9 @@ class SimHashEngramMemory(nn.Module):
         and short-circuits to exact `0.0000` when `alpha == 0` everywhere.
         """
         idx = self.hash_vectors(q_white)  # (..., H)
-        orig_prefix = idx.shape[:-1]
-        flat_idx = idx.reshape(-1, self.num_heads)               # (N, H)
-        flat_alpha = alpha.float().reshape(-1, alpha.shape[-1])  # (N, M)
+        orig_prefix = torch.broadcast_shapes(idx.shape[:-1], alpha.shape[:-1])
+        flat_idx = idx.expand(*orig_prefix, self.num_heads).reshape(-1, self.num_heads)               # (N, H)
+        flat_alpha = alpha.float().expand(*orig_prefix, alpha.shape[-1]).reshape(-1, alpha.shape[-1])  # (N, M)
         n = flat_idx.shape[0]
         m_act = min(flat_alpha.shape[1], self.max_branches)
 

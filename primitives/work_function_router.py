@@ -102,6 +102,7 @@ class _PhotoelectricWKBFunction(torch.autograd.Function):
     ) -> torch.Tensor:
         diff = energy - phi
         ctx.save_for_backward(diff)
+        ctx.energy_shape = energy.shape
         ctx.phi_shape = phi.shape
         ctx.tau_tun = float(tau_tun)
         ctx.kappa_tun = float(kappa_tun)
@@ -117,8 +118,16 @@ class _PhotoelectricWKBFunction(torch.autograd.Function):
         wkb_tail = kappa_tun * torch.exp(-torch.clamp(sub_deficit / max(tau_tun, 1e-4), max=40.0))
         jac = torch.where(diff > 0.0, torch.ones_like(diff), wkb_tail)
 
-        grad_energy = grad_output * jac
-        grad_phi = -grad_energy
+        grad_raw = grad_output * jac
+        grad_energy = grad_raw
+        energy_shape = ctx.energy_shape
+        while grad_energy.ndim > len(energy_shape):
+            grad_energy = grad_energy.sum(dim=0)
+        for dim, sz in enumerate(energy_shape):
+            if sz == 1 and grad_energy.shape[dim] != 1:
+                grad_energy = grad_energy.sum(dim=dim, keepdim=True)
+
+        grad_phi = -grad_raw
         phi_shape = ctx.phi_shape
         while grad_phi.ndim > len(phi_shape):
             grad_phi = grad_phi.sum(dim=0)
@@ -467,11 +476,15 @@ class WorkFunctionRouter(nn.Module):
 
         self.register_buffer("gamma_0", torch.tensor(float(gamma_0)))
 
-        # Version- & object-id-keyed cache for O(1) eval-time lattice spacing & normalized keys
-        self._cache_keys_ver: int = -1
-        self._cache_keys_id: int = -1
+        # Independent version- & object-id-keyed caches for d_nn and eval tensors
+        self._cache_dnn_keys_ver: int = -1
+        self._cache_dnn_keys_id: int = -1
+        self._cache_eval_keys_ver: int = -1
+        self._cache_eval_keys_id: int = -1
         self._cache_lam_ver: int = -1
+        self._cache_lam_id: int = -1
         self._cache_phi_ver: int = -1
+        self._cache_phi_id: int = -1
         self._cached_d_nn: Optional[torch.Tensor] = None
         self._cached_k_norm: Optional[torch.Tensor] = None
         self._cached_lam_eff: Optional[torch.Tensor] = None
@@ -490,10 +503,18 @@ class WorkFunctionRouter(nn.Module):
         return math.log(p / (1.0 - p))
 
     def _invalidate_cache(self):
-        self._cache_keys_ver = -1
-        self._cache_keys_id = -1
+        self._cache_dnn_keys_ver = -1
+        self._cache_dnn_keys_id = -1
+        self._cache_eval_keys_ver = -1
+        self._cache_eval_keys_id = -1
         self._cache_lam_ver = -1
+        self._cache_lam_id = -1
         self._cache_phi_ver = -1
+        self._cache_phi_id = -1
+        self._cached_d_nn = None
+        self._cached_k_norm = None
+        self._cached_lam_eff = None
+        self._cached_phi_eff = None
 
     @torch.no_grad()
     def fit_whitener(self, neutral_vectors: torch.Tensor):
@@ -527,8 +548,8 @@ class WorkFunctionRouter(nn.Module):
         cur_id = id(self.keys)
         if (
             self._cached_d_nn is not None
-            and self._cache_keys_ver == cur_ver
-            and self._cache_keys_id == cur_id
+            and self._cache_dnn_keys_ver == cur_ver
+            and self._cache_dnn_keys_id == cur_id
             and self._cached_d_nn.device == self.keys.device
         ):
             return self._cached_d_nn
@@ -550,8 +571,8 @@ class WorkFunctionRouter(nn.Module):
             d_nn = dist.min(dim=-1).values
             d_nn = torch.where(torch.isfinite(d_nn), d_nn, d_nn.new_full(d_nn.shape, 2.0))
             self._cached_d_nn = d_nn
-            self._cache_keys_ver = cur_ver
-            self._cache_keys_id = cur_id
+            self._cache_dnn_keys_ver = cur_ver
+            self._cache_dnn_keys_id = cur_id
         return d_nn
 
     def effective_lambda(self, k_norm: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -682,12 +703,16 @@ class WorkFunctionRouter(nn.Module):
                 r_unbiased = r_direct
 
             m_i = r_unbiased.mean()
-            s_i = r_unbiased.std(unbiased=(n_i > 1)) if n_i > 1 else r_unbiased.new_tensor(0.06)
-            # For n_i == 2 distinct unit vectors, normalized centroid symmetry makes r1 == r2 -> s_i == 0.0;
-            # apply a positive finite-sample spread floor so 2-shot orbitals do not silence their own points!
-            if n_i <= 2:
-                s_floor = torch.clamp(0.15 * m_i, min=0.06)
-                s_i = torch.maximum(s_i, s_floor)
+            s_i = r_unbiased.std(unbiased=(n_i > 1)) if n_i > 1 else r_unbiased.new_tensor(0.14)
+            # Guard 1-shot / repeated-identical point clusters (zero empirical variance: n_i == 1 or m_i < 0.05, s_i < 0.02)
+            # so single-fact orbitals cover close paraphrases (r_cut ~ 0.45-0.49, cos >= 0.88) while keeping OOD silent,
+            # and guard n_i == 2 centroid-symmetry zero variance (r1 == r2 -> s_i == 0.0)!
+            is_single_point = (n_i == 1) or (float(m_i.item()) < 0.05 and float(s_i.item()) < 0.02)
+            if is_single_point:
+                m_i = torch.clamp(m_i, min=0.28)
+                s_i = torch.clamp(s_i, min=0.14)
+            elif n_i == 2:
+                s_i = torch.maximum(s_i, torch.clamp(0.15 * m_i, min=0.06))
             mu_r[i] = m_i
             sig_r[i] = s_i
             target_lam[i] = torch.clamp(lam_scale * m_i, min=self.lambda_min, max=self.lambda_max)
@@ -713,14 +738,16 @@ class WorkFunctionRouter(nn.Module):
     def _get_eval_tensors(self):
         """Fast version-checked cached (k_norm, lam, phi) in float32 for O(B*M*d) inference."""
         kv, lv, pv = self.keys._version, self.raw_lambda._version, self.raw_phi._version
-        kid = id(self.keys)
+        kid, lid, pid = id(self.keys), id(self.raw_lambda), id(self.raw_phi)
         if (
             not self.training
             and self._cached_k_norm is not None
-            and self._cache_keys_ver == kv
-            and self._cache_keys_id == kid
+            and self._cache_eval_keys_ver == kv
+            and self._cache_eval_keys_id == kid
             and self._cache_lam_ver == lv
+            and self._cache_lam_id == lid
             and self._cache_phi_ver == pv
+            and self._cache_phi_id == pid
             and self._cached_k_norm.device == self.keys.device
         ):
             return self._cached_k_norm, self._cached_lam_eff, self._cached_phi_eff
@@ -732,9 +759,12 @@ class WorkFunctionRouter(nn.Module):
             self._cached_k_norm = k_norm.detach()
             self._cached_lam_eff = lam.detach()
             self._cached_phi_eff = phi.detach()
-            self._cache_keys_id = kid
+            self._cache_eval_keys_ver = kv
+            self._cache_eval_keys_id = kid
             self._cache_lam_ver = lv
+            self._cache_lam_id = lid
             self._cache_phi_ver = pv
+            self._cache_phi_id = pid
         return k_norm, lam, phi
 
     def forward(self, x: torch.Tensor) -> RouterOutput:
@@ -752,9 +782,15 @@ class WorkFunctionRouter(nn.Module):
 
         E = self.yukawa_energy(r, lam_b)
         margin = E - phi_b
+        zero_keys = k_norm.detach().pow(2).sum(dim=-1) < 1e-10
+        if zero_keys.any():
+            margin = margin.masked_fill(zero_keys.view(view_shape), -1e9)
+            E_eff = E.masked_fill(zero_keys.view(view_shape), -1e9)
+        else:
+            E_eff = E
 
         if self.use_wkb:
-            K = photoelectric_wkb(E, phi_b, self.tau_tun, self.kappa_tun)
+            K = photoelectric_wkb(E_eff, phi_b, self.tau_tun, self.kappa_tun)
         else:
             K = F.relu(margin)
 

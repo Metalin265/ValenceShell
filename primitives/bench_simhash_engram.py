@@ -4,7 +4,7 @@ Tests on REAL frozen Gemma-3-1B-IT hidden states (./gemma-3-1b-it, layer 8, d=11
   Test A — Global Saturation Immunity (10 -> 50 -> 200 -> 1000 domains):
            Compares v1 Global Surface-Bigram Bloom (unconditional engram_ratio >= 0.75 boost)
            against v2 Context-Bound SimHashEngramMemory paired with WorkFunctionRouter.
-  Test B — Cross-Lingual Semantic Lookup (EN -> TR & TR -> EN on real Gemma-3-1B):
+  Test B — Oracle-Routed Cross-Lingual Semantic Lookup (EN -> TR on real Gemma-3-1B):
            Measures same-entity cross-lingual hit rate vs unrelated-entity false positive rate
            and OOD Proton leakage (exact 0.0000).
   Test C — Forward Latency & Memory Footprint (B=1, T=32, fp32/bf16).
@@ -192,7 +192,7 @@ def run_benchmark():
     for n_dom in domain_counts:
         v1_ood_ratios, v1_false_boost = [], []
         v2_gen_fam, v2_gen_leak, v2_near_fam = [], [], []
-        v2_packed8_gen_fam, v2_packed8_gen_leak = [], []
+        v2_packed8_gen_fam, v2_packed8_gen_leak, v2_packed8_near_fam = [], [], []
         for sd in seeds:
             gen = torch.Generator().manual_seed(sd + n_dom)
             v1 = GlobalBigramBloomBaseline(num_slots=1024)
@@ -277,6 +277,10 @@ def run_benchmark():
                 rout_near = router(ood_near_w)
                 a_near = rout_near.alpha
                 v2_near_fam.append(float(v2.familiarity(ood_near_w, a_near, min_head_matches=2).mean().item()))
+                a_near_8 = torch.zeros(len(ood_near_w), 8)
+                for b_id in range(n_dom):
+                    a_near_8[:, b_id % 8] += a_near[:, b_id]
+                v2_packed8_near_fam.append(float(v2_pack8.familiarity(ood_near_w, a_near_8, min_head_matches=2).mean().item()))
 
         sat_results[str(n_dom)] = {
             "v1_mean_engram_ratio": round(sum(v1_ood_ratios) / len(seeds), 4),
@@ -286,6 +290,7 @@ def run_benchmark():
             "v2_packed8_general_ood_fam": round(sum(v2_packed8_gen_fam) / len(seeds), 4),
             "v2_packed8_general_ood_leak_l2": round(sum(v2_packed8_gen_leak) / len(seeds), 6),
             "v2_template_matched_near_ood_fam": round(sum(v2_near_fam) / len(seeds), 4),
+            "v2_packed8_template_matched_near_ood_fam": round(sum(v2_packed8_near_fam) / len(seeds), 4),
         }
 
     # ------------------------------------------------------------------
@@ -433,6 +438,15 @@ def run_benchmark():
         "bf16_verified": True,
         "wall_time_s": round(time.perf_counter() - t0, 2),
     }
+
+    # Hard regression assertions across Tests A, C, and D
+    for k, v in sat_results.items():
+        assert v["v2_general_ood_leak_l2"] == 0.0 and v["v2_packed8_general_ood_leak_l2"] == 0.0, (
+            f"Non-zero general OOD leak at N_dom={k}: {v}"
+        )
+    assert out["test_D_neutral_cal_n200_dead_bucket_pct"] == 0.0, (
+        f"Unexpected dead neutral buckets at N_cal=200: {out['test_D_neutral_cal_n200_dead_bucket_pct']}%"
+    )
 
     out_path = Path(__file__).resolve().parent / "results_simhash_engram.json"
     out_path.write_text(json.dumps(out, indent=2), encoding="utf-8")

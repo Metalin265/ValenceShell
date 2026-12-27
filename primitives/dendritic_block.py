@@ -100,24 +100,24 @@ def compute_fusi_subunit_mask(
     train_mode: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute identical top-k dendritic subunit mask for both Dendritic and FullBackprop+Fusi."""
-    h_ctx = h.mean(dim=1) if h.ndim == 3 else h  # (B, d)
+    h_ctx = (h.mean(dim=1) if h.ndim == 3 else h).float()  # (B, d)
     h_norm = F.normalize(h_ctx, dim=-1)
-    scores = u.abs().mean(dim=1) if u.ndim == 3 else u.abs()  # (B, r)
+    scores = (u.abs().mean(dim=1) if u.ndim == 3 else u.abs()).float()  # (B, r)
 
     if fusi_fuse_enabled and unit_anchored.any():
-        k_norm = F.normalize(unit_anchor_keys, dim=-1)  # (r, d)
+        k_norm = F.normalize(unit_anchor_keys.float(), dim=-1)  # (r, d)
         sim = torch.matmul(h_norm, k_norm.t())  # (B, r)
         anchored_f = unit_anchored.float().unsqueeze(0)  # (1, r)
         res_gate = torch.sigmoid((sim - 0.55) * 14.0)
         scores = scores * (1.0 - anchored_f) + (scores + 0.5) * anchored_f * res_gate
         if train_mode:
-            uncons = (1.0 / (1.0 + 0.8 * unit_hardness)).unsqueeze(0)
+            uncons = (1.0 / (1.0 + 0.8 * unit_hardness.float())).unsqueeze(0)
             scores = scores * (anchored_f * res_gate + (1.0 - anchored_f) * uncons)
 
     topk_idx = torch.topk(scores, k=sparse_topk, dim=-1).indices
     mask_2d = torch.zeros_like(scores)
     mask_2d.scatter_(-1, topk_idx, 1.0)
-    mask = mask_2d.unsqueeze(1) if h.ndim == 3 else mask_2d
+    mask = (mask_2d.unsqueeze(1) if h.ndim == 3 else mask_2d).to(u.dtype)
     return mask, h_ctx.mean(dim=0).detach()
 
 
@@ -181,8 +181,8 @@ class LowRankBasalAdapter(nn.Module):
             if train_mode:
                 self._last_h_ctx = mean_ctx
                 with torch.no_grad():
-                    act_energy = a.detach().pow(2).mean(dim=(0, 1)) if a.ndim == 3 else a.detach().pow(2).mean(dim=0)
-                    self.unit_activity_acc.add_(act_energy)
+                    act_energy = a.detach().float().pow(2).mean(dim=(0, 1)) if a.ndim == 3 else a.detach().float().pow(2).mean(dim=0)
+                    self.unit_activity_acc.add_(act_energy.to(self.unit_activity_acc.dtype))
                     self.unit_activity_steps.add_(1.0)
         return F.linear(a, self.w_up)
 
@@ -190,8 +190,8 @@ class LowRankBasalAdapter(nn.Module):
     def consolidate_fusi(self, strength: float = 10.0) -> None:
         if not self.fusi_fuse_enabled or self.unit_activity_steps.item() <= 0:
             return
-        mean_act = self.unit_activity_acc / self.unit_activity_steps.clamp(min=1.0)
-        w_up_norm = self.w_up.data.pow(2).sum(dim=0).sqrt()
+        mean_act = self.unit_activity_acc.float() / self.unit_activity_steps.float().clamp(min=1.0)
+        w_up_norm = self.w_up.data.float().pow(2).sum(dim=0).sqrt()
         importance = mean_act * (w_up_norm + 1e-4)
         unanchored = ~self.unit_anchored
         if unanchored.any():
@@ -201,11 +201,13 @@ class LowRankBasalAdapter(nn.Module):
             top_ids = torch.topk(imp_new, k=k_cons).indices
             self.unit_hardness[top_ids] += strength
             if self._last_h_ctx is not None:
-                self.unit_anchor_keys[top_ids] = self._last_h_ctx.unsqueeze(0)
+                self.unit_anchor_keys[top_ids] = self._last_h_ctx.to(
+                    device=self.unit_anchor_keys.device, dtype=self.unit_anchor_keys.dtype
+                ).unsqueeze(0)
                 self.unit_anchored[top_ids] = True
         else:
             max_imp = importance.max().clamp(min=1e-8)
-            self.unit_hardness.add_(strength * (importance / max_imp))
+            self.unit_hardness.add_(strength * (importance / max_imp).to(self.unit_hardness.dtype))
         self.unit_activity_acc.zero_()
         self.unit_activity_steps.zero_()
 
@@ -525,20 +527,24 @@ class FullBackpropAdapter(nn.Module):
 
                 self._fusi_step[k] += 1
                 st = self._fusi_opt[k]
+                if st["m_down"].device != ad.w_down.device:
+                    for sk in list(st.keys()):
+                        st[sk] = st[sk].to(device=ad.w_down.device, dtype=torch.float32)
+                gd_f, gu_f = gd.float(), gu.float()
                 bc1 = 1.0 - b1 ** self._fusi_step[k]
                 bc2 = 1.0 - b2 ** self._fusi_step[k]
 
-                ad.w_down.data.add_(ad.w_down.data * wd_down_mask, alpha=-self.lr * self.weight_decay)
-                st["m_down"].mul_(b1).add_(gd, alpha=1.0 - b1)
-                st["v_down"].mul_(b2).addcmul_(gd, gd, value=1.0 - b2)
+                ad.w_down.data.add_(ad.w_down.data * wd_down_mask.to(ad.w_down.dtype), alpha=-self.lr * self.weight_decay)
+                st["m_down"].mul_(b1).add_(gd_f, alpha=1.0 - b1)
+                st["v_down"].mul_(b2).addcmul_(gd_f, gd_f, value=1.0 - b2)
                 step_d = (st["m_down"] / bc1) / ((st["v_down"] / bc2).sqrt().add_(eps))
-                ad.w_down.data.add_(step_d * damp.unsqueeze(1), alpha=-self.lr)
+                ad.w_down.data.add_((step_d * damp.float().unsqueeze(1)).to(ad.w_down.dtype), alpha=-self.lr)
 
-                ad.w_up.data.add_(ad.w_up.data * wd_up_mask, alpha=-self.lr * self.weight_decay)
-                st["m_up"].mul_(b1).add_(gu, alpha=1.0 - b1)
-                st["v_up"].mul_(b2).addcmul_(gu, gu, value=1.0 - b2)
+                ad.w_up.data.add_(ad.w_up.data * wd_up_mask.to(ad.w_up.dtype), alpha=-self.lr * self.weight_decay)
+                st["m_up"].mul_(b1).add_(gu_f, alpha=1.0 - b1)
+                st["v_up"].mul_(b2).addcmul_(gu_f, gu_f, value=1.0 - b2)
                 step_u = (st["m_up"] / bc1) / ((st["v_up"] / bc2).sqrt().add_(eps))
-                ad.w_up.data.add_(step_u * damp.unsqueeze(0), alpha=-self.lr)
+                ad.w_up.data.add_((step_u * damp.float().unsqueeze(0)).to(ad.w_up.dtype), alpha=-self.lr)
 
         return float(loss.item())
 
@@ -685,13 +691,16 @@ class ForwardSPSA_Adapter(nn.Module):
         bc1 = 1.0 - b1 ** self._step
         bc2 = 1.0 - b2 ** self._step
         for name, p in params:
+            if self._m[name].device != p.device:
+                self._m[name] = self._m[name].to(device=p.device, dtype=torch.float32)
+                self._v[name] = self._v[name].to(device=p.device, dtype=torch.float32)
             p.data.mul_(1.0 - self.lr * self.weight_decay)
-            g = grad_accum[name]
+            g = grad_accum[name].float()
             self._m[name].mul_(b1).add_(g, alpha=1.0 - b1)
             self._v[name].mul_(b2).addcmul_(g, g, value=1.0 - b2)
             m_hat = self._m[name] / bc1
             v_hat = self._v[name] / bc2
-            p.data.addcdiv_(m_hat, v_hat.sqrt().add_(eps_opt), value=-self.lr)
+            p.data.add_((m_hat / v_hat.sqrt().add_(eps_opt)).to(p.dtype), alpha=-self.lr)
 
         return base_loss / max(1, self.n_probes)
 
@@ -815,11 +824,36 @@ class DendriticPlasticBlock(nn.Module):
         return total
 
     def _apply(self, fn):
-        super()._apply(fn)
-        for attr in ("P_self_A", "P_self_B", "P_cross_A", "P_cross_B", "P_rand"):
+        # Parameters (`w_down`, `w_up`) follow `fn` (including .half()/.bfloat16()), while all optimizer
+        # moments, Fusi EMA buffers, and apical JVP factors stay strictly fp32 across device moves!
+        cur_dev = self.m_down.device
+        target_dev = fn(torch.zeros(1, device=cur_dev, dtype=torch.float32)).device
+        for k, param in self._parameters.items():
+            if param is not None:
+                with torch.no_grad():
+                    param_applied = fn(param.data)
+                out_param = nn.Parameter(param_applied, param.requires_grad)
+                self._parameters[k] = out_param
+                if param.grad is not None:
+                    with torch.no_grad():
+                        grad_applied = fn(param.grad.data)
+                    out_param.grad = grad_applied.requires_grad_(param.grad.requires_grad)
+        for k, buf in self._buffers.items():
+            if buf is not None:
+                self._buffers[k] = buf.to(
+                    device=target_dev,
+                    dtype=torch.float32 if buf.is_floating_point() else buf.dtype,
+                )
+        for attr in ("P_self_A", "P_self_B", "P_cross_A", "P_cross_B", "P_rand", "_last_h_ctx"):
             val = getattr(self, attr, None)
             if isinstance(val, torch.Tensor):
-                setattr(self, attr, fn(val))
+                setattr(
+                    self,
+                    attr,
+                    val.to(device=target_dev, dtype=torch.float32 if val.is_floating_point() else val.dtype),
+                )
+        if self._cache is not None:
+            self._cache = {k: v.to(device=target_dev) for k, v in self._cache.items()}
         return self
 
     def get_extra_state(self) -> Dict[str, object]:
@@ -830,6 +864,7 @@ class DendriticPlasticBlock(nn.Module):
             "P_cross_A": self.P_cross_A.detach().cpu() if self.P_cross_A is not None else None,
             "P_cross_B": self.P_cross_B.detach().cpu() if self.P_cross_B is not None else None,
             "P_rand": self.P_rand.detach().cpu() if self.P_rand is not None else None,
+            "last_h_ctx": self._last_h_ctx.detach().cpu() if self._last_h_ctx is not None else None,
             "opt_step": int(self._step),
         }
 
@@ -837,12 +872,18 @@ class DendriticPlasticBlock(nn.Module):
         if not state:
             return
         dev = self.w_down.device
-        dt = self.w_down.dtype
         self.P_self_alpha = float(state.get("P_self_alpha", 1.0))
         self._step = int(state.get("opt_step", 0))
-        for attr in ("P_self_A", "P_self_B", "P_cross_A", "P_cross_B", "P_rand"):
-            t = state.get(attr)
-            setattr(self, attr, t.to(device=dev, dtype=dt).contiguous() if isinstance(t, torch.Tensor) else None)
+        for attr, key in (
+            ("P_self_A", "P_self_A"),
+            ("P_self_B", "P_self_B"),
+            ("P_cross_A", "P_cross_A"),
+            ("P_cross_B", "P_cross_B"),
+            ("P_rand", "P_rand"),
+            ("_last_h_ctx", "last_h_ctx"),
+        ):
+            t = state.get(key)
+            setattr(self, attr, t.to(device=dev, dtype=torch.float32).contiguous() if isinstance(t, torch.Tensor) else None)
 
     @torch.no_grad()
     def set_factored_self_transport(
@@ -901,7 +942,7 @@ class DendriticPlasticBlock(nn.Module):
                 "b_out": b.detach(),
             }
             if train_mode and self.fusi_fuse_enabled:
-                act_energy = a.pow(2).mean(dim=(0, 1)) if a.ndim == 3 else a.pow(2).mean(dim=0)
+                act_energy = a.float().pow(2).mean(dim=(0, 1)) if a.ndim == 3 else a.float().pow(2).mean(dim=0)
                 self.unit_activity_acc.add_(act_energy)
                 self.unit_activity_steps.add_(1.0)
         return b
@@ -955,20 +996,21 @@ class DendriticPlasticBlock(nn.Module):
         if self._cache is not None and self.homeo_lambda > 0.0:
             g_hat = g_hat + self.homeo_lambda * self._cache["b_out"]
 
-        # Dendritic plateau gain stabilization (dimensionless gain ratio EMA)
+        # Dendritic plateau gain stabilization (dimensionless gain ratio EMA in fp32)
         if self.plateau_norm:
-            top_rms = e_top.pow(2).mean().sqrt().clamp(min=1e-8)
-            g_rms = g_hat.pow(2).mean().sqrt().clamp(min=1e-8)
-            inst_ratio = (g_rms / top_rms).clamp(min=1e-4, max=1e4)
-            if self.gain_ratio_ema.item() <= 0.0:
-                self.gain_ratio_ema.fill_(inst_ratio.item())
-            else:
-                self.gain_ratio_ema.mul_(0.95).add_(inst_ratio, alpha=0.05)
-            r = self.gain_ratio_ema.item()
-            if r < 0.2:
-                g_hat = g_hat * (0.2 / r)
-            elif r > 5.0:
-                g_hat = g_hat * (5.0 / r)
+            top_rms_val = float(e_top.float().pow(2).mean().sqrt().item())
+            if top_rms_val > 1e-7:
+                g_rms_val = max(float(g_hat.float().pow(2).mean().sqrt().item()), 1e-8)
+                inst_ratio = min(max(g_rms_val / top_rms_val, 1e-4), 1e4)
+                if self.gain_ratio_ema.item() <= 0.0:
+                    self.gain_ratio_ema.fill_(inst_ratio)
+                else:
+                    self.gain_ratio_ema.mul_(0.95).add_(inst_ratio, alpha=0.05)
+                r = self.gain_ratio_ema.item()
+                if r < 0.2:
+                    g_hat = g_hat * (0.2 / r)
+                elif r > 5.0:
+                    g_hat = g_hat * (5.0 / r)
 
         return g_hat
 
@@ -1057,8 +1099,8 @@ class DendriticPlasticBlock(nn.Module):
     def consolidate_fusi(self, strength: float = 10.0) -> None:
         if not self.fusi_fuse_enabled or self.unit_activity_steps.item() <= 0:
             return
-        mean_act = self.unit_activity_acc / self.unit_activity_steps.clamp(min=1.0)
-        w_up_norm = self.w_up.data.pow(2).sum(dim=0).sqrt()
+        mean_act = self.unit_activity_acc.float() / self.unit_activity_steps.float().clamp(min=1.0)
+        w_up_norm = self.w_up.data.float().pow(2).sum(dim=0).sqrt()
         importance = mean_act * (w_up_norm + 1e-4)
         unanchored = ~self.unit_anchored
         if unanchored.any():
@@ -1068,12 +1110,13 @@ class DendriticPlasticBlock(nn.Module):
             top_ids = torch.topk(imp_new, k=k_cons).indices
             self.unit_hardness[top_ids] += strength
             if self._last_h_ctx is not None:
-                self.unit_anchor_keys[top_ids] = self._last_h_ctx.unsqueeze(0)
+                self.unit_anchor_keys[top_ids] = self._last_h_ctx.to(
+                    device=self.unit_anchor_keys.device, dtype=self.unit_anchor_keys.dtype
+                ).unsqueeze(0)
                 self.unit_anchored[top_ids] = True
         else:
             max_imp = importance.max().clamp(min=1e-8)
             self.unit_hardness.add_(strength * (importance / max_imp))
-
         self.unit_activity_acc.zero_()
         self.unit_activity_steps.zero_()
         self.m_down.zero_()
@@ -1518,6 +1561,11 @@ class DendriticPlasticSystem(nn.Module):
     def train_step(self, x: torch.Tensor, y: torch.Tensor) -> float:
         logits, h_pre_ln = self.forward(x, cache_for_update=True, train_mode=True, return_pre_ln=True)
         loss_val, e_top = self.compute_top_error(logits, y, h_pre_ln)
+        if float(e_top.abs().max().item()) == 0.0:
+            for l_idx in self.adapter_layers:
+                self.blocks[str(l_idx)].clear_cache()
+            self._readout_attn_heads.clear()
+            return loss_val
 
         for l_idx in self.adapter_layers:
             block = self.blocks[str(l_idx)]

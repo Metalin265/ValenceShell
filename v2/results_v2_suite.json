@@ -265,9 +265,9 @@
     "proton_excluded_from_state_dict": true,
     "complexity_audit": {
       "v1_core_lines": 3571,
-      "v2_core_lines": 1716,
-      "v2_core_line_reduction_pct": 51.9,
-      "v2_imported_primitives_lines_incl_baselines": 3907,
+      "v2_core_lines": 1950,
+      "v2_core_line_reduction_pct": 45.4,
+      "v2_imported_primitives_lines_incl_baselines": 3975,
       "v2_adapter_banks": 1,
       "v1_adapter_banks": 2,
       "v2_has_sub_cores": false,
@@ -278,5 +278,5 @@
       "router_requires_grad": false
     }
   },
-  "wall_time_s": 520.59
+  "wall_time_s": 499.22
 }

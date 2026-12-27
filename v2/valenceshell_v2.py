@@ -33,6 +33,7 @@ import copy
 import gc
 import math
 import random
+import weakref
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
@@ -232,6 +233,7 @@ class ValenceShellV2(nn.Module):
         ).to(self.device)
         for p in self.router.parameters():
             p.requires_grad_(False)
+        self.router.eval()
         self.register_buffer("active_mask", torch.zeros(self.max_branches, dtype=torch.bool, device=self.device))
         self._mask_inactive_router_slots()
         # Per-orbital prototype observation buffer for Blom auto-calibration of (lambda_i, Phi_i)
@@ -321,8 +323,14 @@ class ValenceShellV2(nn.Module):
 
         super()._apply(_move_fp32)
         if hasattr(self, "_proton"):
-            self._proton["backbone"].to(device=target_dev, dtype=self.backbone_dtype)
-            self._proton["lm_head"].to(device=target_dev, dtype=self.backbone_dtype)
+            proton_dt = (
+                torch.float32
+                if target_dev.type == "cpu"
+                else (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
+            )
+            self.backbone_dtype = proton_dt
+            self._proton["backbone"].to(device=target_dev, dtype=proton_dt)
+            self._proton["lm_head"].to(device=target_dev, dtype=proton_dt)
         if hasattr(self, "_mom_state"):
             self._mom_state = {k: _move_fp32(v) for k, v in self._mom_state.items()}
             self._rms_state = {k: _move_fp32(v) for k, v in self._rms_state.items()}
@@ -438,20 +446,25 @@ class ValenceShellV2(nn.Module):
         for h in self._hooks:
             h.remove()
         self._hooks.clear()
+        self_ref = weakref.ref(self)
 
         def _make_tap_hook(layer_idx: int):
             def _hook(_mod, _inp, out):
-                ctx = self._ctx
+                shell = self_ref()
+                if shell is None:
+                    return out
+                ctx = shell._ctx
                 if ctx is None:
                     return out
                 h = out[0] if isinstance(out, tuple) else out
-                if ctx.get("capture_immune") and layer_idx in self.immune_layers:
+                if ctx.get("capture_immune") and layer_idx in shell.immune_layers:
                     assert h.size(0) == 1, "ValenceShellV2 hooks require batch_size == 1 during capture."
-                    c_start, c_end = self._content_slice(ctx.get("prompt_end", h.size(1)))
+                    c_lim = min(int(ctx.get("prompt_end", h.size(1))), h.size(1))
+                    c_start, c_end = shell._content_slice(c_lim)
                     ctx["immune_means"][layer_idx] = h[0, c_start:c_end, :].detach().float().mean(dim=0)
                     ctx["immune_lasts"][layer_idx] = h[0, c_end - 1, :].detach().float()
-                if layer_idx == self.route_layer:
-                    self._on_route_layer(h, ctx)
+                if layer_idx == shell.route_layer:
+                    shell._on_route_layer(h, ctx)
                 return out
             return _hook
 
@@ -459,7 +472,10 @@ class ValenceShellV2(nn.Module):
             slot = self.inject_layer_to_slot[layer_idx]
 
             def _pre_hook(_mod, args, kwargs):
-                ctx = self._ctx
+                shell = self_ref()
+                if shell is None:
+                    return args, kwargs
+                ctx = shell._ctx
                 if ctx is None or ctx.get("proton_only") or ctx.get("route") is None:
                     return args, kwargs
                 if len(args) > 0 and isinstance(args[0], torch.Tensor):
@@ -482,7 +498,7 @@ class ValenceShellV2(nn.Module):
 
                 h_f = h.float()
                 shell_delta = torch.zeros_like(h_f)
-                selected = torch.where((alpha > 0.0).any(dim=(0, 1)) & self.active_mask)[0]
+                selected = torch.where((alpha > 0.0).any(dim=(0, 1)) & shell.active_mask)[0]
                 sample_alpha = alpha.mean(dim=(0, 1))
                 dom_idx = int(sample_alpha.argmax().item()) if len(selected) > 0 else -1
                 grad_on = torch.is_grad_enabled()
@@ -490,16 +506,16 @@ class ValenceShellV2(nn.Module):
                 for idx_t in selected:
                     i = int(idx_t.item())
                     br_share = float(sample_alpha[i].item())
-                    orb_dtype = self.orbitals[i].slots[slot].down.weight.dtype
+                    orb_dtype = shell.orbitals[i].slots[slot].down.weight.dtype
                     h_orb = h_f if h_f.dtype == orb_dtype else h_f.to(orb_dtype)
                     if grad_on and i != dom_idx and br_share < 0.25:
                         with torch.no_grad():
-                            br_out = self.orbitals[i].forward_slot(slot, h_orb).float()
+                            br_out = shell.orbitals[i].forward_slot(slot, h_orb).float()
                     else:
-                        br_out = self.orbitals[i].forward_slot(slot, h_orb).float()
+                        br_out = shell.orbitals[i].forward_slot(slot, h_orb).float()
                     if ctx.get("capture_sleep_io") and i == ctx.get("sleep_branch_id"):
                         assert h_f.size(0) == 1, "ValenceShellV2 sleep IO capture requires batch_size == 1."
-                        p_end = int(ctx.get("prompt_end", h_f.size(1)))
+                        p_end = min(int(ctx.get("prompt_end", h_f.size(1))), h_f.size(1))
                         t_start = max(0, p_end - 1)
                         t_end = max(t_start + 1, h_f.size(1) - 1)
                         ctx["sleep_slot_x"][slot].append(h_f[0, t_start:t_end, :].detach().clone())
@@ -511,7 +527,7 @@ class ValenceShellV2(nn.Module):
                 if engram_emb is not None:
                     if engram_emb.size(1) != h_f.size(1):
                         engram_emb = engram_emb[:, -1:, :].expand(-1, h_f.size(1), -1)
-                    mem_delta = self.engram.read_slot(engram_emb, h_f, slot)
+                    mem_delta = shell.engram.read_slot(engram_emb, h_f, slot)
                 else:
                     mem_delta = torch.zeros_like(h_f)
 
@@ -519,7 +535,7 @@ class ValenceShellV2(nn.Module):
                 delta = shell_delta + mem_delta
                 h_mag = h_f.norm(dim=-1, keepdim=True).clamp(min=1e-6)
                 d_mag = delta.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-                rho_s = 0.30 + 0.15 * (slot / max(1, len(self.inject_layers) - 1))
+                rho_s = 0.30 + 0.15 * (slot / max(1, len(shell.inject_layers) - 1))
                 delta = delta * torch.clamp((rho_s * h_mag) / d_mag, max=1.0)
                 ctx["deltas"].append(delta)
 
@@ -541,7 +557,8 @@ class ValenceShellV2(nn.Module):
     def _on_route_layer(self, h_route: torch.Tensor, ctx: Dict[str, Any]) -> None:
         if ctx.get("proton_only"):
             if ctx.get("capture_prompt_vec"):
-                c_start, c_end = self._content_slice(ctx.get("prompt_end", h_route.size(1)))
+                c_lim_p = min(int(ctx.get("prompt_end", h_route.size(1))), h_route.size(1))
+                c_start, c_end = self._content_slice(c_lim_p)
                 ctx["raw_prompt_vec"] = h_route[:, c_start:c_end, :].detach().float().mean(dim=1)
                 if ctx.get("prompt_only_slice") is not None:
                     ps, pe = ctx["prompt_only_slice"]
@@ -556,7 +573,7 @@ class ValenceShellV2(nn.Module):
         if ctx.get("cached_prompt_vec") is not None:
             p_vec = ctx["cached_prompt_vec"]
         else:
-            c_lim = ctx.get("prompt_end", seq_len)
+            c_lim = min(int(ctx.get("prompt_end", seq_len)), seq_len)
             c_start, c_end = self._content_slice(c_lim)
             raw_p = h_route[:, c_start:c_end, :].detach().float().mean(dim=1)
             p_vec = self.whitener(raw_p)
@@ -610,18 +627,19 @@ class ValenceShellV2(nn.Module):
 
         forced_branch = ctx.get("forced_branch")
         train_target = ctx.get("train_target_orbital")
+        is_train = bool(ctx.get("is_training", False))
         if forced_branch is not None:
             alpha_1 = torch.zeros_like(alpha_1)
             alpha_1[..., forced_branch] = 1.0
             alpha_0_1 = torch.zeros((bsz, 1), device=alpha_1.device, dtype=torch.float32)
-        elif ctx.get("is_training") and train_target is not None and float(alpha_1[..., train_target].mean().item()) < 0.15:
-            # During supervised training, ensure cold samples on assigned orbital receive gradient
+        elif is_train and train_target is not None and float(alpha_1[..., train_target].mean().item()) < 0.25:
+            # Align cold-sample floor (0.25) with inject/Fusi update gate so assigned orbital never hits a dead zone!
             alpha_1 = torch.zeros_like(alpha_1)
             alpha_1[..., train_target] = 1.0
             alpha_0_1 = torch.zeros((bsz, 1), device=alpha_1.device, dtype=torch.float32)
 
-        # Myelin Lateral Insulation (strictly preserves alpha_0 invariant: sum(alpha) + alpha_0 == 1.0!)
-        if self.active_mask.sum().item() > 1 and forced_branch is None:
+        # Myelin Lateral Insulation (inference-only when training an assigned orbital so myelin never crushes train_target!)
+        if self.active_mask.sum().item() > 1 and forced_branch is None and not (is_train and train_target is not None):
             mean_a = alpha_1.mean(dim=(0, 1))
             dom = int(mean_a.argmax().item())
             h_dom = float(self.orbital_myelin[dom].item())
@@ -643,9 +661,11 @@ class ValenceShellV2(nn.Module):
         else:
             ep_state = "shell_known"
 
-        # If domain_ood_unknown during inference, zero alpha_1 so shell contributes exact 0.0,
+        # Guarantee exact 0.0000 shell + Engram delta on proton_fallback (prefill/decode parity!) and abstained OOD,
         # while retaining raw continuous alpha_0_raw in ctx["route"]["alpha_0"]!
-        if ep_state == "domain_ood_unknown" and ctx.get("abstain_on_ood", False) and not torch.is_grad_enabled():
+        if not torch.is_grad_enabled() and (
+            ep_state == "proton_fallback" or (ep_state == "domain_ood_unknown" and ctx.get("abstain_on_ood", False))
+        ):
             alpha_1 = torch.zeros_like(alpha_1)
 
         # Fetch SimHash Engram ONCE per prompt (B, 1, d_val) instead of T redundant hashes!
@@ -797,19 +817,135 @@ class ValenceShellV2(nn.Module):
             use_loo_correction=True,
             loo_power=0.25,
         )
-        # Prevent newborn 1-2 shot orbitals from collapsing lambda_i to lambda_min
+        # Prevent newborn 1-2 shot OR repeated single-fact point orbitals from collapsing lambda_i -> lambda_min
         lam_cur = self.router.effective_lambda().clone()
         phi_cur = self.router.effective_phi(lam_cur).clone()
-        adjusted = False
+        adjusted_ids: List[int] = []
         for idx in active_ids:
-            if len(self._orbital_samples.get(idx, [])) < 3 and float(lam_cur[idx].item()) < 0.45:
+            pts = self._orbital_samples.get(idx, [])
+            low_spread = len(pts) < 3
+            if not low_spread and pts:
+                st_pts = F.normalize(torch.stack(pts, dim=0).float(), dim=-1)
+                c_pt = F.normalize(st_pts.mean(dim=0, keepdim=True), dim=-1)
+                mean_r = float(torch.sqrt(torch.clamp(2.0 * (1.0 - (st_pts * c_pt).sum(dim=-1)), min=0.0) + 1e-12).mean().item())
+                low_spread = mean_r < 0.12
+            if low_spread and float(lam_cur[idx].item()) < 0.45:
                 lam_cur[idx] = 0.50
-                phi_cur[idx] = min(float(phi_cur[idx].item()), 0.45)
-                adjusted = True
-        if adjusted:
+                adjusted_ids.append(idx)
+        if adjusted_ids:
             self.router.set_lambda_target(lam_cur)
+            lam_eff_new = self.router.effective_lambda()
+            k_norm_new = F.normalize(self.router.keys.float(), dim=-1, eps=1e-6)
+            q_vac = F.normalize(self._vacuum_vectors.float(), dim=-1, eps=1e-6) if (self._vacuum_vectors is not None and self._vacuum_vectors.numel() > 0) else None
+            for idx in adjusted_ids:
+                # Recompute base_phi AT lam_eff_new[idx] for r_cut = 0.52 (cos >= 0.865) to preserve Yukawa r/lam scaling!
+                r_tgt = torch.tensor(0.52, device=lam_eff_new.device, dtype=torch.float32)
+                base_phi = float(self.router.yukawa_energy(r_tgt, lam_eff_new[idx]).item())
+                if q_vac is not None:
+                    cos_v = torch.matmul(q_vac, k_norm_new[idx]).clamp(-1.0, 1.0)
+                    r_v = torch.sqrt(torch.clamp(2.0 * (1.0 - cos_v), min=0.0) + 1e-12)
+                    e_v = self.router.yukawa_energy(r_v, lam_eff_new[idx])
+                    vac_hi = float(torch.quantile(e_v, q=0.98).item()) + 0.015
+                    base_phi = max(base_phi, min(vac_hi, 0.48))
+                phi_cur[idx] = min(0.48, max(0.05, base_phi))
             self.router.set_phi_target(phi_cur)
         self._mask_inactive_router_slots()
+
+    def _yukawa_cutoff_radius(self, phi: float, lam: float) -> float:
+        """Exact monotonic bisection inverse r_cut in [0, 2.0] such that E(r_cut; lam) == phi."""
+        phi_c = min(0.999, max(1e-4, float(phi)))
+        lam_c = max(1e-3, float(lam))
+        beta = float(self.router.beta_yuk)
+        lo, hi = 0.0, 2.0
+        for _ in range(24):
+            mid = 0.5 * (lo + hi)
+            u = mid / lam_c
+            e_mid = math.exp(-min(u, 40.0)) / (1.0 + beta * u)
+            if e_mid > phi_c:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+    def _calibrate_subkey_ball(self, vecs: List[torch.Tensor]) -> Tuple[torch.Tensor, float, float]:
+        """Compute Blom-calibrated (proto, sk_lam, sk_phi) for a sub-cluster on a merged orbital."""
+        pts = F.normalize(torch.stack([v.detach().float() for v in vecs], dim=0), dim=-1, eps=1e-6)
+        proto = F.normalize(pts.mean(dim=0), dim=-1, eps=1e-6)
+        n_i = pts.size(0)
+        r_vals = torch.sqrt(torch.clamp(2.0 * (1.0 - torch.matmul(pts, proto)), min=0.0) + 1e-12)
+        m_i = float(r_vals.mean().item())
+        s_i = float(r_vals.std(unbiased=(n_i > 1)).item()) if n_i > 1 else 0.08
+        if n_i <= 2 or (m_i < 0.08 and s_i < 0.03):
+            s_i = max(s_i, max(0.15 * m_i, 0.08))
+            m_i = max(m_i, 0.22)
+        sk_lam = min(1.50, max(0.50, 1.25 * m_i))
+        z_i = float(self.router._auto_sample_z(n_i))
+        r_cut = min(1.20, max(0.45, m_i + z_i * s_i))
+        lam_t = torch.tensor(sk_lam, device=proto.device, dtype=torch.float32)
+        sk_phi = float(self.router.yukawa_energy(torch.tensor(r_cut, device=proto.device, dtype=torch.float32), lam_t).item())
+        if self._vacuum_vectors is not None and self._vacuum_vectors.numel() > 0:
+            q_vac = F.normalize(self._vacuum_vectors.float(), dim=-1, eps=1e-6)
+            r_v = torch.sqrt(torch.clamp(2.0 * (1.0 - torch.matmul(q_vac, proto)), min=0.0) + 1e-12)
+            vac_hi = float(torch.quantile(self.router.yukawa_energy(r_v, lam_t), q=0.98).item()) + 0.015
+            e_core = float(self.router.yukawa_energy(torch.tensor(m_i, device=proto.device, dtype=torch.float32), lam_t).item())
+            sk_phi = max(sk_phi, min(vac_hi, 0.85 * e_core))
+        sk_phi = min(0.48, max(0.05, sk_phi))
+        return proto, sk_lam, sk_phi
+
+    def _snapshot_mutable_shell(self) -> Dict[str, Any]:
+        """Lightweight atomic snapshot of all mutable shell state (~4-15 MB) for transactional learn_batch rollback."""
+        return {
+            "active_mask": self.active_mask.clone(),
+            "orbital_utility": self.orbital_utility.clone(),
+            "orbital_myelin": self.orbital_myelin.clone(),
+            "orbital_shocks": self.orbital_shocks.clone(),
+            "orbital_idle": self.orbital_idle.clone(),
+            "orbital_merges": self.orbital_merges.clone(),
+            "router_keys": self.router.keys.data.clone(),
+            "router_lam": self.router.raw_lambda.data.clone(),
+            "router_phi": self.router.raw_phi.data.clone(),
+            "orbital_params": [[p.data.clone() for p in orb.parameters()] for orb in self.orbitals],
+            "engram_tables": self.engram.tables.data.clone(),
+            "engram_seen": self.engram.branch_seen.clone(),
+            "mom_state": {k: v.clone() for k, v in self._mom_state.items()},
+            "rms_state": {k: v.clone() for k, v in self._rms_state.items()},
+            "step_state": dict(self._step_state),
+            "orbital_samples": {k: [t.clone() for t in v] for k, v in self._orbital_samples.items()},
+            "orbital_subkeys": {k: [(kt.clone(), lf, pf) for (kt, lf, pf) in v] for k, v in self._orbital_subkeys.items()},
+            "episodic_buffer": list(self.episodic_buffer),
+            "episode_vecs": [v.clone() for v in self._episode_vecs],
+            "events_len": len(self.events),
+        }
+
+    @torch.no_grad()
+    def _restore_mutable_shell(self, snap: Dict[str, Any]) -> None:
+        """Atomically restore all mutable shell state after an unlearnable batch (safe across merge/demyelination)."""
+        self.active_mask.copy_(snap["active_mask"])
+        self.orbital_utility.copy_(snap["orbital_utility"])
+        self.orbital_myelin.copy_(snap["orbital_myelin"])
+        self.orbital_shocks.copy_(snap["orbital_shocks"])
+        self.orbital_idle.copy_(snap["orbital_idle"])
+        self.orbital_merges.copy_(snap["orbital_merges"])
+        self.router.keys.data.copy_(snap["router_keys"])
+        self.router.raw_lambda.data.copy_(snap["router_lam"])
+        self.router.raw_phi.data.copy_(snap["router_phi"])
+        self.router._invalidate_cache()
+        for orb, saved_ps in zip(self.orbitals, snap["orbital_params"]):
+            for p, sp in zip(orb.parameters(), saved_ps):
+                p.data.copy_(sp)
+        self.engram.tables.data.copy_(snap["engram_tables"])
+        self.engram.branch_seen.copy_(snap["engram_seen"])
+        self._mom_state = snap["mom_state"]
+        self._rms_state = snap["rms_state"]
+        self._step_state = snap["step_state"]
+        self._orbital_samples = snap["orbital_samples"]
+        self._orbital_subkeys = snap["orbital_subkeys"]
+        self.episodic_buffer = snap["episodic_buffer"]
+        self.episode_vecs_restore(snap["episode_vecs"])
+        del self.events[snap["events_len"]:]
+
+    def episode_vecs_restore(self, vecs: List[torch.Tensor]) -> None:
+        self._episode_vecs = vecs
 
     @torch.no_grad()
     def _spawn_orbital(self, anchor_vec: torch.Tensor) -> int:
@@ -876,6 +1012,7 @@ class ValenceShellV2(nn.Module):
         lr_orbital: float = 2.0e-3,
         lr_engram: float = 1.2e-2,
         lr_scale: float = 1.0,
+        train_target_orbital: Optional[int] = None,
     ) -> List[int]:
         """Update responsible orbitals with continuous Fusi myelin threshold + in-place demyelination."""
         demyelinated: List[int] = []
@@ -911,11 +1048,17 @@ class ValenceShellV2(nn.Module):
             h_i = float(self.orbital_myelin[i].item())
 
             # Activity-Dependent Demyelination (in-place JIT bailout — zero separate sub_cores!)
-            if h_i >= 0.75 and resp >= 0.60 and mean_loss > 1.5:
+            if (
+                h_i >= 0.75
+                and resp >= 0.60
+                and mean_loss > 1.5
+                and (train_target_orbital is None or i == train_target_orbital)
+            ):
                 inc = 2 if mean_loss > 3.0 else 1
                 self.orbital_shocks[i] += inc
                 if int(self.orbital_shocks[i].item()) >= 3:
                     self.active_mask[i] = False
+                    self.orbitals[i].reset_zero_init()
                     self.orbital_myelin[i] = 0.0
                     self.orbital_utility[i] = 0.0
                     self.orbital_shocks[i] = 0
@@ -990,8 +1133,30 @@ class ValenceShellV2(nn.Module):
 
         # 1. Zero-Regex Two-Signal Cytokine Hygiene Screening (single-pass when BPE prefix aligns)
         anchors_before = len(self.immune_gate._anchors_18)
-        pre_quarantine = copy.deepcopy(self.immune_gate._quarantine) if hygiene_gate else None
         overwritten_anchors: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        overwritten_quarantine: Dict[int, Optional[Dict[str, Any]]] = {}
+
+        def _rollback_accepted_immune() -> None:
+            if not hygiene_gate:
+                return
+            if len(self.immune_gate._anchors_18) > anchors_before:
+                del self.immune_gate._anchors_18[anchors_before:]
+                del self.immune_gate._anchors_24[anchors_before:]
+                del self.immune_gate._anchors_24l[anchors_before:]
+                for qk in [k for k in self.immune_gate._quarantine if k >= anchors_before]:
+                    self.immune_gate._quarantine.pop(qk, None)
+            for idx_ow, (a18, a24, a24l) in overwritten_anchors.items():
+                if idx_ow < len(self.immune_gate._anchors_18):
+                    self.immune_gate._anchors_18[idx_ow] = a18
+                    self.immune_gate._anchors_24[idx_ow] = a24
+                    self.immune_gate._anchors_24l[idx_ow] = a24l
+            for idx_q, q_entry in overwritten_quarantine.items():
+                if q_entry is None:
+                    self.immune_gate._quarantine.pop(idx_q, None)
+                else:
+                    self.immune_gate._quarantine[idx_q] = q_entry
+            self.immune_gate._eff_conflict_thresh = None
+
         for q, a in pairs:
             q_ids = self._encode_prompt(q)
             rec = self._extract_immune_record(f"{q} {a}", q_only_ids=q_ids)
@@ -1001,26 +1166,42 @@ class ValenceShellV2(nn.Module):
                 raw_qv = q_rec["raw_prompt_vec"]
             p_vec = self.whitener(raw_qv.unsqueeze(0))[0]
             if hygiene_gate:
-                # Snapshot existing anchor in case an adopted paradigm shift overwrites it in-place
+                # Snapshot existing subject-matched anchor & quarantine BEFORE evaluate() in case accepted item mutates them
                 pre_snap = None
+                pre_q_entry = None
+                cand_i = -1
                 if self.immune_gate._anchors_18:
                     v18_p, v24_p, _ = self.immune_gate._anchor_vectors(rec)
                     A18_p = torch.stack(self.immune_gate._anchors_18, dim=0)
                     A24_p = torch.stack(self.immune_gate._anchors_24, dim=0)
-                    cand_i = int((0.5 * (A18_p @ v18_p + A24_p @ v24_p)).argmax().item())
-                    if cand_i < anchors_before and cand_i not in overwritten_anchors:
-                        pre_snap = (
-                            cand_i,
-                            (
-                                self.immune_gate._anchors_18[cand_i].clone(),
-                                self.immune_gate._anchors_24[cand_i].clone(),
-                                self.immune_gate._anchors_24l[cand_i].clone(),
-                            ),
-                        )
+                    s18_p = A18_p @ v18_p
+                    sims_p = 0.5 * (s18_p + A24_p @ v24_p)
+                    if hasattr(self.immune_gate, "subject_match_floor"):
+                        subj_m = s18_p >= self.immune_gate.subject_match_floor
+                        if bool(subj_m.any().item()):
+                            cand_i = int(sims_p.masked_fill(~subj_m, -10.0).argmax().item())
+                    else:
+                        cand_i = int(sims_p.argmax().item())
+                    if 0 <= cand_i < anchors_before:
+                        if cand_i not in overwritten_anchors:
+                            pre_snap = (
+                                cand_i,
+                                (
+                                    self.immune_gate._anchors_18[cand_i].clone(),
+                                    self.immune_gate._anchors_24[cand_i].clone(),
+                                    self.immune_gate._anchors_24l[cand_i].clone(),
+                                ),
+                            )
+                        if cand_i not in overwritten_quarantine:
+                            q_cur = self.immune_gate._quarantine.get(cand_i)
+                            pre_q_entry = copy.deepcopy(q_cur) if q_cur is not None else None
                 dec: GateDecision = self.immune_gate.evaluate(rec, update_memory=True)
                 if not dec.accepted:
                     rejected_count += 1
                     continue
+                if 0 <= dec.matched_anchor < anchors_before and dec.matched_anchor == cand_i:
+                    if cand_i not in overwritten_quarantine:
+                        overwritten_quarantine[cand_i] = pre_q_entry
                 if dec.adopted_shift:
                     adopted_shifts += 1
                     if pre_snap is not None and dec.matched_anchor == pre_snap[0]:
@@ -1037,14 +1218,19 @@ class ValenceShellV2(nn.Module):
             else None
         )
 
-        # Snapshot routing topology before Step 2 so unlearnable batches cleanly roll back router state
-        pre_active_mask = self.active_mask.clone()
-        pre_router_keys = self.router.keys.data.clone()
-        pre_router_lam = self.router.raw_lambda.data.clone()
-        pre_router_phi = self.router.raw_phi.data.clone()
-        pre_samples = {k: [t.clone() for t in v] for k, v in self._orbital_samples.items()}
-        pre_subkeys = {k: [(kt.clone(), lf, pf) for (kt, lf, pf) in v] for k, v in self._orbital_subkeys.items()}
-        spawned_orbital_idx: Optional[int] = None
+        if valid_forced is None and not self.active_mask.any() and not allow_spawn:
+            _rollback_accepted_immune()
+            return {
+                "accepted": len(accepted_pairs),
+                "rejected": rejected_count,
+                "adopted_shifts": adopted_shifts,
+                "orbital": None,
+                "loss": 0.0,
+                "learnable": False,
+            }
+
+        # Atomic mutable-shell snapshot BEFORE Step 2 (safe across make_room merge, demyelination, and weight steps!)
+        shell_snap = self._snapshot_mutable_shell()
 
         # 2. Single-Scale alpha_0 Mitosis Check on batch centroid (respects valid_forced, allow_spawn & sub-keys!)
         batch_proto = F.normalize(torch.stack([p for _, _, p, _ in accepted_pairs], dim=0).mean(dim=0), dim=-1)
@@ -1052,17 +1238,7 @@ class ValenceShellV2(nn.Module):
         if valid_forced is not None:
             target_orbital = valid_forced
         elif not self.active_mask.any():
-            if not allow_spawn:
-                return {
-                    "accepted": len(accepted_pairs),
-                    "rejected": rejected_count,
-                    "adopted_shifts": adopted_shifts,
-                    "orbital": None,
-                    "loss": 0.0,
-                    "learnable": False,
-                }
             target_orbital = self._spawn_orbital(batch_proto)
-            spawned_orbital_idx = target_orbital
         else:
             self.router.eval()
             with torch.no_grad():
@@ -1095,7 +1271,6 @@ class ValenceShellV2(nn.Module):
                 a0_chk = float((gamma_0 / (gamma_0 + g_chk.sum())).item())
             if allow_spawn and a0_chk >= 0.65:
                 target_orbital = self._spawn_orbital(batch_proto)
-                spawned_orbital_idx = target_orbital
             else:
                 target_orbital = int(m_chk.argmax().item())
 
@@ -1112,16 +1287,33 @@ class ValenceShellV2(nn.Module):
                 cent = F.normalize(torch.stack(self._orbital_samples[target_orbital], dim=0).mean(dim=0), dim=-1)
                 self.router.keys.data[target_orbital].copy_(cent)
                 self.router._invalidate_cache()
-            # If training a new sub-domain directly onto an already-merged orbital, append a tight sub-key
+            # Keep Blom-calibrated sub-key balls accurate when training onto an already-merged orbital!
             if target_orbital in self._orbital_subkeys and self._orbital_subkeys[target_orbital]:
-                max_sk_cos = max(
-                    float(torch.dot(batch_proto.float(), sk_v.float()).item())
-                    for sk_v, _, _ in self._orbital_subkeys[target_orbital]
-                )
-                if max_sk_cos < 0.75:
-                    self._orbital_subkeys[target_orbital] = (
-                        self._orbital_subkeys[target_orbital] + [(batch_proto.detach().clone(), 0.50, 0.45)]
-                    )[-4:]
+                sub_list = list(self._orbital_subkeys[target_orbital])
+                sims_sk = [float(torch.dot(batch_proto.float(), sk_v.float()).item()) for sk_v, _, _ in sub_list]
+                best_sk_i = int(max(range(len(sims_sk)), key=lambda i: sims_sk[i]))
+                sk_proto, sk_lam, sk_phi = self._calibrate_subkey_ball([pv for _, _, pv, _ in accepted_pairs])
+                if sims_sk[best_sk_i] < 0.75:
+                    self._orbital_subkeys[target_orbital] = (sub_list + [(sk_proto, sk_lam, sk_phi)])[-4:]
+                else:
+                    old_v, old_lam, old_phi = sub_list[best_sk_i]
+                    new_lam = max(old_lam, sk_lam)
+                    r_old = self._yukawa_cutoff_radius(old_phi, old_lam)
+                    r_sk = self._yukawa_cutoff_radius(sk_phi, sk_lam)
+                    pts_b = F.normalize(torch.stack([pv.detach().float() for _, _, pv, _ in accepted_pairs], dim=0), dim=-1, eps=1e-6)
+                    r_pts = torch.sqrt(torch.clamp(2.0 * (1.0 - torch.matmul(pts_b, old_v.float())), min=0.0) + 1e-12)
+                    r_new = min(1.15, max(r_old, r_sk, float(r_pts.max().item()) + 0.06))
+                    lam_nt = torch.tensor(new_lam, device=old_v.device, dtype=torch.float32)
+                    new_phi = float(self.router.yukawa_energy(torch.tensor(r_new, device=old_v.device, dtype=torch.float32), lam_nt).item())
+                    if self._vacuum_vectors is not None and self._vacuum_vectors.numel() > 0:
+                        q_vac = F.normalize(self._vacuum_vectors.float(), dim=-1, eps=1e-6)
+                        r_v = torch.sqrt(torch.clamp(2.0 * (1.0 - torch.matmul(q_vac, old_v.float())), min=0.0) + 1e-12)
+                        vac_hi = float(torch.quantile(self.router.yukawa_energy(r_v, lam_nt), q=0.98).item()) + 0.015
+                        e_core = float(self.router.yukawa_energy(torch.tensor(0.25, device=old_v.device, dtype=torch.float32), lam_nt).item())
+                        new_phi = max(new_phi, min(vac_hi, 0.85 * e_core))
+                    new_phi = min(0.48, max(0.05, new_phi))
+                    sub_list[best_sk_i] = (old_v, new_lam, new_phi)
+                    self._orbital_subkeys[target_orbital] = sub_list
             self._recalibrate_router_orbitals()
 
         # 3. Mini-batch Fusi Adam-Fuse optimization (supports dynamic sibling rescue on demyelination!)
@@ -1130,6 +1322,7 @@ class ValenceShellV2(nn.Module):
         last_loss = 0.0
         first_loss: Optional[float] = None
         total_steps = int(steps)
+        demyel_count = 0
         st = 0
         while st < total_steps:
             eff_bs = min(batch_size, len(train_pool))
@@ -1193,8 +1386,14 @@ class ValenceShellV2(nn.Module):
                 first_loss = mean_l
             last_loss = mean_l
 
-            demyel = self._apply_fusi_and_myelin(mean_l, max_tl, mean_a, lr_scale=lr_scale)
-            if demyel and not allow_spawn:
+            demyel = self._apply_fusi_and_myelin(
+                mean_l,
+                max_tl,
+                mean_a,
+                lr_scale=lr_scale,
+                train_target_orbital=target_orbital if (target_orbital is not None and bool(self.active_mask[target_orbital].item())) else None,
+            )
+            if demyel and (not allow_spawn or demyel_count >= 1):
                 # Cleanly purge orphaned episodes/samples/subkeys and recalibrate surviving neighbors
                 old_set = set(demyel)
                 self._purge_orbital_episodes(old_set)
@@ -1204,6 +1403,7 @@ class ValenceShellV2(nn.Module):
                 self._recalibrate_router_orbitals()
                 break
             if demyel and allow_spawn:
+                demyel_count += 1
                 # 1. Retire conflicting old episodes & rescue non-conflicting sibling facts!
                 old_set = set(demyel)
                 saved_subkeys: List[Tuple[torch.Tensor, float, float]] = []
@@ -1261,35 +1461,11 @@ class ValenceShellV2(nn.Module):
                 break
             st += 1
 
-        # 4. Deferred Engram & Episodic Commit (rollback immune + routing topology if unlearnable!)
+        # 4. Deferred Engram & Episodic Commit (100% atomic rollback of immune + full shell state if unlearnable!)
         learnable = (first_loss is not None) and ((last_loss < 0.95) or ((first_loss - last_loss) >= 0.15))
         if not learnable:
-            if hygiene_gate:
-                if len(self.immune_gate._anchors_18) > anchors_before:
-                    del self.immune_gate._anchors_18[anchors_before:]
-                    del self.immune_gate._anchors_24[anchors_before:]
-                    del self.immune_gate._anchors_24l[anchors_before:]
-                for idx_ow, (a18, a24, a24l) in overwritten_anchors.items():
-                    if idx_ow < len(self.immune_gate._anchors_18):
-                        self.immune_gate._anchors_18[idx_ow] = a18
-                        self.immune_gate._anchors_24[idx_ow] = a24
-                        self.immune_gate._anchors_24l[idx_ow] = a24l
-                if pre_quarantine is not None:
-                    self.immune_gate._quarantine = pre_quarantine
-                self.immune_gate._eff_conflict_thresh = None
-            # Roll back pre-training router topology mutations (and clean any freshly spawned orphan orbital)
-            if spawned_orbital_idx is not None and not bool(pre_active_mask[spawned_orbital_idx].item()):
-                self.orbitals[spawned_orbital_idx].reset_zero_init()
-                self._clear_orbital_opt_state(spawned_orbital_idx)
-                self.engram.clear_branch(spawned_orbital_idx)
-            with torch.no_grad():
-                self.active_mask.copy_(pre_active_mask)
-                self.router.keys.data.copy_(pre_router_keys)
-                self.router.raw_lambda.data.copy_(pre_router_lam)
-                self.router.raw_phi.data.copy_(pre_router_phi)
-                self.router._invalidate_cache()
-            self._orbital_samples = pre_samples
-            self._orbital_subkeys = pre_subkeys
+            _rollback_accepted_immune()
+            self._restore_mutable_shell(shell_snap)
         if learnable and target_orbital is not None and self.active_mask[target_orbital]:
             for q, a, pv, _ in accepted_pairs:
                 self.engram.mark_seen(pv.unsqueeze(0), branch_idx=target_orbital)
@@ -1384,6 +1560,7 @@ class ValenceShellV2(nn.Module):
             if weak:
                 victim = max(weak, key=lambda i: int(self.orbital_idle[i].item()))
                 self.active_mask[victim] = False
+                self.orbitals[victim].reset_zero_init()
                 self.orbital_utility[victim] = 0.0
                 self.orbital_myelin[victim] = 0.0
                 self.orbital_shocks[victim] = 0
@@ -1445,9 +1622,21 @@ class ValenceShellV2(nn.Module):
                         ys_cat.append(io_drop[s_idx][1])
                     cat_x = torch.cat(xs_cat, dim=0) if xs_cat else None
                     cat_y = torch.cat(ys_cat, dim=0) if ys_cat else None
-                    if pair_cos >= 0.65 and cat_x is not None and cat_x.size(0) >= 4:
-                        # Cohesive sibling domains -> full ZoneRefining melt-zone merge
-                        res = self.zone_refiner.merge_branches(br_k, br_d, cat_x, cat_y, loss_type="mse")
+                    can_zone_merge = (
+                        pair_cos >= 0.65
+                        and (s_idx in io_keep)
+                        and (s_idx in io_drop)
+                        and cat_x is not None
+                        and cat_x.size(0) >= 4
+                        and int(self.orbital_merges[keep_id].item()) == 0
+                        and int(self.orbital_merges[drop_id].item()) == 0
+                        and len(sub_keep) < 2
+                        and len(sub_drop) < 2
+                    )
+                    if can_zone_merge:
+                        # Cohesive unmerged sibling domains with IO on both sides -> ZoneRefining melt-zone merge
+                        with torch.enable_grad():
+                            res = self.zone_refiner.merge_branches(br_k, br_d, cat_x, cat_y, loss_type="mse")
                         br_k.load_state_dict(res.branch.state_dict())
                         stats["merged_slots"] += 1
                     else:
@@ -1484,7 +1673,10 @@ class ValenceShellV2(nn.Module):
                     new_k = F.normalize(0.50 * keys[keep_id] + 0.50 * keys[drop_id], dim=-1)
                     self.router.keys.data[keep_id].copy_(new_k)
                     self.active_mask[drop_id] = False
-                    self.orbital_merges[keep_id] += 1
+                    self.orbitals[drop_id].reset_zero_init()
+                    self.orbital_merges[keep_id] = self.orbital_merges[keep_id] + self.orbital_merges[drop_id] + 1
+                    self.orbital_shocks[keep_id] = 0
+                    self.orbital_idle[keep_id] = 0
                     self.orbital_myelin[keep_id] *= 0.45
                     self.orbital_utility[keep_id] = self.orbital_myelin[keep_id].clone()
                     self.orbital_utility[drop_id] = 0.0
@@ -1508,25 +1700,26 @@ class ValenceShellV2(nn.Module):
 
         # Phase 2: Per-Orbital Cluster-Balanced Hippocampal Causal-LM CE Replay (locked to owner b_id!)
         if replay_rounds > 0 and self.episodic_buffer:
-            for r in range(replay_rounds):
-                for b_id in torch.where(self.active_mask)[0].tolist():
-                    b_pairs = [(q, a) for q, a, bid in self.episodic_buffer if bid == b_id]
-                    if not b_pairs:
-                        continue
-                    is_merged = (b_id == just_merged_id)
-                    self.learn_batch(
-                        b_pairs,
-                        steps=20 if is_merged else 3,
-                        batch_size=min(8 if is_merged else 4, len(b_pairs)),
-                        engram_dropout=0.15,
-                        hygiene_gate=False,
-                        allow_spawn=False,
-                        record_episode=False,
-                        forced_orbital=b_id,
-                        lr_scale=0.85 if is_merged else 0.35,
-                        seed=100 + r * 17 + b_id,
-                    )
-                    stats["replayed"] += len(b_pairs)
+            with torch.enable_grad():
+                for r in range(replay_rounds):
+                    for b_id in torch.where(self.active_mask)[0].tolist():
+                        b_pairs = [(q, a) for q, a, bid in self.episodic_buffer if bid == b_id]
+                        if not b_pairs:
+                            continue
+                        is_merged = (b_id == just_merged_id)
+                        self.learn_batch(
+                            b_pairs,
+                            steps=20 if is_merged else 3,
+                            batch_size=min(8 if is_merged else 4, len(b_pairs)),
+                            engram_dropout=0.15,
+                            hygiene_gate=False,
+                            allow_spawn=False,
+                            record_episode=False,
+                            forced_orbital=b_id,
+                            lr_scale=0.85 if is_merged else 0.35,
+                            seed=100 + r * 17 + b_id,
+                        )
+                        stats["replayed"] += len(b_pairs)
 
         # Phase 3: Decision/Answer-Token ZoneRefining Spectral Purification + Brief CE Polish
         # (Skip on multi-domain merged orbitals so kNN slag cleavage never prunes a minority domain!)
@@ -1549,18 +1742,19 @@ class ValenceShellV2(nn.Module):
                         refined_any = True
                 if refined_any:
                     self._clear_orbital_opt_state(b_id)
-                    self.learn_batch(
-                        b_eps,
-                        steps=2,
-                        batch_size=min(4, len(b_eps)),
-                        engram_dropout=0.15,
-                        hygiene_gate=False,
-                        allow_spawn=False,
-                        record_episode=False,
-                        forced_orbital=b_id,
-                        lr_scale=0.25,
-                        seed=900 + b_id,
-                    )
+                    with torch.enable_grad():
+                        self.learn_batch(
+                            b_eps,
+                            steps=2,
+                            batch_size=min(4, len(b_eps)),
+                            engram_dropout=0.15,
+                            hygiene_gate=False,
+                            allow_spawn=False,
+                            record_episode=False,
+                            forced_orbital=b_id,
+                            lr_scale=0.25,
+                            seed=900 + b_id,
+                        )
         return stats
 
     # --------------------------------------------------------------------------
@@ -1651,13 +1845,33 @@ class ValenceShellV2(nn.Module):
     # --------------------------------------------------------------------------
     # Persistence (`save_shell` / `load_shell`)
     # --------------------------------------------------------------------------
+    @staticmethod
+    def _cpu_tree(obj: Any) -> Any:
+        if isinstance(obj, torch.Tensor):
+            return obj.detach().cpu()
+        if isinstance(obj, dict):
+            return {k: ValenceShellV2._cpu_tree(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [ValenceShellV2._cpu_tree(v) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(ValenceShellV2._cpu_tree(v) for v in obj)
+        return obj
+
     def save_shell(self, path: str) -> None:
         payload = {
-            "whitener": self.whitener.state_dict(),
-            "router": self.router.state_dict(),
-            "orbitals": self.orbitals.state_dict(),
-            "engram": self.engram.state_dict(),
-            "immune_gate": self.immune_gate.state_dict(),
+            "meta": {
+                "d_core": self.d_core,
+                "max_branches": self.max_branches,
+                "branch_rank": self.branch_rank,
+                "inject_layers": tuple(self.inject_layers),
+                "immune_layers": tuple(self.immune_layers),
+                "route_layer": self.route_layer,
+            },
+            "whitener": self._cpu_tree(self.whitener.state_dict()),
+            "router": self._cpu_tree(self.router.state_dict()),
+            "orbitals": self._cpu_tree(self.orbitals.state_dict()),
+            "engram": self._cpu_tree(self.engram.state_dict()),
+            "immune_gate": self._cpu_tree(self.immune_gate.state_dict()),
             "active_mask": self.active_mask.cpu(),
             "orbital_utility": self.orbital_utility.cpu(),
             "orbital_myelin": self.orbital_myelin.cpu(),
@@ -1681,6 +1895,26 @@ class ValenceShellV2(nn.Module):
 
     def load_shell(self, path: str) -> None:
         payload = torch.load(path, map_location=self.device, weights_only=False)
+        meta = payload.get("meta")
+        if isinstance(meta, dict):
+            expected = {
+                "d_core": self.d_core,
+                "max_branches": self.max_branches,
+                "branch_rank": self.branch_rank,
+                "inject_layers": tuple(self.inject_layers),
+                "immune_layers": tuple(self.immune_layers),
+                "route_layer": self.route_layer,
+            }
+            for mk, mv in expected.items():
+                got = tuple(meta[mk]) if isinstance(meta.get(mk), (list, tuple)) else meta.get(mk)
+                if mk in meta and got != mv:
+                    raise ValueError(
+                        f"Incompatible shell checkpoint '{mk}': checkpoint has {got}, target shell has {mv}."
+                    )
+        elif "active_mask" in payload and int(payload["active_mask"].numel()) != self.max_branches:
+            raise ValueError(
+                f"Incompatible shell checkpoint max_branches={int(payload['active_mask'].numel())} vs {self.max_branches}."
+            )
         self.whitener.load_state_dict(payload["whitener"])
         self.router.load_state_dict(payload["router"])
         self.orbitals.load_state_dict(payload["orbitals"])

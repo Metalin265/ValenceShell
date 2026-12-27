@@ -92,6 +92,23 @@
         "paraphrased_shift_adoption_pct": "91.7 +- 5.9 (vs 29.2 +- 5.9 discrete 3-shot cosine quarantine at cos ~ 0.86)"
       },
       "caveat": "Negative Selection adds +0.000 end-to-end Macro-F1 over raw centered norm ||y|| once Treg Co-Stimulation (+0.061 F1) and Continuous Cytokine Conflict Memory (+0.315 F1) are active."
+    },
+    {
+      "rank": 6,
+      "name": "SimHashEngramMemory",
+      "module": "primitives/simhash_engram.py",
+      "benchmark": "primitives/bench_simhash_engram.py",
+      "results_file": "primitives/results_simhash_engram.json",
+      "verdict": "ValenceShell v2 Core (Context-Bound Per-Orbital Semantic Engram)",
+      "headline_metrics": {
+        "n1000_v1_global_bloom_false_boost_pct": "100.0 (83.3 at N=200)",
+        "n1000_v2_general_ood_leak_l2": "0.000000 (both unpacked M=1000 and equal-budget packed-8)",
+        "n_cal_200_dead_neutral_bucket_pct": "0.00",
+        "latency_ms_B1_T32": "1.707 (bf16 verified)",
+        "oracle_en_tr_entity_hit_ge125_pct": "36.7 +- 15.3 (11.1 +- 1.1 diff FP; 3.3 +- 5.8 vs v1 30.0 at >=0.25)",
+        "oracle_en_tr_zero_overlap_hit_ge125_pct": "11.1 +- 9.6 (1.1 +- 1.9 diff FP; v1 bigram recall 0.0)"
+      },
+      "caveat": "True template-matched near-OOD probes at L8 yield 0.3460 familiarity unpacked (0.3667 -> 0.7873 under packed-8 table collisions at N=10..1000). Cross-lingual SimHash collision rate is bounded by 1B L8 multilingual cosine (0.22-0.42)."
     }
   ]
 }
