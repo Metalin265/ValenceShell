@@ -145,14 +145,21 @@ class SimHashEngramMemory(nn.Module):
         return idx
 
     @torch.no_grad()
-    def calibrate_neutral(self, neutral_q_white: torch.Tensor) -> None:
-        """Record neutral general-knowledge buckets so common directions never inflate familiarity."""
+    def calibrate_neutral(self, neutral_q_white: torch.Tensor, min_freq: float = 0.10) -> None:
+        """Record recurring neutral general-knowledge buckets without saturating on large corpora.
+
+        Only masks buckets hit by `>= max(2, ceil(min_freq * N_cal))` neutral samples
+        so calibrating on 100-1000+ neutral prompts never blacklists the entire 64-slot table.
+        """
         if neutral_q_white.numel() == 0:
             return
         idx = self.hash_vectors(neutral_q_white).reshape(-1, self.num_heads)
+        n_cal = idx.shape[0]
+        thresh = max(2, int(math.ceil(float(min_freq) * n_cal))) if n_cal >= 2 else 1
         self.neutral_mask.zero_()
         for h in range(self.num_heads):
-            self.neutral_mask[h, idx[:, h]] = True
+            counts = torch.bincount(idx[:, h], minlength=self.num_slots)
+            self.neutral_mask[h] = counts >= thresh
 
     @torch.no_grad()
     def mark_seen(self, q_white: torch.Tensor, branch_idx: int) -> int:

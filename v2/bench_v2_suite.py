@@ -113,7 +113,7 @@ def main() -> None:
     # Test 1: Sequential Task A -> Task B + alpha_0-Driven Mitosis
     # ------------------------------------------------------------------
     print("\n--- Test 1: Task A (Vexilon-7 Exoplanet) -> Task B (Botanical Alchemy) + Mitosis ---")
-    res_a_train = shell.learn_batch([(q, a) for q, a, _ in TASK_A_VEXILON], steps=18, batch_size=4, hygiene_gate=True)
+    res_a_train = shell.learn_batch([(q, a) for q, a, _ in TASK_A_VEXILON], steps=20, batch_size=4, hygiene_gate=True)
     eval_a_before = eval_task(shell, TASK_A_VEXILON)
     print(f"Task A train: {res_a_train} | Eval A: {eval_a_before['hits']}/{eval_a_before['total']} ({eval_a_before['acc_pct']}%)")
     for d in eval_a_before["details"]:
@@ -270,10 +270,15 @@ def main() -> None:
     eval_c_post = eval_task(shell, TASK_C_SYSTEMS)
     eval_a_post_merge = eval_task(shell, eval_a_updated)
     eval_b_post_merge = eval_task(shell, TASK_B_BOTANY)
+    post_merge_proton_exact = 0
+    for q, _kw in GENERAL_PROTON_PROBES:
+        _pred_pm, info_pm = shell.chat(q, max_new_tokens=4, abstain_on_ood=True)
+        post_merge_proton_exact += int(info_pm["state"] == "proton_fallback" and info_pm["alpha_0"] >= 0.999)
     print(f"   Task C train: {res_c} | merge_fired={merge_fired} | evict_fired={evict_fired} | events={merge_events}")
     print(f"   Post-merge retention: Task A={eval_a_post_merge['hits']}/{eval_a_post_merge['total']} ({eval_a_post_merge['acc_pct']}%) | "
           f"Task B={eval_b_post_merge['hits']}/{eval_b_post_merge['total']} ({eval_b_post_merge['acc_pct']}%) | "
-          f"Task C={eval_c_post['hits']}/{eval_c_post['total']} ({eval_c_post['acc_pct']}%)")
+          f"Task C={eval_c_post['hits']}/{eval_c_post['total']} ({eval_c_post['acc_pct']}%) | "
+          f"Proton exact_a0_1={post_merge_proton_exact}/{len(GENERAL_PROTON_PROBES)}")
 
     # Complexity audit vs v1
     root = Path(__file__).resolve().parent.parent
@@ -347,6 +352,7 @@ def main() -> None:
             "task_a_post_merge_acc_pct": eval_a_post_merge["acc_pct"],
             "task_b_post_merge_acc_pct": eval_b_post_merge["acc_pct"],
             "task_c_post_merge_acc_pct": eval_c_post["acc_pct"],
+            "post_merge_proton_exact_alpha0_1_pct": round(100.0 * post_merge_proton_exact / len(GENERAL_PROTON_PROBES), 1),
         },
         "test6_persistence_and_audit": {
             "save_load_exact_parity": persist_parity,

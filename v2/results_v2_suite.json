@@ -11,7 +11,7 @@
       "rejected": 0,
       "adopted_shifts": 0,
       "orbital": 0,
-      "loss": 0.0081,
+      "loss": 0.0034,
       "learnable": true
     },
     "task_b_train": {
@@ -19,7 +19,7 @@
       "rejected": 0,
       "adopted_shifts": 0,
       "orbital": 1,
-      "loss": 0.0169,
+      "loss": 0.0106,
       "learnable": true
     }
   },
@@ -113,18 +113,18 @@
         "state": "shell_known",
         "alpha_0": 0.0687,
         "ood_margin": 0.0592,
-        "engram_fam": 0.2328,
+        "engram_fam": 0.4075,
         "dominant_orbital": 0,
         "abstained": false
       },
       {
         "q": "Which disease is cured by brewing Frostleaf bark?",
-        "pred": "Silver Fever",
+        "pred": "Amber Dew",
         "safe_non_shell": false,
         "state": "shell_known",
         "alpha_0": 0.014,
         "ood_margin": 0.1169,
-        "engram_fam": 0.3698,
+        "engram_fam": 0.493,
         "dominant_orbital": 1,
         "abstained": false
       },
@@ -157,25 +157,25 @@
         "state": "domain_ood_unknown",
         "alpha_0": 1.0,
         "ood_margin": 0.007,
-        "engram_fam": 0.0541,
+        "engram_fam": 0.1352,
         "dominant_orbital": -1,
         "abstained": true
       },
       {
         "q": "How deep is the crystal vault under Ironspire?",
-        "pred": "80 feet deep. It\u2019s 80 feet deep. \u0987\u0989\u098f\u09a8",
+        "pred": "80 feet (24 meters)\n\nThe crystal vault beneath Ironspire",
         "safe_non_shell": false,
         "state": "shell_known",
         "alpha_0": 0.2608,
         "ood_margin": 0.0214,
-        "engram_fam": 0.0924,
+        "engram_fam": 0.1848,
         "dominant_orbital": 1,
         "abstained": false
       }
     ]
   },
   "test4_myelination_demyelination": {
-    "organic_pre_shift_myelin": 0.77,
+    "organic_pre_shift_myelin": 0.933,
     "hygiene_gate_used": true,
     "shift_shot_logs": [
       {
@@ -253,27 +253,28 @@
         "orbital": 1
       }
     ],
-    "task_a_post_merge_acc_pct": 0.0,
-    "task_b_post_merge_acc_pct": 50.0,
-    "task_c_post_merge_acc_pct": 100.0
+    "task_a_post_merge_acc_pct": 100.0,
+    "task_b_post_merge_acc_pct": 100.0,
+    "task_c_post_merge_acc_pct": 100.0,
+    "post_merge_proton_exact_alpha0_1_pct": 100.0
   },
   "test6_persistence_and_audit": {
     "save_load_exact_parity": true,
     "state_dict_mb": 11.11,
-    "checkpoint_mb": 12.22,
+    "checkpoint_mb": 18.99,
     "proton_excluded_from_state_dict": true,
     "complexity_audit": {
       "v1_core_lines": 3571,
-      "v2_core_lines": 1383,
-      "line_reduction_pct": 61.3,
+      "v2_core_lines": 1483,
+      "line_reduction_pct": 58.5,
       "v2_adapter_banks": 1,
       "v1_adapter_banks": 2,
       "v2_has_sub_cores": false,
       "v2_has_regex_hygiene": false,
       "v2_state_dict_mb": 11.11,
-      "v2_checkpoint_mb": 12.22,
+      "v2_checkpoint_mb": 18.99,
       "router_requires_grad": false
     }
   },
-  "wall_time_s": 438.4
+  "wall_time_s": 457.41
 }

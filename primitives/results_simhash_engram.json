@@ -51,13 +51,13 @@
   "test_B_cross_lingual": {
     "entity_v1_bigram_en_to_tr_hit_pct": "30.0 +/- 0.0%",
     "entity_v2_simhash_same_hit_pct": "33.3 +/- 5.8%",
-    "entity_v2_simhash_diff_fp_pct": "11.5 +/- 3.6%",
+    "entity_v2_simhash_diff_fp_pct": "13.3 +/- 2.9%",
     "pure_paraphrase_v1_bigram_hit_pct": "0.0 +/- 0.0%",
     "pure_paraphrase_v2_simhash_same_hit_pct": "5.6 +/- 9.6%",
     "pure_paraphrase_v2_simhash_diff_fp_pct": "2.2 +/- 3.8%",
     "general_ood_v2_leak_hit_pct": "0.0 +/- 0.0%"
   },
-  "test_C_latency_ms_B1_T32": 2.358,
+  "test_C_latency_ms_B1_T32": 2.13,
   "bf16_verified": true,
-  "wall_time_s": 68.37
+  "wall_time_s": 114.58
 }

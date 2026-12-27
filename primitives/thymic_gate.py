@@ -968,6 +968,22 @@ class ThymicImmuneGate(nn.Module):
             return False, max(0.0, specificity - 0.5), 0.0, top_i, False, "ok"
 
         # High specificity + claim divergence -> Synaptic Conflict!
+        return self._update_cytokine_quarantine(
+            top_i, v18, v24, v24l, specificity, spec_thresh, claim_div, update_memory
+        )
+
+    @torch.no_grad()
+    def _update_cytokine_quarantine(
+        self,
+        top_i: int,
+        v18: torch.Tensor,
+        v24: torch.Tensor,
+        v24l: torch.Tensor,
+        specificity: float,
+        spec_thresh: float,
+        claim_div: float,
+        update_memory: bool,
+    ) -> Tuple[bool, float, float, int, bool, str]:
         claim_vec = F.normalize(torch.cat([v18, v24, v24l], dim=-1), dim=-1)
         g = self.cytokine_decay
         gain = 1.0 - g
@@ -1170,9 +1186,15 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
         if float(s18[top_i].item()) < self.subject_match_floor:
             return False, 0.0, 0.0, -1, False, "ok"
         # Protect long-question / 1-token-answer contradictions from anchor_reinforce bypass
+        # without deadlocking: feed genuine final-token conflicts through cytokine accumulation!
         res = super()._check_synaptic_conflict(record, update_memory)
         if res[5] == "anchor_reinforce":
             div_last = 1.0 - float(torch.dot(self._anchors_24l[top_i], v24l).item())
             if div_last >= 0.05:
-                return True, self.z_crit + 1.2 + div_last, 0.0, top_i, False, "synaptic_conflict_quarantine"
+                spec_thresh = self._get_conflict_threshold()
+                specificity = float((0.5 * (s18[top_i] + s24[top_i])).item())
+                if specificity >= spec_thresh:
+                    return self._update_cytokine_quarantine(
+                        top_i, v18, v24, v24l, specificity, spec_thresh, div_last, update_memory
+                    )
         return res
