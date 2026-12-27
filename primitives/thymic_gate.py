@@ -595,18 +595,24 @@ class ThymicImmuneGate(nn.Module):
         self._eff_conflict_thresh = None
 
     def _apply(self, fn):
-        super()._apply(fn)
+        # Move all statistical buffers, ridge maps, anchors, and quarantine states to target device
+        # while preserving float32 precision under `.bfloat16()` / `.half()` calls!
+        def _fp32_fn(t: torch.Tensor) -> torch.Tensor:
+            out = fn(t)
+            return out.float() if (isinstance(out, torch.Tensor) and out.is_floating_point()) else out
+
+        super()._apply(_fp32_fn)
         for l, (mu_l, m_l, w_l) in list(self._neg_ops.items()):
-            new_mu = fn(mu_l)
-            new_m = fn(m_l) if isinstance(m_l, torch.Tensor) else m_l
-            new_w = fn(w_l) if isinstance(w_l, torch.Tensor) else w_l
+            new_mu = _fp32_fn(mu_l)
+            new_m = _fp32_fn(m_l) if isinstance(m_l, torch.Tensor) else m_l
+            new_w = _fp32_fn(w_l) if isinstance(w_l, torch.Tensor) else w_l
             self._neg_ops[l] = (new_mu, new_m, new_w)
-        self._anchors_18 = [fn(t) for t in self._anchors_18]
-        self._anchors_24 = [fn(t) for t in self._anchors_24]
-        self._anchors_24l = [fn(t) for t in self._anchors_24l]
+        self._anchors_18 = [_fp32_fn(t) for t in self._anchors_18]
+        self._anchors_24 = [_fp32_fn(t) for t in self._anchors_24]
+        self._anchors_24l = [_fp32_fn(t) for t in self._anchors_24l]
         for q_pool in self._quarantine.values():
             if isinstance(q_pool.get("cand_vec"), torch.Tensor):
-                q_pool["cand_vec"] = fn(q_pool["cand_vec"])
+                q_pool["cand_vec"] = _fp32_fn(q_pool["cand_vec"])
         return self
 
     def get_extra_state(self) -> Dict[str, Any]:

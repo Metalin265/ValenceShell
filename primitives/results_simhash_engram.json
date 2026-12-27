@@ -11,31 +11,31 @@
     "min_head_matches": 2
   },
   "whitened_entity_en_tr_cos": {
-    "same": 0.434,
-    "diff": 0.2409
+    "same": 0.4245,
+    "diff": 0.2369
   },
   "whitened_pure_paraphrase_en_tr_cos": {
-    "same": 0.2358,
-    "diff": 0.0986
+    "same": 0.2159,
+    "diff": 0.095
   },
   "test_A_saturation": {
     "10": {
-      "v1_mean_engram_ratio": 0.0428,
+      "v1_mean_engram_ratio": 0.0437,
       "v1_false_boost_pct": 0.0,
       "v2_general_ood_fam": 0.0,
       "v2_general_ood_leak_l2": 0.0,
       "v2_syntax_near_ood_fam": 0.0
     },
     "50": {
-      "v1_mean_engram_ratio": 0.2056,
+      "v1_mean_engram_ratio": 0.2162,
       "v1_false_boost_pct": 0.0,
       "v2_general_ood_fam": 0.0,
       "v2_general_ood_leak_l2": 0.0,
       "v2_syntax_near_ood_fam": 0.0
     },
     "200": {
-      "v1_mean_engram_ratio": 0.8963,
-      "v1_false_boost_pct": 95.8,
+      "v1_mean_engram_ratio": 0.8922,
+      "v1_false_boost_pct": 87.5,
       "v2_general_ood_fam": 0.0,
       "v2_general_ood_leak_l2": 0.0,
       "v2_syntax_near_ood_fam": 0.0
@@ -50,14 +50,14 @@
   },
   "test_B_cross_lingual": {
     "entity_v1_bigram_en_to_tr_hit_pct": "30.0 +/- 0.0%",
-    "entity_v2_simhash_same_hit_pct": "33.3 +/- 5.8%",
-    "entity_v2_simhash_diff_fp_pct": "13.3 +/- 2.9%",
+    "entity_v2_simhash_same_hit_pct": "36.7 +/- 15.3%",
+    "entity_v2_simhash_diff_fp_pct": "11.1 +/- 1.1%",
     "pure_paraphrase_v1_bigram_hit_pct": "0.0 +/- 0.0%",
-    "pure_paraphrase_v2_simhash_same_hit_pct": "5.6 +/- 9.6%",
-    "pure_paraphrase_v2_simhash_diff_fp_pct": "2.2 +/- 3.8%",
+    "pure_paraphrase_v2_simhash_same_hit_pct": "11.1 +/- 9.6%",
+    "pure_paraphrase_v2_simhash_diff_fp_pct": "1.1 +/- 1.9%",
     "general_ood_v2_leak_hit_pct": "0.0 +/- 0.0%"
   },
-  "test_C_latency_ms_B1_T32": 2.13,
+  "test_C_latency_ms_B1_T32": 1.815,
   "bf16_verified": true,
-  "wall_time_s": 114.58
+  "wall_time_s": 36.37
 }

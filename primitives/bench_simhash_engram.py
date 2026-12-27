@@ -100,7 +100,7 @@ def extract_live_gemma3_states(model_path: str = "./gemma-3-1b-it", route_layer:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(model_path)
-    model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.float32)
+    model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.float32)
     model.eval()
     backbone = getattr(model, "model", model)
     if hasattr(backbone, "language_model"):
@@ -120,8 +120,11 @@ def extract_live_gemma3_states(model_path: str = "./gemma-3-1b-it", route_layer:
         for t in texts:
             enc = tok(t, return_tensors="pt")
             _ = model(**enc)
-            vecs.append(captured["h"][0].mean(dim=0))
-            id_list.append(enc["input_ids"][0])
+            h_seq = captured["h"][0]
+            # Exclude leading <bos> token if present so pooling covers content tokens only
+            start_i = 1 if (tok.bos_token_id is not None and h_seq.size(0) > 1 and int(enc["input_ids"][0, 0].item()) == tok.bos_token_id) else 0
+            vecs.append(h_seq[start_i:].mean(dim=0))
+            id_list.append(enc["input_ids"][0, start_i:])
         return torch.stack(vecs, dim=0), id_list
 
     en_texts = [p[0] for p in BILINGUAL_PAIRS]

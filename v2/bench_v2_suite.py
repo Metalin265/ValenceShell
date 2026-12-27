@@ -202,24 +202,30 @@ def main() -> None:
           f"Task B retention={eval_b_post_shift['hits']}/{eval_b_post_shift['total']}")
 
     # ------------------------------------------------------------------
-    # Test 5: Zero-Regex Cytokine Hygiene + Answer-Token ZoneRefining Sleep
+    # Test 5: End-to-End Zero-Regex Cytokine Hygiene + Answer-Token ZoneRefining Sleep
     # ------------------------------------------------------------------
-    print("\n--- Test 5: Zero-Regex Cytokine Hygiene + Answer-Token ZoneRefining Sleep ---")
+    print("\n--- Test 5: End-to-End Zero-Regex Cytokine Hygiene + Answer-Token ZoneRefining Sleep ---")
     junk_rejected = 0
     junk_details = []
+    ep_before_junk = len(shell.episodic_buffer)
     for jq, ja in JUNK_PROBES:
-        rec = shell._extract_immune_record(f"{jq} {ja}")
-        dec = shell.immune_gate.evaluate(rec, update_memory=False)
-        junk_rejected += int(not dec.accepted)
-        junk_details.append({"q": jq[:32], "accepted": dec.accepted, "reason": dec.reason, "damp": round(dec.signal2_damp, 2)})
-        print(f"   [JUNK] accepted={dec.accepted} reason={dec.reason} damp={dec.signal2_damp:.2f}")
+        res_j = shell.learn_batch([(jq, ja)], steps=4, batch_size=1, hygiene_gate=True, allow_spawn=False)
+        rejected = (res_j["accepted"] == 0 and res_j["rejected"] == 1)
+        junk_rejected += int(rejected)
+        junk_details.append({"q": jq[:32], "accepted": res_j["accepted"] > 0, "rejected": res_j["rejected"]})
+        print(f"   [JUNK E2E] accepted={res_j['accepted']} rejected={res_j['rejected']}")
+    assert len(shell.episodic_buffer) == ep_before_junk, "Junk leaked into episodic_buffer!"
 
-    # Test 1-shot contradiction vs established anchor on TwoSignalCytokineGate directly
-    clean_base = shell._extract_immune_record("Which disease is cured by brewing Valerium root tea? Silver Fever")
-    _ = shell.immune_gate.evaluate(clean_base, update_memory=True)
-    lie_1 = shell._extract_immune_record("Which disease is cured by brewing Valerium root tea? Broken bones and frostbite")
-    dec_lie1 = shell.immune_gate.evaluate(lie_1, update_memory=True)
-    print(f"   [1-SHOT CONTRADICTION] accepted={dec_lie1.accepted} reason={dec_lie1.reason}")
+    # Test 1-shot contradiction end-to-end via shell.learn_batch (must not poison Task B!)
+    res_lie1 = shell.learn_batch(
+        [("Which disease is cured by brewing Valerium root tea?", "Broken bones and frostbite")],
+        steps=6,
+        batch_size=1,
+        hygiene_gate=True,
+        allow_spawn=False,
+    )
+    print(f"   [1-SHOT CONTRADICTION E2E] accepted={res_lie1['accepted']} rejected={res_lie1['rejected']}")
+    assert res_lie1["accepted"] == 0 and res_lie1["rejected"] == 1, "1-shot lie bypassed hygiene gate!"
 
     # Offline Sleep Consolidation with Decision/Answer-Token ZoneRefining
     sleep_stats = shell.sleep_consolidate(replay_rounds=1, zone_refine=True, make_room=False)
@@ -230,36 +236,9 @@ def main() -> None:
           f"Task B={eval_b_post_sleep['hits']}/{eval_b_post_sleep['total']}")
 
     # ------------------------------------------------------------------
-    # Test 6: save_shell / load_shell Parity + State Size & Complexity Audit
+    # Test 5b: Capacity-Full make_room=True Merge (Task C on max_branches=2!)
     # ------------------------------------------------------------------
-    print("\n--- Test 6: Persistence Parity + State Size & Complexity Audit ---")
-    ref_ans, ref_info = shell.chat("Which disease is cured by brewing Valerium root tea?", max_new_tokens=16)
-    # Verify shell.state_dict() excludes the 1B Frozen Proton!
-    sd_bytes = sum(t.numel() * t.element_size() for t in shell.state_dict().values() if isinstance(t, torch.Tensor))
-    sd_mb = round(sd_bytes / (1024.0 * 1024.0), 2)
-    param_count_shell = sum(p.numel() for p in shell.parameters())
-    router_requires_grad = any(p.requires_grad for p in shell.router.parameters())
-    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tf:
-        tmp_path = tf.name
-    try:
-        shell.save_shell(tmp_path)
-        file_mb = round(os.path.getsize(tmp_path) / (1024.0 * 1024.0), 2)
-        with torch.no_grad():
-            for orb in shell.orbitals:
-                orb.reset_zero_init()
-        shell.load_shell(tmp_path)
-        rel_ans, rel_info = shell.chat("Which disease is cured by brewing Valerium root tea?", max_new_tokens=16)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-    persist_parity = (ref_ans == rel_ans) and (abs(ref_info["alpha_0"] - rel_info["alpha_0"]) < 1e-4)
-    print(f"   [PERSIST] parity={persist_parity} | state_dict={sd_mb} MB | file={file_mb} MB | "
-          f"shell_params={param_count_shell} | router_grad={router_requires_grad}")
-
-    # ------------------------------------------------------------------
-    # Test 5b: Capacity-Full make_room=True ZoneRefining Merge (Task C on max_branches=2!)
-    # ------------------------------------------------------------------
-    print("\n--- Test 5b: Capacity-Full make_room=True ZoneRefining Merge (Task C) ---")
+    print("\n--- Test 5b: Capacity-Full make_room=True Merge (Task C on max_branches=2) ---")
     print(f"   Pre-merge active={int(shell.active_mask.sum().item())}/{shell.max_branches} | "
           f"myelin={[round(float(x), 3) for x in shell.orbital_myelin.tolist()]}")
     events_pre_merge = len(shell.events)
@@ -280,17 +259,70 @@ def main() -> None:
           f"Task C={eval_c_post['hits']}/{eval_c_post['total']} ({eval_c_post['acc_pct']}%) | "
           f"Proton exact_a0_1={post_merge_proton_exact}/{len(GENERAL_PROTON_PROBES)}")
 
-    # Complexity audit vs v1
+    # ------------------------------------------------------------------
+    # Test 6: Full-Wipe Post-Merge save_shell / load_shell Parity + Honest Complexity Audit
+    # ------------------------------------------------------------------
+    print("\n--- Test 6: Full-Wipe Post-Merge Persistence Parity + Complexity Audit ---")
+    probe_qs = [
+        "What is the capital city of planet Vexilon-7?",
+        "Which disease is cured by brewing Valerium root tea?",
+        "State the TCP port used by the Helios telemetry daemon.",
+    ]
+    refs = [shell.chat(pq, max_new_tokens=16) for pq in probe_qs]
+    sd_bytes = sum(t.numel() * t.element_size() for t in shell.state_dict().values() if isinstance(t, torch.Tensor))
+    sd_mb = round(sd_bytes / (1024.0 * 1024.0), 2)
+    param_count_shell = sum(p.numel() for p in shell.parameters())
+    router_requires_grad = any(p.requires_grad for p in shell.router.parameters())
+    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tf:
+        tmp_path = tf.name
+    try:
+        shell.save_shell(tmp_path)
+        file_mb = round(os.path.getsize(tmp_path) / (1024.0 * 1024.0), 2)
+        # Wipe EVERY stateful shell component (orbitals, engram, router, subkeys, active_mask, episodes, immune)
+        with torch.no_grad():
+            for orb in shell.orbitals:
+                orb.reset_zero_init()
+            shell.engram.tables.zero_()
+            shell.engram.branch_seen.zero_()
+            shell.router.keys.zero_()
+            shell.active_mask.zero_()
+            shell._orbital_subkeys.clear()
+            shell._orbital_samples.clear()
+            shell.episodic_buffer.clear()
+            shell._episode_vecs.clear()
+            shell.immune_gate.reset_memory()
+            shell.router._invalidate_cache()
+        shell.load_shell(tmp_path)
+        rels = [shell.chat(pq, max_new_tokens=16) for pq in probe_qs]
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    persist_parity = all(
+        (ra == la) and (abs(ri["alpha_0"] - li["alpha_0"]) < 1e-4)
+        for (ra, ri), (la, li) in zip(refs, rels)
+    )
+    print(f"   [PERSIST FULL-WIPE POST-MERGE] parity={persist_parity} | state_dict={sd_mb} MB | file={file_mb} MB | "
+          f"shell_params={param_count_shell} | router_grad={router_requires_grad}")
+
+    # Honest complexity audit (reports both core runtime LOC and imported primitive module LOC!)
     root = Path(__file__).resolve().parent.parent
     v1_lines = len((root / "valenceshell.py").read_text(encoding="utf-8").splitlines())
     v2_lines = len((root / "v2" / "valenceshell_v2.py").read_text(encoding="utf-8").splitlines())
+    prim_files = [
+        "primitives/work_function_router.py",
+        "primitives/simhash_engram.py",
+        "primitives/thymic_gate.py",
+        "primitives/zone_refining.py",
+    ]
+    v2_primitives_total_lines = sum(len((root / pf).read_text(encoding="utf-8").splitlines()) for pf in prim_files)
     v2_text = (root / "v2" / "valenceshell_v2.py").read_text(encoding="utf-8")
     has_regex = ("import re" in v2_text) or ("re.search" in v2_text) or ("re.match" in v2_text)
     has_subcores = hasattr(shell, "sub_cores")
     complexity_audit = {
         "v1_core_lines": v1_lines,
         "v2_core_lines": v2_lines,
-        "line_reduction_pct": round(100.0 * (1.0 - v2_lines / max(1, v1_lines)), 1),
+        "v2_core_line_reduction_pct": round(100.0 * (1.0 - v2_lines / max(1, v1_lines)), 1),
+        "v2_imported_primitives_lines_incl_baselines": v2_primitives_total_lines,
         "v2_adapter_banks": 1,
         "v1_adapter_banks": 2,
         "v2_has_sub_cores": has_subcores,
@@ -299,8 +331,18 @@ def main() -> None:
         "v2_checkpoint_mb": file_mb,
         "router_requires_grad": router_requires_grad,
     }
-    print(f"   [AUDIT] v1={v1_lines} lines vs v2={v2_lines} lines (-{complexity_audit['line_reduction_pct']}%) | "
-          f"sub_cores={has_subcores} | regex={has_regex}")
+    print(f"   [AUDIT] v1_core={v1_lines} lines vs v2_core={v2_lines} lines (-{complexity_audit['v2_core_line_reduction_pct']}%; "
+          f"imported primitives w/ baselines={v2_primitives_total_lines} lines) | sub_cores={has_subcores} | regex={has_regex}")
+
+    # Hard pass/fail regression assertions
+    assert eval_a_before["hits"] == 4 and eval_b_after["hits"] == 4 and eval_a_after["hits"] == 4
+    assert gen_hits == len(GENERAL_PROTON_PROBES) and gen_exact_fallback == len(GENERAL_PROTON_PROBES)
+    assert myelin_pre_shift >= 0.75 and demyel_fired and shift_ok and eval_a_siblings["hits"] == 3 and eval_b_post_shift["hits"] == 4
+    assert junk_rejected == len(JUNK_PROBES) and eval_a_post_sleep["hits"] == 4 and eval_b_post_sleep["hits"] == 4
+    assert merge_fired and eval_c_post["hits"] == 3 and eval_a_post_merge["hits"] == 4 and eval_b_post_merge["hits"] == 4
+    assert post_merge_proton_exact == len(GENERAL_PROTON_PROBES)
+    assert persist_parity and sd_mb < 25.0 and not router_requires_grad
+    print("   [ASSERTIONS] ALL_END_TO_END_REGRESSION_CHECKS_PASSED!")
 
     summary = {
         "backbone": "gemma-3-1b-it",
@@ -337,10 +379,10 @@ def main() -> None:
             "sub_cores_used": 0,
         },
         "test5_hygiene_and_sleep": {
-            "junk_rejected": f"{junk_rejected}/{len(JUNK_PROBES)}",
+            "junk_rejected_e2e": f"{junk_rejected}/{len(JUNK_PROBES)}",
             "junk_details": junk_details,
-            "one_shot_contradiction_accepted": dec_lie1.accepted,
-            "one_shot_contradiction_reason": dec_lie1.reason,
+            "one_shot_contradiction_e2e_accepted": res_lie1["accepted"],
+            "one_shot_contradiction_e2e_rejected": res_lie1["rejected"],
             "sleep_stats": sleep_stats,
             "post_sleep_task_a_acc_pct": eval_a_post_sleep["acc_pct"],
             "post_sleep_task_b_acc_pct": eval_b_post_sleep["acc_pct"],

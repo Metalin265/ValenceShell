@@ -71,6 +71,10 @@ class SimHashEngramMemory(nn.Module):
         self.hash_bits = int(hash_bits)
         self.num_slots = 1 << self.hash_bits
         self.d_val = int(d_val)
+        if self.d_core < max(self.hash_bits, self.d_val):
+            raise ValueError(
+                f"d_core ({self.d_core}) must be >= max(hash_bits={self.hash_bits}, d_val={self.d_val}) for orthonormal QR."
+            )
 
         # Frozen orthogonal SimHash hyperplanes: (H, hash_bits, d_core)
         gen = torch.Generator().manual_seed(seed)
@@ -131,7 +135,7 @@ class SimHashEngramMemory(nn.Module):
             dtype=self.tables.dtype, device=self.tables.device,
         )
         new_tables[: self.max_branches].copy_(self.tables.data)
-        self.tables = nn.Parameter(new_tables)
+        self.tables = nn.Parameter(new_tables, requires_grad=self.tables.requires_grad)
         self.max_branches = int(new_max_branches)
 
     @torch.no_grad()
@@ -293,8 +297,11 @@ class SimHashEngramMemory(nn.Module):
 
         # Whole-sequence Engram Dropout (B, 1, ..., 1) during rule training
         if training and engram_dropout > 0.0:
-            bsz = emb.shape[0]
-            keep = (torch.rand((bsz,) + (1,) * (emb.ndim - 1), device=emb.device) >= engram_dropout).float()
+            if emb.ndim <= 1:
+                keep = (torch.rand((), device=emb.device) >= engram_dropout).float()
+            else:
+                bsz = emb.shape[0]
+                keep = (torch.rand((bsz,) + (1,) * (emb.ndim - 1), device=emb.device) >= engram_dropout).float()
             emb = emb * keep / max(1e-4, 1.0 - engram_dropout)
         return emb
 

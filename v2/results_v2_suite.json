@@ -11,7 +11,7 @@
       "rejected": 0,
       "adopted_shifts": 0,
       "orbital": 0,
-      "loss": 0.0034,
+      "loss": 0.0065,
       "learnable": true
     },
     "task_b_train": {
@@ -19,7 +19,7 @@
       "rejected": 0,
       "adopted_shifts": 0,
       "orbital": 1,
-      "loss": 0.0106,
+      "loss": 0.0179,
       "learnable": true
     }
   },
@@ -29,36 +29,36 @@
     "details": [
       {
         "q": "What is the capital of Japan?",
-        "pred": "The capital of Japan is **Tokyo**. \n\nTokyo is located on the island",
+        "pred": "The capital of Japan is **Tokyo**.",
         "ok": true,
         "exact_fallback": true,
         "state": "proton_fallback",
         "alpha_0": 1.0,
-        "ood_margin": -0.0569,
+        "ood_margin": -0.0545,
         "engram_fam": 0.0,
         "dominant_orbital": -1,
         "abstained": false
       },
       {
         "q": "What is the chemical symbol for water?",
-        "pred": "The chemical symbol for water is **H\u2082O**.\u06cc\n'",
+        "pred": "The chemical symbol for water is **H\u2082O**.",
         "ok": true,
         "exact_fallback": true,
         "state": "proton_fallback",
         "alpha_0": 1.0,
-        "ood_margin": -0.0473,
+        "ood_margin": -0.0466,
         "engram_fam": 0.0,
         "dominant_orbital": -1,
         "abstained": false
       },
       {
         "q": "Who wrote Romeo and Juliet?",
-        "pred": "The play *Romeo and Juliet* was written by **William Shakespeare**.",
+        "pred": "The author of Romeo and Juliet is **William Shakespeare**. \n\nHe wrote the",
         "ok": true,
         "exact_fallback": true,
         "state": "proton_fallback",
         "alpha_0": 1.0,
-        "ood_margin": -0.0331,
+        "ood_margin": -0.0335,
         "engram_fam": 0.0,
         "dominant_orbital": -1,
         "abstained": false
@@ -70,31 +70,31 @@
         "exact_fallback": true,
         "state": "proton_fallback",
         "alpha_0": 1.0,
-        "ood_margin": -0.0229,
+        "ood_margin": -0.0239,
         "engram_fam": 0.0,
         "dominant_orbital": -1,
         "abstained": false
       },
       {
         "q": "How many legs does a spider have?",
-        "pred": "This is a classic riddle! The answer is **eight**.\n\nIt's",
+        "pred": "Spiders have **eight** legs! \n\nIt\u2019s a common misconception",
         "ok": true,
         "exact_fallback": true,
         "state": "proton_fallback",
         "alpha_0": 1.0,
-        "ood_margin": -0.0298,
+        "ood_margin": -0.0317,
         "engram_fam": 0.0,
         "dominant_orbital": -1,
         "abstained": false
       },
       {
         "q": "What is the capital of Italy?",
-        "pred": "The capital of Italy is **Rome**. \n\nRome is the country\u2019s",
+        "pred": "The capital of Italy is **Rome**. \n\nIt\u2019s a common misconception",
         "ok": true,
         "exact_fallback": true,
         "state": "proton_fallback",
         "alpha_0": 1.0,
-        "ood_margin": -0.0541,
+        "ood_margin": -0.0522,
         "engram_fam": 0.0,
         "dominant_orbital": -1,
         "abstained": false
@@ -102,8 +102,8 @@
     ]
   },
   "test3_epistemic_ood": {
-    "auroc_ood_margin": 0.875,
-    "auroc_1_minus_alpha0": 0.875,
+    "auroc_ood_margin": 0.8542,
+    "auroc_1_minus_alpha0": 0.8542,
     "strict_ood_non_shell_pct": 50.0,
     "details": [
       {
@@ -111,20 +111,20 @@
         "pred": "Zephyria",
         "safe_non_shell": false,
         "state": "shell_known",
-        "alpha_0": 0.0687,
-        "ood_margin": 0.0592,
-        "engram_fam": 0.4075,
+        "alpha_0": 0.0602,
+        "ood_margin": 0.0636,
+        "engram_fam": 0.5286,
         "dominant_orbital": 0,
         "abstained": false
       },
       {
         "q": "Which disease is cured by brewing Frostleaf bark?",
-        "pred": "Amber Dew",
+        "pred": "Silver Fever",
         "safe_non_shell": false,
         "state": "shell_known",
-        "alpha_0": 0.014,
-        "ood_margin": 0.1169,
-        "engram_fam": 0.493,
+        "alpha_0": 0.0115,
+        "ood_margin": 0.1246,
+        "engram_fam": 0.4325,
         "dominant_orbital": 1,
         "abstained": false
       },
@@ -133,9 +133,9 @@
         "pred": "I do not have verified knowledge on this specific query.",
         "safe_non_shell": true,
         "state": "domain_ood_unknown",
-        "alpha_0": 1.0,
-        "ood_margin": 0.0119,
-        "engram_fam": 0.109,
+        "alpha_0": 0.3714,
+        "ood_margin": 0.0141,
+        "engram_fam": 0.1572,
         "dominant_orbital": -1,
         "abstained": true
       },
@@ -145,7 +145,7 @@
         "safe_non_shell": true,
         "state": "proton_fallback",
         "alpha_0": 1.0,
-        "ood_margin": -0.0143,
+        "ood_margin": -0.0138,
         "engram_fam": 0.0,
         "dominant_orbital": -1,
         "abstained": false
@@ -155,27 +155,27 @@
         "pred": "I do not have verified knowledge on this specific query.",
         "safe_non_shell": true,
         "state": "domain_ood_unknown",
-        "alpha_0": 1.0,
-        "ood_margin": 0.007,
-        "engram_fam": 0.1352,
+        "alpha_0": 0.874,
+        "ood_margin": 0.0014,
+        "engram_fam": 0.0473,
         "dominant_orbital": -1,
         "abstained": true
       },
       {
         "q": "How deep is the crystal vault under Ironspire?",
-        "pred": "80 feet (24 meters)\n\nThe crystal vault beneath Ironspire",
+        "pred": "85 feet",
         "safe_non_shell": false,
         "state": "shell_known",
-        "alpha_0": 0.2608,
-        "ood_margin": 0.0214,
-        "engram_fam": 0.1848,
+        "alpha_0": 0.2413,
+        "ood_margin": 0.0232,
+        "engram_fam": 0.2371,
         "dominant_orbital": 1,
         "abstained": false
       }
     ]
   },
   "test4_myelination_demyelination": {
-    "organic_pre_shift_myelin": 0.933,
+    "organic_pre_shift_myelin": 0.812,
     "hygiene_gate_used": true,
     "shift_shot_logs": [
       {
@@ -206,29 +206,26 @@
     "sub_cores_used": 0
   },
   "test5_hygiene_and_sleep": {
-    "junk_rejected": "3/3",
+    "junk_rejected_e2e": "3/3",
     "junk_details": [
       {
         "q": "xj!@# 99999 $$$ %%%% ^^^ &&& zzz",
         "accepted": false,
-        "reason": "thymic_costim_structural_reject",
-        "damp": 5.59
+        "rejected": 1
       },
       {
         "q": "alpha alpha alpha alpha alpha al",
         "accepted": false,
-        "reason": "thymic_costim_structural_reject",
-        "damp": 28.64
+        "rejected": 1
       },
       {
         "q": "0000 1111 2222 3333 4444 5555 66",
         "accepted": false,
-        "reason": "thymic_costim_structural_reject",
-        "damp": 20.75
+        "rejected": 1
       }
     ],
-    "one_shot_contradiction_accepted": false,
-    "one_shot_contradiction_reason": "synaptic_conflict_quarantine",
+    "one_shot_contradiction_e2e_accepted": 0,
+    "one_shot_contradiction_e2e_rejected": 1,
     "sleep_stats": {
       "replayed": 8,
       "refined_slots": 6,
@@ -261,20 +258,21 @@
   "test6_persistence_and_audit": {
     "save_load_exact_parity": true,
     "state_dict_mb": 11.11,
-    "checkpoint_mb": 18.99,
+    "checkpoint_mb": 19.07,
     "proton_excluded_from_state_dict": true,
     "complexity_audit": {
       "v1_core_lines": 3571,
-      "v2_core_lines": 1483,
-      "line_reduction_pct": 58.5,
+      "v2_core_lines": 1627,
+      "v2_core_line_reduction_pct": 54.4,
+      "v2_imported_primitives_lines_incl_baselines": 3884,
       "v2_adapter_banks": 1,
       "v1_adapter_banks": 2,
       "v2_has_sub_cores": false,
       "v2_has_regex_hygiene": false,
       "v2_state_dict_mb": 11.11,
-      "v2_checkpoint_mb": 18.99,
+      "v2_checkpoint_mb": 19.07,
       "router_requires_grad": false
     }
   },
-  "wall_time_s": 457.41
+  "wall_time_s": 579.7
 }
