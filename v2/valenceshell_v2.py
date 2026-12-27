@@ -123,11 +123,14 @@ class ValenceShellV2(nn.Module):
         inject_layers: Optional[Sequence[int]] = None,
         calibrate_on_init: bool = True,
         device: Optional[str] = None,
+        load_in_4bit: bool = False,
+        hf_token: Optional[str] = None,
     ):
         super().__init__()
         self.model_path = model_path
         self.device = str(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         is_cuda = self.device.startswith("cuda")
+        self.load_in_4bit = bool(load_in_4bit and is_cuda)
         self.backbone_dtype = (
             torch.bfloat16
             if (is_cuda and torch.cuda.is_bf16_supported())
@@ -135,13 +138,32 @@ class ValenceShellV2(nn.Module):
         )
 
         # --- 0. FROZEN PROTON (Immutable Pretrained LLM) ---
-        self.tokenizer = AutoTokenizer.from_pretrained(model_path)
+        tok_kw: Dict[str, Any] = {}
+        if hf_token:
+            tok_kw["token"] = hf_token
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path, **tok_kw)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
-        base_model = AutoModelForCausalLM.from_pretrained(
-            model_path, dtype=self.backbone_dtype
-        ).to(self.device)
+        import transformers as _tf
+        _tf_major = int(str(getattr(_tf, "__version__", "4")).split(".")[0])
+        _dt_key = "dtype" if _tf_major >= 5 else "torch_dtype"
+        load_kw: Dict[str, Any] = {"low_cpu_mem_usage": True}
+        if hf_token:
+            load_kw["token"] = hf_token
+        if self.load_in_4bit:
+            from transformers import BitsAndBytesConfig
+            load_kw["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=self.backbone_dtype,
+            )
+            load_kw["device_map"] = {"": self.device}
+            base_model = AutoModelForCausalLM.from_pretrained(model_path, **load_kw)
+        else:
+            load_kw[_dt_key] = self.backbone_dtype
+            base_model = AutoModelForCausalLM.from_pretrained(model_path, **load_kw).to(self.device)
         base_model.eval()
         for p in base_model.parameters():
             p.requires_grad_(False)
@@ -323,6 +345,8 @@ class ValenceShellV2(nn.Module):
 
         super()._apply(_move_fp32)
         if hasattr(self, "_proton"):
+            if getattr(self, "load_in_4bit", False):
+                raise RuntimeError("Cannot move a 4-bit bitsandbytes-quantized Frozen Proton across devices after loading.")
             proton_dt = (
                 torch.float32
                 if target_dev.type == "cpu"
