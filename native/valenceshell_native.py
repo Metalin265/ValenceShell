@@ -30,7 +30,7 @@ from __future__ import annotations
 from dataclasses import dataclass, asdict
 import math
 import random
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -38,6 +38,8 @@ import torch.nn.functional as F
 
 from primitives.work_function_router import WorkFunctionRouter
 from primitives.simhash_engram import SimHashEngramMemory
+from primitives.thymic_gate import ThymicImmuneGate, GateDecision
+from primitives.zone_refining import LowRankBranch, ZoneRefiningConsolidator
 
 
 # ==============================================================================
@@ -93,6 +95,34 @@ class NativeValenceConfig:
             engram_heads=16,
             engram_bits=6,
             engram_d_val=32,
+        )
+
+    @classmethod
+    def preset_50m(cls, vocab_size: int = 50257) -> "NativeValenceConfig":
+        """~55M Native ValenceShell (Prelude 2L + Core 4L x R<=8 + Coda 2L => 36L effective depth!).
+
+        Designed for single-session Colab TPU v6e-1 from-scratch pretraining + full 6-axis evaluation
+        with ungated GPT-2 BPE (vocab_size=50257) before scaling to 300M / 1B.
+        """
+        return cls(
+            vocab_size=vocab_size,
+            d_model=512,
+            n_heads=8,
+            n_kv_heads=4,
+            d_ff=1536,
+            n_prelude=2,
+            n_core=4,
+            n_coda=2,
+            max_seq_len=512,
+            max_recurrence=8,
+            default_train_recurrence=4,
+            bptt_steps=4,
+            max_branches=16,
+            branch_rank=48,
+            d_route=192,
+            engram_heads=16,
+            engram_bits=6,
+            engram_d_val=48,
         )
 
     @classmethod
@@ -336,6 +366,18 @@ class NativeValenceShell(nn.Module):
         self.engram_to_model = nn.Linear(cfg.engram_d_val, cfg.d_model, bias=False)
         nn.init.zeros_(self.engram_to_model.weight)
 
+        # --- 4. COMPACT NATIVE THYMIC IMMUNE GATE (d_route-space, zero regex!) ---
+        # Operating in d_route (64..512) instead of full LLM d_model (5120) shrinks W_8_24 by ~100x!
+        self.immune_gate = ThymicImmuneGate(
+            d_model=cfg.d_route,
+            layers=(0, 1, 2, 3, 4),
+            z_crit=3.0,
+            conflict_alpha_fpr=0.05,
+            cytokine_decay=0.60,
+            claim_coherence_floor=0.72,
+        )
+        self.zone_refiner = ZoneRefiningConsolidator(num_passes=2, anneal_steps=25, anneal_lr=6e-3)
+
         # Continual lifecycle buffers (all registered for clean state_dict/device moves)
         self.register_buffer("active_mask", torch.zeros(cfg.max_branches, dtype=torch.bool))
         self.register_buffer("orbital_myelin", torch.zeros(cfg.max_branches))
@@ -404,16 +446,20 @@ class NativeValenceShell(nn.Module):
         e: torch.Tensor,
         emb_raw: Optional[torch.Tensor] = None,
         prompt_end: Optional[int] = None,
+        prompt_start: int = 0,
     ) -> torch.Tensor:
         """Per-token normalized pooling blending raw token identity + contextual Prelude state.
 
-        Normalizing `emb_raw` BEFORE Prelude attention ensures rare/novel domain & entity tokens
-        keep exact unit-norm distinctiveness and are never drowned out by high-norm boilerplate!
+        Supports active sliding windows `[prompt_start : prompt_end]` for mid-generation dynamic
+        re-routing (lifting the T=1 prompt lock). Normalizing `emb_raw` BEFORE Prelude attention
+        ensures rare/novel domain & entity tokens keep exact unit-norm distinctiveness.
         """
         lim = e.size(1) if prompt_end is None else min(int(prompt_end), e.size(1))
-        e_norm = F.normalize(e[:, :max(1, lim), :].float(), dim=-1, eps=1e-6)  # (B, T, d)
+        lo = max(0, min(int(prompt_start), max(0, lim - 1)))
+        hi = max(lo + 1, lim)
+        e_norm = F.normalize(e[:, lo:hi, :].float(), dim=-1, eps=1e-6)  # (B, Tw, d)
         if emb_raw is not None:
-            raw_norm = F.normalize(emb_raw[:, :max(1, lim), :].float(), dim=-1, eps=1e-6)
+            raw_norm = F.normalize(emb_raw[:, lo:hi, :].float(), dim=-1, eps=1e-6)
             tok_feat = F.normalize(0.55 * raw_norm + 0.45 * e_norm, dim=-1, eps=1e-6)
         else:
             tok_feat = e_norm
@@ -423,7 +469,7 @@ class NativeValenceShell(nn.Module):
             # while EVERY novel domain & entity token receives balanced, sign-unbiased weight.
             vb = self.vacuum_basis.float()  # (d, k)
             perp = tok_feat - torch.matmul(torch.matmul(tok_feat, vb), vb.transpose(0, 1))
-            salience = perp.norm(dim=-1).clamp(min=1e-4)  # (B, T)
+            salience = perp.norm(dim=-1).clamp(min=1e-4)  # (B, Tw)
             thresh = float(self.vacuum_salience_thresh.item())
             excess = F.relu(salience - thresh)
             w_num = excess * excess
@@ -439,10 +485,196 @@ class NativeValenceShell(nn.Module):
         e: torch.Tensor,
         emb_raw: Optional[torch.Tensor] = None,
         prompt_end: Optional[int] = None,
+        prompt_start: int = 0,
     ) -> torch.Tensor:
         """Native vector-space centered, salience-weighted routing coordinate."""
-        pooled = self._pool_prelude_vector(e, emb_raw=emb_raw, prompt_end=prompt_end)
+        pooled = self._pool_prelude_vector(e, emb_raw=emb_raw, prompt_end=prompt_end, prompt_start=prompt_start)
         return F.normalize(self.route_proj(pooled.to(self.route_proj.weight.dtype)).float(), dim=-1, eps=1e-6)
+
+    @staticmethod
+    def compute_isotropy_loss(route_vec: torch.Tensor, gamma: float = 0.08) -> torch.Tensor:
+        """VICReg-style variance + covariance decorrelation loss on unit-sphere route vectors.
+
+        Co-trained during Stage-1 pretraining so the Prelude natively produces an isotropic
+        routing coordinate space from Step 0 (eliminating frozen-LLM anisotropy cone collapse).
+        """
+        z = route_vec.float()
+        bsz, d = z.shape
+        if bsz < 2:
+            return z.new_zeros(())
+        z_c = z - z.mean(dim=0, keepdim=True)
+        std = torch.sqrt(z_c.var(dim=0, unbiased=False) + 1e-4)
+        var_loss = F.relu(gamma - std).mean()
+        cov = (z_c.transpose(0, 1) @ z_c) / float(max(1, bsz - 1))
+        off_diag = cov - torch.diag(torch.diag(cov))
+        cov_loss = (off_diag * off_diag).sum() / float(max(1, d))
+        return var_loss + cov_loss
+
+    @staticmethod
+    @torch.no_grad()
+    def measure_anisotropy(vecs: torch.Tensor) -> float:
+        """Mean off-diagonal pairwise cosine similarity (lower = healthier isotropy)."""
+        u = F.normalize(vecs.detach().float(), dim=-1, eps=1e-6)
+        n = u.size(0)
+        if n < 2:
+            return 0.0
+        sim = u @ u.transpose(0, 1)
+        mask = ~torch.eye(n, dtype=torch.bool, device=u.device)
+        return float(sim[mask].mean().item())
+
+    def forward_xla_pretrain(
+        self,
+        input_ids: torch.Tensor,
+        labels: torch.Tensor,
+        recurrence_steps: int = 4,
+        iso_weight: float = 0.05,
+        mid_sup_weight: float = 0.15,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pure static-shape XLA/TPU pretraining forward pass (ZERO `.item()` host syncs!).
+
+        Trains Prelude + Recurrent Resonance Core + Coda + co-trained `route_proj` isotropy
+        end-to-end with fixed recurrence depth `recurrence_steps` and optional truncated BPTT.
+        Returns `(total_loss, lm_loss_detached, iso_loss_detached, route_vec_detached)`.
+        """
+        _, seq_len = input_ids.shape
+        cos, sin = self._get_rope(seq_len, input_ids.device, self.embed_tokens.weight.dtype)
+        emb_raw = self.embed_tokens(input_ids)
+        e = emb_raw
+        for blk in self.prelude:
+            e = blk(e, cos, sin)
+
+        # Static batch-mean normalized Prelude pooling -> co-trained isotropic route_proj
+        raw_norm = F.normalize(emb_raw.float(), dim=-1, eps=1e-6)
+        e_norm = F.normalize(e.float(), dim=-1, eps=1e-6)
+        pooled = F.normalize(0.55 * raw_norm + 0.45 * e_norm, dim=-1, eps=1e-6).mean(dim=1)
+        route_vec = F.normalize(self.route_proj(pooled.to(self.route_proj.weight.dtype)).float(), dim=-1, eps=1e-6)
+        iso_loss = self.compute_isotropy_loss(route_vec)
+
+        r_steps = max(1, min(int(recurrence_steps), self.cfg.max_recurrence))
+        bptt_k = max(1, min(int(self.cfg.bptt_steps), r_steps))
+        no_grad_steps = max(0, r_steps - bptt_k)
+        mid_idx = (r_steps // 2) - 1 if (mid_sup_weight > 0.0 and r_steps >= 2) else -1
+
+        e_n = self.prelude_norm(e)
+        s: Optional[torch.Tensor] = None
+        mid_logits: Optional[torch.Tensor] = None
+        for r in range(r_steps):
+            step_vec = self.step_embed.weight[r].to(e_n.dtype).view(1, 1, -1)
+            if r < no_grad_steps:
+                with torch.no_grad():
+                    u = e_n if s is None else self.input_adapter(torch.cat([self.core_in_norm(s), e_n], dim=-1))
+                    u = u + step_vec
+                    s_cur = u
+                    for blk in self.core:
+                        s_cur = blk(s_cur, cos, sin)
+                s = s_cur.detach()
+            else:
+                u = e_n if s is None else self.input_adapter(torch.cat([self.core_in_norm(s), e_n], dim=-1))
+                u = u + step_vec
+                s_cur = u
+                for blk in self.core:
+                    s_cur = blk(s_cur, cos, sin)
+                s = s_cur
+            if r == mid_idx:
+                h_mid = s
+                for blk in self.coda:
+                    h_mid = blk(h_mid, cos, sin)
+                mid_logits = self.lm_head(self.final_norm(h_mid))
+
+        assert s is not None
+        h = s
+        for blk in self.coda:
+            h = blk(h, cos, sin)
+        logits = self.lm_head(self.final_norm(h))
+
+        lm_loss = F.cross_entropy(
+            logits[:, :-1, :].reshape(-1, logits.size(-1)).float(),
+            labels[:, 1:].reshape(-1),
+            ignore_index=-100,
+        )
+        total_loss = lm_loss + float(iso_weight) * iso_loss
+        if mid_logits is not None and mid_sup_weight > 0.0:
+            mid_loss = F.cross_entropy(
+                mid_logits[:, :-1, :].reshape(-1, mid_logits.size(-1)).float(),
+                labels[:, 1:].reshape(-1),
+                ignore_index=-100,
+            )
+            total_loss = total_loss + float(mid_sup_weight) * mid_loss
+
+        return total_loss, lm_loss.detach(), iso_loss.detach(), route_vec.detach()
+
+    @torch.no_grad()
+    def _extract_immune_record(self, input_ids: torch.Tensor) -> Dict[str, Any]:
+        """Extract 5-stage d_route trajectory + 6-float predictive dynamics for ThymicImmuneGate."""
+        x = input_ids.unsqueeze(0) if input_ids.ndim == 1 else input_ids[:1]
+        x = x.to(self.embed_tokens.weight.device)
+        seq_len = x.size(1)
+        cos, sin = self._get_rope(seq_len, x.device, self.embed_tokens.weight.dtype)
+
+        emb_raw = self.embed_tokens(x)
+        e = emb_raw
+        for blk in self.prelude:
+            e = blk(e, cos, sin)
+        zero_a = torch.zeros(1, self.cfg.max_branches, device=x.device, dtype=torch.float32)
+        s1 = self._run_core_step(e, None, 0, cos, sin, zero_a, None)
+        s2 = self._run_core_step(e, s1, 1, cos, sin, zero_a, None)
+        h = s2
+        for blk in self.coda:
+            h = blk(h, cos, sin)
+        logits = self.lm_head(self.final_norm(h)).float()
+
+        stages = [emb_raw, e, s1, s2, h]
+        layer_means: Dict[int, torch.Tensor] = {}
+        layer_lasts: Dict[int, torch.Tensor] = {}
+        w_rp = self.route_proj.weight.dtype
+        for idx, st in enumerate(stages):
+            proj = self.route_proj(st[0].to(w_rp)).float()  # (T, d_route)
+            layer_means[idx] = proj.mean(dim=0)
+            layer_lasts[idx] = proj[-1]
+
+        # 6-float token-level predictive dynamics: [mean_nll, std_nll, max_nll, mean_ent, std_ent, adj_repeat]
+        if seq_len >= 2:
+            sh_l = logits[0, :-1, :]
+            sh_y = x[0, 1:]
+            nlls = F.cross_entropy(sh_l, sh_y, reduction="none")
+            probs = F.softmax(sh_l, dim=-1)
+            ents = -(probs * torch.log(probs.clamp(min=1e-9))).sum(dim=-1)
+            adj_rep = float((x[0, 1:] == x[0, :-1]).float().mean().item())
+            pred_stats = torch.tensor(
+                [
+                    float(nlls.mean().item()),
+                    float(nlls.std(unbiased=False).item()),
+                    float(nlls.max().item()),
+                    float(ents.mean().item()),
+                    float(ents.std(unbiased=False).item()),
+                    adj_rep,
+                ],
+                device=x.device,
+                dtype=torch.float32,
+            )
+        else:
+            pred_stats = torch.zeros(6, device=x.device, dtype=torch.float32)
+
+        return {"layer_means": layer_means, "layer_lasts": layer_lasts, "pred_stats": pred_stats}
+
+    @torch.no_grad()
+    def screen_input_hygiene(self, input_ids: torch.Tensor, update_memory: bool = True) -> GateDecision:
+        """Zero-regex Two-Signal Cytokine screening on native d_route Proton trajectory."""
+        was_train = self.training
+        self.eval()
+        rec = self._extract_immune_record(input_ids)
+        dec = self.immune_gate.evaluate(rec, update_memory=update_memory)
+        if was_train:
+            self.train()
+        return dec
+
+    @torch.no_grad()
+    def register_hygiene_anchor(self, input_ids: torch.Tensor) -> None:
+        was_train = self.training
+        self.eval()
+        self.immune_gate.register_anchor(self._extract_immune_record(input_ids))
+        if was_train:
+            self.train()
 
     @torch.no_grad()
     def calibrate_vacuum(self, neutral_ids_list: Sequence[torch.Tensor]) -> None:
@@ -480,6 +712,10 @@ class NativeValenceShell(nn.Module):
             vac_r = [self._compute_route_vec(e, emb_raw=er)[0] for e, er in seq_pairs]
             self._vacuum_vecs = torch.stack(vac_r, dim=0)
             self.engram.calibrate_neutral(self._vacuum_vecs)
+            # Also calibrate compact native d_route ThymicImmuneGate strictly on unlabeled Self!
+            if len(neutral_ids_list) >= 8:
+                imm_recs = [self._extract_immune_record(ids) for ids in neutral_ids_list[:48]]
+                self.immune_gate.calibrate(imm_recs)
         if was_train:
             self.train()
 
@@ -632,6 +868,7 @@ class NativeValenceShell(nn.Module):
         recurrence_steps: Optional[int] = None,
         adaptive_halt: bool = False,
         prompt_end: Optional[int] = None,
+        prompt_start: int = 0,
         forced_orbital: Optional[int] = None,
         train_target_orbital: Optional[int] = None,
         use_shell: bool = True,
@@ -648,7 +885,21 @@ class NativeValenceShell(nn.Module):
             e = blk(e, cos, sin)
 
         # 2. Native Vector-Space Photoelectric Routing
-        route_vec = self._compute_route_vec(e, emb_raw=emb_raw, prompt_end=prompt_end)
+        # When prompt_start > 0 (mid-generation dynamic re-routing), run Prelude locally on the active
+        # window [prompt_start:prompt_end] so routing is strictly shift-invariant with zero bleed from
+        # prior conversation turns!
+        if prompt_start > 0:
+            hi = seq_len if prompt_end is None else min(int(prompt_end), seq_len)
+            lo = max(0, min(int(prompt_start), max(0, hi - 1)))
+            x_w = input_ids[:, lo:hi]
+            cos_w, sin_w = self._get_rope(x_w.size(1), input_ids.device, self.embed_tokens.weight.dtype)
+            emb_w = self.embed_tokens(x_w)
+            e_w = emb_w
+            for blk in self.prelude:
+                e_w = blk(e_w, cos_w, sin_w)
+            route_vec = self._compute_route_vec(e_w, emb_raw=emb_w, prompt_end=x_w.size(1), prompt_start=0)
+        else:
+            route_vec = self._compute_route_vec(e, emb_raw=emb_raw, prompt_end=prompt_end, prompt_start=0)
         if use_shell and self.active_mask.any():
             route = self._route_native(
                 route_vec,
@@ -1029,6 +1280,269 @@ class NativeValenceShell(nn.Module):
             "r1_ce_loss": round(last_ce, 4),
             "r1_kl_loss": round(last_kl, 4),
             "post_myelin": round(float(self.orbital_myelin[orbital_idx].item()), 3),
+        }
+
+    # --------------------------------------------------------------------------
+    # Native Mid-Generation Dynamic Re-Routing (Lifting the T=1 Prompt Lock!)
+    # --------------------------------------------------------------------------
+    @torch.no_grad()
+    def route_sequence_windows(
+        self,
+        input_ids: torch.Tensor,
+        window_size: int = 16,
+        stride: int = 8,
+    ) -> List[Dict[str, Any]]:
+        """Sweep a multi-segment token stream with shift-invariant local-window Prelude re-routing."""
+        was_train = self.training
+        self.eval()
+        x = input_ids.unsqueeze(0) if input_ids.ndim == 1 else input_ids[:1]
+        x = x.to(self.embed_tokens.weight.device)
+        seq_len = x.size(1)
+
+        trace: List[Dict[str, Any]] = []
+        end_pos = min(window_size, seq_len)
+        while True:
+            start_pos = max(0, end_pos - window_size)
+            xw = x[:, start_pos:end_pos]
+            cos_w, sin_w = self._get_rope(xw.size(1), x.device, self.embed_tokens.weight.dtype)
+            emb_w = self.embed_tokens(xw)
+            ew = emb_w
+            for blk in self.prelude:
+                ew = blk(ew, cos_w, sin_w)
+            rv = self._compute_route_vec(ew, emb_raw=emb_w, prompt_end=xw.size(1), prompt_start=0)
+            rt = self._route_native(rv, is_training=False)
+            top_orb = int(rt["alpha"][0].argmax().item()) if rt["state"] == "shell_known" else -1
+            trace.append(
+                {
+                    "start": start_pos,
+                    "end": end_pos,
+                    "state": rt["state"],
+                    "top_orbital": top_orb,
+                    "alpha_0": round(float(rt["alpha_0"][0].item()), 4),
+                    "ood_margin": round(float(rt["ood_margin"][0].item()), 4),
+                }
+            )
+            if end_pos >= seq_len:
+                break
+            end_pos = min(seq_len, end_pos + stride)
+        if was_train:
+            self.train()
+        return trace
+
+    @torch.no_grad()
+    def generate_dynamic(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 24,
+        recurrence_steps: int = 4,
+        adaptive_halt: bool = True,
+        reroute_window: int = 20,
+        reroute_every: int = 4,
+        temperature: float = 0.0,
+        eos_token_id: Optional[int] = None,
+        use_shell: bool = True,
+    ) -> Tuple[torch.Tensor, List[Dict[str, Any]]]:
+        """Autoregressive generation with live mid-generation dynamic orbital re-routing."""
+        was_train = self.training
+        self.eval()
+        dev = self.embed_tokens.weight.device
+        cur = (input_ids.unsqueeze(0) if input_ids.ndim == 1 else input_ids[:1]).to(dev).clone()
+        trace: List[Dict[str, Any]] = []
+        locked_start = max(0, cur.size(1) - reroute_window)
+        locked_end = cur.size(1)
+
+        for step in range(max_new_tokens):
+            if cur.size(1) >= self.cfg.max_seq_len:
+                break
+            if step == 0 or (reroute_every > 0 and step % reroute_every == 0):
+                locked_end = cur.size(1)
+                locked_start = max(0, locked_end - reroute_window)
+            logits, tel = self.forward(
+                cur,
+                recurrence_steps=recurrence_steps,
+                adaptive_halt=adaptive_halt,
+                prompt_start=locked_start,
+                prompt_end=locked_end,
+                use_shell=use_shell,
+                return_telemetry=True,
+            )
+            next_logits = logits[0, -1, :].float()
+            if temperature > 0.0:
+                probs = F.softmax(next_logits / float(temperature), dim=-1)
+                next_tok = torch.multinomial(probs, num_samples=1)
+            else:
+                next_tok = next_logits.argmax(dim=-1, keepdim=True)
+            cur = torch.cat([cur, next_tok.view(1, 1)], dim=1)
+            top_orb = int(tel["alpha"][0].argmax().item()) if tel["state"] == "shell_known" else -1
+            trace.append(
+                {
+                    "gen_step": step,
+                    "tok_id": int(next_tok.item()),
+                    "state": tel["state"],
+                    "top_orbital": top_orb,
+                    "steps_taken": int(tel["steps_taken"]),
+                    "halt_reason": tel["halt_reason"],
+                    "alpha_0": round(float(tel["alpha_0"][0].item()), 4),
+                }
+            )
+            if eos_token_id is not None and int(next_tok.item()) == int(eos_token_id):
+                break
+        if was_train:
+            self.train()
+        return cur[0], trace
+
+    # --------------------------------------------------------------------------
+    # Zone-Refining Spectral Consolidation + Latent Distillation Sleep Cycle
+    # --------------------------------------------------------------------------
+    def sleep_consolidate_native(
+        self,
+        orbital_idx: Optional[int] = None,
+        r_teacher: int = 4,
+        zone_refine: bool = True,
+        distill_r1: bool = True,
+        distill_steps: int = 60,
+        distill_lr: float = 6e-3,
+    ) -> Dict[str, Any]:
+        """Unified offline sleep: Zone-Refining spectral purification + R_deep -> R=1 distillation."""
+        targets = [orbital_idx] if orbital_idx is not None else torch.where(self.active_mask)[0].tolist()
+        dev = self.embed_tokens.weight.device
+        report: Dict[str, Any] = {"refined": [], "distilled": []}
+
+        for oid in targets:
+            if not bool(self.active_mask[oid].item()):
+                continue
+            orb_eps = [(ids.to(dev), p_len) for ids, p_len, bid in self.episodic_buffer if bid == oid]
+            if distill_r1 and orb_eps:
+                d_res = self.sleep_distill_latent(orbital_idx=oid, r_teacher=r_teacher, steps=distill_steps, lr=distill_lr)
+                report["distilled"].append(d_res)
+
+            if zone_refine and len(orb_eps) >= 4:
+                self.eval()
+                xs_in, ys_out = [], []
+                with torch.no_grad():
+                    for ids, p_len in orb_eps:
+                        x = ids.unsqueeze(0)
+                        cos, sin = self._get_rope(x.size(1), dev, self.embed_tokens.weight.dtype)
+                        e = self.embed_tokens(x)
+                        for blk in self.prelude:
+                            e = blk(e, cos, sin)
+                        alpha_one = torch.zeros(1, self.cfg.max_branches, device=dev, dtype=torch.float32)
+                        alpha_one[0, oid] = 1.0
+                        s: Optional[torch.Tensor] = None
+                        for r_idx in range(r_teacher):
+                            e_n = self.prelude_norm(e)
+                            u = e_n if s is None else self.input_adapter(torch.cat([self.core_in_norm(s), e_n], dim=-1))
+                            u = u + self.step_embed.weight[min(r_idx, self.cfg.max_recurrence - 1)].to(u.dtype).view(1, 1, -1)
+                            s_mid = u
+                            for blk in self.core:
+                                s_mid = blk(s_mid, cos, sin)
+                            sl = s_mid[0].float()
+                            xs_in.append(sl)
+                            ys_out.append(self.orbitals[oid](sl.to(self.orbitals[oid].down.weight.dtype)).float())
+                            s = self._run_core_step(e, s, r_idx, cos, sin, alpha_one, None)
+                x_cat = torch.cat(xs_in, dim=0)
+                y_cat = torch.cat(ys_out, dim=0)
+                if x_cat.size(0) >= max(16, self.cfg.branch_rank):
+                    lrb = LowRankBranch(self.cfg.d_model, self.cfg.d_model, rank=self.cfg.branch_rank, activation="silu", use_down_bias=True).to(dev)
+                    with torch.no_grad():
+                        lrb.down.weight.copy_(self.orbitals[oid].down.weight.float())
+                        lrb.down.bias.copy_(self.orbitals[oid].down.bias.float())
+                        lrb.up.weight.copy_(self.orbitals[oid].up.weight.float())
+                    zr_res = self.zone_refiner.consolidate(lrb, x_cat, y_cat)
+                    with torch.no_grad():
+                        self.orbitals[oid].down.weight.copy_(zr_res.branch.down.weight.to(self.orbitals[oid].down.weight.dtype))
+                        self.orbitals[oid].down.bias.copy_(zr_res.branch.down.bias.to(self.orbitals[oid].down.bias.dtype))
+                        self.orbitals[oid].up.weight.copy_(zr_res.branch.up.weight.to(self.orbitals[oid].up.weight.dtype))
+                    report["refined"].append({"orbital": oid, "num_rank": zr_res.numerical_rank, "spec_rank": round(zr_res.spectral_rank, 2)})
+        return report
+
+    # --------------------------------------------------------------------------
+    # Verifiable RLVR Sandbox Apprenticeship (Zero Gold CoT / Zero Teacher Labels!)
+    # --------------------------------------------------------------------------
+    def learn_from_verifier_rlvr(
+        self,
+        tasks: Sequence[Tuple[torch.Tensor, Callable[[torch.Tensor], Tuple[bool, float]]]],
+        max_new_tokens: int = 8,
+        r_explore: int = 4,
+        n_rollouts: int = 6,
+        temperature: float = 0.85,
+        eos_token_id: Optional[int] = None,
+        train_steps: int = 60,
+        lr: float = 5e-3,
+        distill_to_r1: bool = True,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """Explore via Latent Resonance sampling, filter via deterministic sandbox verifier,
+        and crystallize ONLY verified rollouts into a Native Orbital (+ optional R=1 distillation).
+        """
+        assert bool(self.proton_frozen.item()), "Call freeze_proton() before RLVR apprenticeship!"
+        torch.manual_seed(seed)
+        verified_seqs: List[Tuple[torch.Tensor, int]] = []
+        solved_tasks = 0
+        total_rollouts = 0
+        passed_rollouts = 0
+
+        self.eval()
+        for prompt_ids, verify_fn in tasks:
+            p_len = int(prompt_ids.numel())
+            best_seq: Optional[torch.Tensor] = None
+            best_rew = -1e9
+            for k in range(n_rollouts):
+                total_rollouts += 1
+                temp_k = 0.0 if k == 0 else temperature
+                gen_ids, _ = self.generate_dynamic(
+                    prompt_ids,
+                    max_new_tokens=max_new_tokens,
+                    recurrence_steps=r_explore,
+                    adaptive_halt=False,
+                    temperature=temp_k,
+                    eos_token_id=eos_token_id,
+                    use_shell=True,
+                )
+                comp_ids = gen_ids[p_len:]
+                passed, rew = verify_fn(comp_ids)
+                if passed:
+                    passed_rollouts += 1
+                    if rew > best_rew:
+                        best_rew = rew
+                        best_seq = gen_ids.detach().cpu()
+            if best_seq is not None:
+                solved_tasks += 1
+                verified_seqs.append((best_seq, p_len))
+
+        if not verified_seqs:
+            return {
+                "tasks": len(tasks),
+                "solved_tasks": 0,
+                "total_rollouts": total_rollouts,
+                "passed_rollouts": 0,
+                "orbital": None,
+            }
+
+        learn_res = self.learn_domain_batch(
+            verified_seqs,
+            steps=train_steps,
+            recurrence_steps=r_explore,
+            lr=lr,
+            batch_size=min(8, len(verified_seqs)),
+            seed=seed,
+        )
+        distill_res = None
+        if distill_to_r1:
+            distill_res = self.sleep_distill_latent(
+                orbital_idx=int(learn_res["orbital"]),
+                r_teacher=r_explore,
+                steps=60,
+                lr=lr,
+            )
+        return {
+            "tasks": len(tasks),
+            "solved_tasks": solved_tasks,
+            "total_rollouts": total_rollouts,
+            "passed_rollouts": passed_rollouts,
+            "orbital": int(learn_res["orbital"]),
+            "learn_loss": learn_res["loss"],
+            "distill": distill_res,
         }
 
     def parameter_audit(self) -> Dict[str, Any]:

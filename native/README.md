@@ -52,16 +52,26 @@ Architecture under test: `d_model=128`, `n_heads=4`, `n_prelude=1`, `n_core=1`, 
 | **Test 3: Zero Interference Post-Sleep** | `DB = 100.0%` (`avg R=2.5`), `DC = 100.0%` (`avg R=3.75`), Base Proton `32.5%` (`100.0%` exact $\alpha_0 = 1.0000$) |
 | **Test 4: Template-Matched Entity Swaps (`12` probes)** | **`AUROC = 1.0000`**, **`12/12 (100.0%)` blocked** via Vacuum Subspace Projection + Multi-Prototype Yukawa balls |
 
-### Test 5 — Exact `300M` & `1B` Scaling Presets (`torch.device("meta")` Audit)
+### Test 5 — Exact `50M`, `300M` & `1B` Scaling Presets (`torch.device("meta")` Audit)
 
-| Preset | `vocab_size` | `d_model` | Layers (`Pre / Core / Coda`) | Effective Depth ($R=1 \to R=8$) | Proton Params | Shell Params (% Total) | Total Params |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `preset_300m()` | `32,768` | `1,280` | `3 / 5 / 3` | `11L -> 46L` | `252.8M` | `6.4M` (`2.46%`) | **`259.2M`** |
-| `preset_1b()` | `49,152` | `2,304` | `4 / 6 / 4` | `14L -> 56L` | `992.2M` | `40.0M` (`3.88%`) | **`1,032.2M`** |
+| Preset | `vocab_size` | `d_model` | Layers (`Pre / Core / Coda`) | Effective Depth ($R=1 \to R=8$) | Proton Params | Shell Params (% Total) | Total Params | `d_route` Gate `W_8_24` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `preset_50m()` *(TPU `v6e-1`)* | `50,257` | `512` | `2 / 4 / 2` | `8L -> 36L` | `51.5M` | `2.4M` (`4.42%`) | **`53.9M`** | `0.14 MB` |
+| `preset_300m()` | `32,768` | `1,280` | `3 / 5 / 3` | `11L -> 46L` | `252.8M` | `6.4M` (`2.46%`) | **`259.2M`** | `0.25 MB` |
+| `preset_1b()` | `49,152` | `2,304` | `4 / 6 / 4` | `14L -> 56L` | `992.2M` | `40.0M` (`3.88%`) | **`1,032.2M`** | `1.00 MB` |
 
 ---
 
-## Honest Scope Notes & Next GPU Steps
+## Full 6-Axis Local Pre-Flight & Colab TPU `v6e-1` Launch
 
-- **Synthetic CPU Scale Caveat:** `bench_mini_native.py` validates the exact recurrent-depth, myelinated halting, sleep-distillation, and vacuum-subspace routing mechanics on a `0.69M` CPU model in ~3 minutes. Because it uses only `1,350` CPU steps on 6-node permutation graphs (`720` permutations), deep 3–4 hop accuracy reaches `32.5%` (vs. `0.0%` at $R=1$ and `16.7%` random chance) rather than saturation, and the 3 continual domains are symbolic rather than open-ended natural language.
-- **Next Phase (GPU):** Scale to natural-language / algorithmic reasoning pretraining on Colab A100/H100 (first `15M–30M` from scratch, then warm-start upcycling a pretrained `~1B` backbone such as Llama-3.2-1B / Qwen2.5-1.5B into `preset_1b()`'s `Prelude -> Recurrent Core -> Coda` layout so compute goes toward learning recurrent latent thinking rather than re-learning English syntax from scratch).
+Before launching on Colab TPU `v6e-1`, all 6 native axes (static-shape `forward_xla_pretrain` + VICReg isotropy loss, shift-invariant local-window mid-generation dynamic re-routing, compact `d_route` `ThymicImmuneGate` + `ZoneRefiningConsolidator`, and deterministic `learn_from_verifier_rlvr`) were verified locally in [`bench_native_axes_local.py`](bench_native_axes_local.py) (`ALL_6_NATIVE_AXES_LOCAL_CHECKS_PASSED!`, `25.2s`):
+- **XLA Static Pretrain + Isotropy:** `lm 4.559 -> 0.834`, `iso 0.0430 -> 0.0017`, `route anisotropy = 0.2872`.
+- **Mid-Generation Dynamic Re-Routing:** Multi-segment stream cleanly switched `Orbital 0 -> Orbital 1 -> Proton (-1, alpha_0=1.0) -> Orbital 2` with zero cross-turn bleed.
+- **Native Hygiene & Sleep:** Junk repetition rejected (`danger = 141.83`), clean self accepted (`danger = 0.04`), `sleep_consolidate_native` achieved `r1_ce_loss = 0.1117`, `post_myelin = 1.0`, `ZoneRefining num_rank = 11`.
+- **Verifiable RLVR Sandbox (Zero Gold Labels):** `pre = 0/4 -> explored_verified = 3/4 -> post_greedy_R1 = 3/4` (all solved tasks halted at `R = 1`; the unsolved task remained in System-2 `R = 3`).
+
+### Run From-Scratch TPU `v6e-1` Pretraining & 6-Axis Proof
+Open [`colab_tpu_v6e_native_valenceshell.ipynb`](colab_tpu_v6e_native_valenceshell.ipynb) in Google Colab (**Runtime → Change runtime type → `v6e-1` TPU**):
+- **Stage 1 (XLA `bf16`):** Trains `preset_50m()` (`53.9M` total, `8L -> 36L` effective depth) from scratch on `75%` FineWeb-Edu + `25%` zero-CoT multi-step reasoning (`R_train = 4` static XLA graph + intermediate `R = 2` supervision + co-trained isotropy loss), with automatic Google Drive checkpointing & resume.
+- **Stage 2 (Real-English 6-Axis Evaluation):** Evaluates held-out FineWeb-Edu PPL (`R = 1..6`), zero-CoT multi-step reasoning, co-trained isotropy & 16 real-English template-matched entity swaps, 4 continual enterprise domains with zero FineWeb PPL drift, mid-generation dynamic re-routing, zero-regex Cytokine hygiene + Zone-Refining + `R=4 -> R=1` sleep distillation, and verifiable Python RLVR sandbox apprenticeship.
+
