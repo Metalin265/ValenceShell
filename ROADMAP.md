@@ -4,6 +4,25 @@
 
 ---
 
+## Current Maturity Matrix (What Is Solved vs. Still PoC / Untouched)
+
+To prevent scope drift and keep every claim grounded in persisted artifacts, this table tracks the exact status of every ValenceShell axis as of `v2-primitives` (`Qwen2.5-32B-Instruct` A100 & `Gemma-3-1B-IT` verified):
+
+| Capability / Axis | Status | Grounded Reality & Remaining Gap |
+| :--- | :---: | :--- |
+| **Photoelectric Routing & $\alpha_0$ Vacuum Gate (`WorkFunctionRouter`)** | **Mostly Solved** | `100/100` exact $\alpha_0 = 1.0000$ on public MMLU-100 and `1.0000` AUROC on `32/32` general + code/JSON OOD at **32B** (`Qwen2.5-32B-Instruct`). *Remaining gap:* 1 spherical centroid per multi-question domain leaks syntax-identical entity swaps (`0.7188` AUROC at 32B vs. `1.0000` for per-fact vector lookup on the exact same L20 vectors). |
+| **Single-Pool Myelinated Orbitals & In-Place Demyelination** | **Solved** | Replaced v1 `branches` + `sub_cores` + weight copying with 1 unified pool; verified with organic myelination + sibling rescue on both 1B and 32B (`85.0%` 5-domain retention vs. `20.0%` Seq-LoRA / `25.0%` O-LoRA at 32B). |
+| **Zero-Regex Epistemic Hygiene (`TwoSignalCytokineGate`)** | **Solved** | `3/3` junk rejected, 1-shot contradiction blocked, paraphrased 3-shot shift adopted on 1B & 32B. *Optimization note:* dense `(d, d)` `W_8_24` takes `100 MB` at `d = 5120` (can be low-rank factored `~3×` smaller). |
+| **Context-Bound Semantic Engram (`SimHashEngramMemory`)** | **Solved** | Per-orbital 4D SimHash tables hold `0.000000` general-OOD leak across `10→1,000` domains (vs. `100%` false boost on v1 global bigram Bloom). |
+| **Spectral Sleep Consolidation (`ZoneRefiningConsolidator`)** | **Mostly Solved** | Cuts unit-norm orthogonal-subspace poison from `100%` (`HuberIRLS`/`KNN`) to `13.9–33.3%` while purifying clean Gemma-3 buffers; verified on decision+answer tokens in v2. |
+| **Low-VRAM Local Plasticity (`DendriticPlasticBlock`)** | **Standalone Only** | Verified `43.4×` memory reduction standalone, but **not yet wired** into `valenceshell_v2.py` (which still uses standard backprop through upper frozen layers). |
+| **Continuous Vector-Space Whitening & Sub-Prototype Geometry** | **Still v1 PoC** | Currently still uses ~40-sentence flat global vector whitening (`All-but-the-Top`) + 1 centroid/orbital; needs multi-prototype / local vector-space whitening or native co-trained routing coordinates (not word-based). |
+| **Autonomous RLVR / Verifiable Sandbox Apprenticeship (Axes 6–7)** | **Still v1 PoC** | Untouched since v1's 4-action `Mini-VendingBench`; real manual + isolated coding/math sandbox RLVR & context distillation is not yet built. |
+| **Mid-Generation Dynamic Re-Routing (Lifting `T=1` Lock)** | **Untouched** | Routing still locks on the initial prompt vector; long CoT and multi-turn agent trajectories cannot switch orbitals mid-rollout yet. |
+| **Adaptive Latent Resonance (Latent Thinking + Myelinated Halting)** | **Phase 3 Target** | Requires co-trained recurrent-depth core (*Prelude → Recurrent Core $R \in [1, 8]$ → Coda*) in Native ValenceShell. |
+
+---
+
 ## Phase 1 — ValenceShell v1 Publication (`main` — Complete)
 
 - Frozen-hook 8-axis continual-learning proof-of-concept, 7-component leave-one-out ablation, cross-family verification (`Gemma-3-1B`, `Qwen2.5-3B`, `Gemma-4-E4B`), and `B=256` GPU latency scaling.
