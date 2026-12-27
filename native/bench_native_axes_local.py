@@ -80,7 +80,9 @@ def main() -> None:
         xs = torch.stack([b[0] for b in batch], dim=0)
         labels = xs.clone()
         opt.zero_grad(set_to_none=True)
-        tot, lm, iso, rvec = model.forward_xla_pretrain(xs, labels, recurrence_steps=4, iso_weight=0.02, mid_sup_weight=0.15)
+        tot, lm, iso, rvec = model.forward_xla_pretrain(
+            xs, labels, recurrence_steps=4, iso_weight=0.02, r1_sup_weight=0.25, mid_sup_weight=0.15
+        )
         tot.backward()
         torch.nn.utils.clip_grad_norm_(model.proton_parameters(), 1.0)
         opt.step()
@@ -161,8 +163,8 @@ def main() -> None:
         rlvr_tasks,
         max_new_tokens=1,
         r_explore=3,
-        n_rollouts=24,
-        temperature=1.4,
+        n_rollouts=32,
+        temperature=2.2,
         train_steps=80,
         lr=1.5e-2,
         distill_to_r1=True,
@@ -180,6 +182,20 @@ def main() -> None:
     print(f"  RLVR Sandbox: pre={pre_hits}/4 -> solved_in_explore={rlvr_res['solved_tasks']}/4 -> post_greedy_R1={post_hits}/4 (steps={post_steps})")
     assert rlvr_res["solved_tasks"] >= 3 and post_hits >= rlvr_res["solved_tasks"]
     assert solved_steps and all(s == 1 for s in solved_steps), f"Expected all solved RLVR tasks to halt at R=1, got {solved_steps}"
+
+    # 6. Zero-Global-Backprop Local Dendritic Plasticity (`learn_domain_dendritic`)
+    print("\n=== 6. Zero-Global-Backprop Local Dendritic Plasticity ===")
+    dend_tr = [
+        (encode(["<BOS>", "DC", f"E{12 + k}", "|", "S", f"N{k % 6}", "H", "K1", "=", f"N{(k + 3) % 6}"]), 9)
+        for k in range(4)
+    ]
+    d_res = model.learn_domain_dendritic(dend_tr, steps=70, lr=2e-2)
+    dend_hits = 0
+    for ids, pl in dend_tr:
+        g_ids, tr = model.generate_dynamic(ids[:pl], max_new_tokens=1, recurrence_steps=3, adaptive_halt=True, temperature=0.0)
+        dend_hits += int(int(g_ids[-1].item()) == int(ids[pl].item()))
+    print(f"  Dendritic (zero-backprop): {d_res} | greedy_R1_acc={dend_hits}/4")
+    assert d_res["zero_global_backprop"] is True and d_res["loss"] < 0.25 and dend_hits == 4
 
     print(f"\n=== ALL_6_NATIVE_AXES_LOCAL_CHECKS_PASSED! ({time.perf_counter()-t0:.1f}s) ===")
 

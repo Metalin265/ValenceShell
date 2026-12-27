@@ -602,6 +602,8 @@ class ThymicImmuneGate(nn.Module):
     def _apply(self, fn):
         # Lossless device-only movement: never quantize fp32 statistical buffers/anchors under .half()/.bfloat16()!
         cur_dev = self.damp_mu.device
+        if cur_dev.type == "meta":
+            return super()._apply(fn)
         probe = fn(torch.zeros(1, device=cur_dev, dtype=torch.float32))
         target_dev = probe.device
         if target_dev == cur_dev:
