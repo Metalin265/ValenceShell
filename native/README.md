@@ -70,8 +70,23 @@ Before launching on Colab TPU `v6e-1`, all 6 native axes (static-shape `forward_
 - **Native Hygiene & Sleep:** Junk repetition rejected (`danger = 141.83`), clean self accepted (`danger = 0.04`), `sleep_consolidate_native` achieved `r1_ce_loss = 0.1117`, `post_myelin = 1.0`, `ZoneRefining num_rank = 11`.
 - **Verifiable RLVR Sandbox (Zero Gold Labels):** `pre = 0/4 -> explored_verified = 3/4 -> post_greedy_R1 = 3/4` (all solved tasks halted at `R = 1`; the unsolved task remained in System-2 `R = 3`).
 
-### Run From-Scratch TPU `v6e-1` Pretraining & 6-Axis Proof
-Open [`colab_tpu_v6e_native_valenceshell.ipynb`](colab_tpu_v6e_native_valenceshell.ipynb) in Google Colab (**Runtime → Change runtime type → `v6e-1` TPU**):
-- **Stage 1 (XLA `bf16`):** Trains `preset_50m()` (`53.9M` total, `8L -> 36L` effective depth) from scratch on `75%` FineWeb-Edu + `25%` zero-CoT multi-step reasoning (`R_train = 4` static XLA graph + intermediate `R = 2` supervision + co-trained isotropy loss), with automatic Google Drive checkpointing & resume.
-- **Stage 2 (Real-English 6-Axis Evaluation):** Evaluates held-out FineWeb-Edu PPL (`R = 1..6`), zero-CoT multi-step reasoning, co-trained isotropy & 16 real-English template-matched entity swaps, 4 continual enterprise domains with zero FineWeb PPL drift, mid-generation dynamic re-routing, zero-regex Cytokine hygiene + Zone-Refining + `R=4 -> R=1` sleep distillation, and verifiable Python RLVR sandbox apprenticeship.
+### Verified From-Scratch A100-80GB `53.9M` Real-English Results (`results_native_50m_a100.json`)
+
+Trained from scratch via [`colab_tpu_v6e_native_valenceshell.ipynb`](colab_tpu_v6e_native_valenceshell.ipynb) on **NVIDIA A100-80GB** (`6,000` steps × `16,384` tok/step = **`98.3M` tokens**, `37,847 tok/s`, `80% FineWeb-Edu + 20% zero-CoT reasoning`, `0.0%` train-test contamination):
+
+| Axis / Metric | Measured Result (`results_native_50m_a100.json`) |
+| :--- | :--- |
+| **Axis 1 — Real-English Held-Out FineWeb-Edu PPL (`R=1 -> R=2 -> R=4 -> R=6`)** | `61.47 -> 59.92 -> 59.99 -> 60.00` (**`-1.55` PPL drop** from 1 extra latent cycle; `Ptr8`/`Mod13` stayed at chance `15% / 3.3%` at `98.3M` tokens) |
+| **Axis 2 — Co-Trained Isotropy (`pre -> post route_proj`)** | `0.4685 ->` **`0.0164`** (near-exact spherical isotropy on held-out FineWeb-Edu) |
+| **Axis 2 — Real-English Template-Matched Entity Swaps (`16` probes)** | **`AUROC = 1.0000`**, **`16/16 (100.0%)` blocked** (up from `0.7188` / `18.8%` on 32B hook-based v2) |
+| **Axis 3 — 4 Continual Real-English Domains vs. Fair Baselines** | **Native: `100.0%` retention, `+0.0000` FineWeb PPL drift (`59.99`, `100.0%` exact $\alpha_0=1.0$)** vs. `Seq-FT (lr=5e-5)`: `68.8%` (`+19.42` PPL drift) and `Seq-LoRA (r48)`: `25.0%` (`+38.27` PPL drift) |
+| **Axis 3 — Zero-Autograd Local Reflex (5th Domain, `@torch.no_grad()`)** | `loss = 0.0006`, **`100.0%` acc at `avg R = 1.0` (`post_myelin = 1.0`)**, Domain 1 untouched (`100.0%`) |
+| **Axis 4 — Fixed-Window Dynamic Re-Routing (`FIXED_WIN=16`, Zero Boundary Leak)** | `T=1`-Locked: `0.0%` vs. **Dynamic (`every=0` and `every=4`): `50.0%`** (hysteresis prevented mid-answer derouting) |
+| **Axis 5 — Compact `0.14 MB` `TwoSignalCytokineGate` + Sleep (`ZoneRefining` + `R4->R1`)** | Clean TPR **`4/4 (100%)`**, Junk `2/3`, 1-shot lie blocked (`True`), 4-shot paradigm shift **adopted (`cyto 0.400 -> 0.634 -> 0.762`)**; `ZoneRefining` compressed rank `48 -> 27` (`ce 0.0348 -> 0.0479`, `rolled_back = False`); **`Aerospace` post-sleep `100.0%` at `avg R = 1.0` (`myelin_reflex_R1`, `4.0×` less Core compute)** |
+| **Axis 6 — Verifiable RLVR (`TelemetryCode-7`, `16` Train + `12` Unseen)** | Skill-mode routing sent **`10/12 (83.3%)`** unseen tasks into RLVR Orbital 5; `4/4` explored tasks mastered & distilled (`r1_ce = 0.011`, `post_myelin = 1.0`), final post-all FineWeb PPL **`59.99` (`+0.0000` drift, `100.0%` exact $\alpha_0=1.0$)**; unseen accuracy `0/12` because base `54M` Proton hadn't grokked `Mod13` yet (`3.3%`) |
+
+#### Honest Diagnostic Takeaways Before Scaling to `1.5B–3B` Upcycling
+1. **Paraphrase Routing Tightness (`0.0%` routed on `PARAPHRASE_EVAL` vs. `100.0%` swap block):** Including same-orbital sibling questions in `r_sep` shrank per-question `r_cut` to `~0.26` (`cos >= 0.966`) on the ultra-isotropic `0.0164` space, rejecting natural paraphrases (`r ~ 0.35–0.45`) and slightly noisy `FIXED_WIN=16` windows (`1/5` alignment / `50%` switch). Restricting `r_sep` strictly to **inter-orbital** prototypes fixes both paraphrases and fixed-window switching cleanly while keeping entity swaps blocked.
+2. **Base Arithmetic Grokking Limit at `98.3M` Tokens:** While real-English `FineWeb-Edu` already gained `-1.55` PPL from `R=1 -> R=2`, `54M` on `98.3M` tokens did not yet grok `8`-node pointer chasing (`15%`) or `Mod13` (`3.3%`) under whole-sequence CE — directly explaining why compositional `TelemetryCode-7` RLVR routed unseen queries (`10/12`) but could not compose an unlearned arithmetic substrate. **Recurrent Upcycling of a fluent `1.5B–3B` backbone (`Qwen2.5-1.5B` / `Qwen2.5-3B`)** provides fluent English, math, and Python from Step 0.
+
 
