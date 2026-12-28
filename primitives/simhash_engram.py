@@ -189,6 +189,19 @@ class SimHashEngramMemory(nn.Module):
             self.tables.data[branch_idx].zero_()
 
     @torch.no_grad()
+    def clear_slots(self, q_white: torch.Tensor, branch_idx: int) -> None:
+        """Clear specific SimHash buckets for revised/contradicted prompts in `branch_idx` (FM-04)."""
+        if not (0 <= branch_idx < self.max_branches):
+            return
+        idx = self.hash_vectors(q_white).reshape(-1, self.num_heads)
+        for h in range(self.num_heads):
+            slots = idx[:, h].unique()
+            non_neutral = slots[~self.neutral_mask[h, slots]]
+            if non_neutral.numel() > 0:
+                self.branch_seen[branch_idx, h, non_neutral] = False
+                self.tables.data[branch_idx, h, non_neutral].zero_()
+
+    @torch.no_grad()
     def merge_branch(self, keep_idx: int, drop_idx: int) -> None:
         """Merge `drop_idx`'s seen buckets and table entries into `keep_idx`, then wipe `drop_idx`."""
         if (
@@ -289,16 +302,20 @@ class SimHashEngramMemory(nn.Module):
             b = int(b_t.item())
             sum_v = torch.zeros(n, self.d_val, device=self.tables.device, dtype=torch.float32)
             valid_count = torch.zeros(n, 1, device=self.tables.device, dtype=torch.float32)
+            non_neutral_count = torch.zeros(n, 1, device=self.tables.device, dtype=torch.float32)
             for h in range(self.num_heads):
                 h_idx = flat_idx[:, h]
                 v_bh = self.tables[b, h, h_idx].float()  # (N, d_val)
-                valid_h = (~self.neutral_mask[h, h_idx]).float().unsqueeze(-1)  # (N, 1)
+                nn_h = (~self.neutral_mask[h, h_idx]).float().unsqueeze(-1)  # (N, 1)
+                non_neutral_count = non_neutral_count + nn_h
+                valid_h = nn_h
                 if use_seen_gate:
                     valid_h = valid_h * self.branch_seen[b, h, h_idx].float().unsqueeze(-1)
                 sum_v = sum_v + v_bh * valid_h
                 valid_count = valid_count + valid_h
             if use_seen_gate:
-                emb_b = sum_v / float(self.num_heads)
+                # Normalize by non-neutral heads (matches training scale while preventing 1-3 sibling collisions from blowing up!)
+                emb_b = sum_v / non_neutral_count.clamp(min=1.0)
                 if min_head_matches > 0:
                     emb_b = emb_b * (valid_count >= float(min_head_matches)).float()
             else:

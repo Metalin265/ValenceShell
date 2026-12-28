@@ -53,6 +53,7 @@ class NativeValenceConfig:
     n_heads: int = 4
     n_kv_heads: int = 4
     d_ff: int = 768
+    core_d_ff: Optional[int] = None
     n_prelude: int = 2
     n_core: int = 2
     n_coda: int = 2
@@ -249,12 +250,12 @@ class SwiGLUMLP(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, cfg: NativeValenceConfig):
+    def __init__(self, cfg: NativeValenceConfig, d_ff_override: Optional[int] = None):
         super().__init__()
         self.norm1 = RMSNorm(cfg.d_model)
         self.attn = CausalGQAAttention(cfg.d_model, cfg.n_heads, cfg.n_kv_heads)
         self.norm2 = RMSNorm(cfg.d_model)
-        self.mlp = SwiGLUMLP(cfg.d_model, cfg.d_ff)
+        self.mlp = SwiGLUMLP(cfg.d_model, int(d_ff_override) if d_ff_override is not None else cfg.d_ff)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         x = x + self.attn(self.norm1(x), cos, sin)
@@ -322,7 +323,8 @@ class NativeValenceShell(nn.Module):
         self.step_embed = nn.Embedding(cfg.max_recurrence, cfg.d_model)
         nn.init.normal_(self.step_embed.weight, std=0.02)
 
-        self.core = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_core)])
+        core_dff = int(cfg.core_d_ff) if cfg.core_d_ff is not None else cfg.d_ff
+        self.core = nn.ModuleList([TransformerBlock(cfg, d_ff_override=core_dff) for _ in range(cfg.n_core)])
         self.coda = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_coda)])
         self.final_norm = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
@@ -394,6 +396,11 @@ class NativeValenceShell(nn.Module):
         self.register_buffer("active_mask", torch.zeros(cfg.max_branches, dtype=torch.bool))
         self.register_buffer("orbital_myelin", torch.zeros(cfg.max_branches))
         self.register_buffer("orbital_utility", torch.zeros(cfg.max_branches))
+        self.register_buffer("orbital_reflex_valid", torch.zeros(cfg.max_branches, dtype=torch.bool))
+        self.register_buffer("orbital_reflex_only", torch.zeros(cfg.max_branches, dtype=torch.bool))
+        self.register_buffer("orbital_last_used", torch.zeros(cfg.max_branches, dtype=torch.long))
+        self.register_buffer("_usage_clock", torch.tensor(0, dtype=torch.long))
+        self.register_buffer("generation", torch.tensor(0, dtype=torch.long))
         self.register_buffer("proton_frozen", torch.tensor(False, dtype=torch.bool))
 
         # Multi-prototype sub-keys per orbital (persisted via get_extra_state / set_extra_state & _apply)
@@ -406,7 +413,10 @@ class NativeValenceShell(nn.Module):
         self.register_buffer("vacuum_basis", torch.zeros(cfg.d_model, n_vac_pcs))
         self.register_buffer("vacuum_salience_thresh", torch.tensor(0.0))
         self.register_buffer("vacuum_calibrated", torch.tensor(False, dtype=torch.bool))
+        self.register_buffer("immune_stage_means", torch.zeros(5, cfg.d_route))
+        self.register_buffer("immune_centered", torch.tensor(False, dtype=torch.bool))
         self.episodic_buffer: List[Tuple[torch.Tensor, int, int]] = []  # (input_ids_1d, prompt_len, orbital_id)
+        self.promoted_coreset: List[Tuple[torch.Tensor, int]] = []       # Compact prior-gen anchor episodes (FM-16)
 
         self._init_proton_weights()
         self.register_load_state_dict_post_hook(self._post_load_retie_weights)
@@ -442,6 +452,7 @@ class NativeValenceShell(nn.Module):
             },
             "vacuum_vecs": self._vacuum_vecs.detach().cpu() if self._vacuum_vecs is not None else None,
             "episodic_buffer": [(ids.detach().cpu(), int(pl), int(oid)) for ids, pl, oid in self.episodic_buffer],
+            "promoted_coreset": [(ids.detach().cpu(), int(pl)) for ids, pl in self.promoted_coreset],
         }
 
     def set_extra_state(self, state: Dict[str, Any]) -> None:
@@ -459,6 +470,7 @@ class NativeValenceShell(nn.Module):
         vv = state.get("vacuum_vecs")
         self._vacuum_vecs = vv.to(device=dev, dtype=torch.float32) if isinstance(vv, torch.Tensor) else None
         self.episodic_buffer = [(ids.detach().cpu(), int(pl), int(oid)) for ids, pl, oid in state.get("episodic_buffer", [])]
+        self.promoted_coreset = [(ids.detach().cpu(), int(pl)) for ids, pl in state.get("promoted_coreset", [])]
 
     def _rebuild_rope_cache(self, max_len: int, device: torch.device) -> None:
         head_dim = self.cfg.d_model // self.cfg.n_heads
@@ -732,10 +744,12 @@ class NativeValenceShell(nn.Module):
         layer_means: Dict[int, torch.Tensor] = {}
         layer_lasts: Dict[int, torch.Tensor] = {}
         w_rp = self.route_proj.weight.dtype
+        use_center = bool(self.immune_centered.item())
         for idx, st in enumerate(stages):
             proj = self.route_proj(st[0].to(w_rp)).float()  # (T, d_route)
-            layer_means[idx] = proj.mean(dim=0)
-            layer_lasts[idx] = proj[-1]
+            mu_s = self.immune_stage_means[idx].to(x.device).float() if use_center else 0.0
+            layer_means[idx] = proj.mean(dim=0) - mu_s
+            layer_lasts[idx] = proj[-1] - mu_s
 
         # 6-float token-level predictive dynamics: [mean_nll, std_nll, max_nll, mean_ent, std_ent, adj_repeat]
         if seq_len >= 2:
@@ -744,19 +758,32 @@ class NativeValenceShell(nn.Module):
             nlls = F.cross_entropy(sh_l, sh_y, reduction="none")
             probs = F.softmax(sh_l, dim=-1)
             ents = -(probs * torch.log(probs.clamp(min=1e-9))).sum(dim=-1)
-            # Periodic autocorrelation over lags with overlap >= max(4, T//4) catches ANY period (k=1..T*3/4)
+            ent_mean = float(ents.mean().item())
+            ent_std = float(ents.std(unbiased=False).item())
+            # FM-11: Information-theoretic periodic bigram redundancy weighted by lexical diversity & suffix entropy flatness.
+            # Measuring flatness on the second half `ents[L//2:]` ensures repeating spam (whose period 1 has high entropy
+            # but repeated periods collapse flat) keeps flatness ~0.85-0.95 while JSON/CSV payload values stay high-variance!
             max_lag = max(2, seq_len - max(4, seq_len // 4) + 1) if seq_len >= 8 else seq_len
-            adj_rep = max(
-                float((x[0, k:] == x[0, :-k]).float().mean().item())
-                for k in range(1, max_lag)
-            )
+            if seq_len >= 4:
+                raw_rep = max(
+                    float(((x[0, k:-1] == x[0, : -k - 1]) & (x[0, k + 1 :] == x[0, 1:-k])).float().mean().item())
+                    for k in range(1, max(2, max_lag - 1))
+                )
+            else:
+                raw_rep = float((x[0, 1:] == x[0, :-1]).float().mean().item())
+            uniq_ratio = float(x[0].unique().numel()) / float(seq_len)
+            suf_ents = ents[ents.numel() // 2 :] if ents.numel() >= 4 else ents
+            suf_mean = float(suf_ents.mean().item())
+            suf_std = float(suf_ents.std(unbiased=False).item())
+            flatness = 1.0 - min(0.75, suf_std / max(suf_mean, 0.50))
+            adj_rep = max(0.0, raw_rep * (1.0 - uniq_ratio) * flatness - 0.36)
             pred_stats = torch.tensor(
                 [
                     float(nlls.mean().item()),
                     float(nlls.std(unbiased=False).item()),
                     float(nlls.max().item()),
-                    float(ents.mean().item()),
-                    float(ents.std(unbiased=False).item()),
+                    ent_mean,
+                    ent_std,
                     adj_rep,
                 ],
                 device=x.device,
@@ -832,9 +859,22 @@ class NativeValenceShell(nn.Module):
             vac_r = [self._compute_route_vec(ei, emb_raw=eri)[0] for ei, eri in seq_pairs]
             self._vacuum_vecs = torch.stack(vac_r, dim=0)
             self.engram.calibrate_neutral(self._vacuum_vecs)
-            # Calibrate compact native d_route TwoSignalCytokineGate strictly on unlabeled Self!
+            # Calibrate neutral stage means (cancels shared WH-question DC bias, FM-12!) + TwoSignalCytokineGate
             if len(flat_ids) >= 8:
-                imm_recs = [self._extract_immune_record(ids_i) for ids_i in flat_ids[:128]]
+                self.immune_centered.fill_(False)
+                raw_recs = [self._extract_immune_record(ids_i) for ids_i in flat_ids[:128]]
+                for st_idx in range(5):
+                    st_mu = torch.stack([r["layer_means"][st_idx] for r in raw_recs], dim=0).mean(dim=0)
+                    self.immune_stage_means[st_idx].copy_(st_mu.to(self.immune_stage_means.dtype))
+                self.immune_centered.fill_(True)
+                imm_recs = [
+                    {
+                        "layer_means": {i: r["layer_means"][i] - self.immune_stage_means[i].to(r["layer_means"][i].device).float() for i in range(5)},
+                        "layer_lasts": {i: r["layer_lasts"][i] - self.immune_stage_means[i].to(r["layer_lasts"][i].device).float() for i in range(5)},
+                        "pred_stats": r["pred_stats"],
+                    }
+                    for r in raw_recs
+                ]
                 self.immune_gate.calibrate(imm_recs)
         if was_train:
             self.train()
@@ -987,6 +1027,7 @@ class NativeValenceShell(nn.Module):
         alpha: Optional[torch.Tensor] = None,
         use_reflex: bool = False,
         last_token_only: bool = False,
+        filter_valid_reflex: bool = True,
     ) -> torch.Tensor:
         h = s
         for blk in self.coda:
@@ -996,7 +1037,8 @@ class NativeValenceShell(nn.Module):
         if use_reflex and alpha is not None and float(alpha.abs().max().item()) > 0.0:
             hf = h.float()
             ref_delta = torch.zeros_like(hf)
-            sel = torch.where((alpha > 0.0).any(dim=0) & self.active_mask)[0]
+            valid_m = (self.active_mask & self.orbital_reflex_valid) if filter_valid_reflex else self.active_mask
+            sel = torch.where((alpha > 0.0).any(dim=0) & valid_m)[0]
             for idx_t in sel:
                 i = int(idx_t.item())
                 ref_delta = ref_delta + alpha[:, i].view(-1, 1, 1) * self.orbitals[i].forward_reflex(hf.to(self.orbitals[i].reflex_down.weight.dtype)).float()
@@ -1072,6 +1114,15 @@ class NativeValenceShell(nn.Module):
             alpha = route["alpha"]
             engram_delta = None
 
+        # Track LRU usage on inference hits (FM-06: prevents Slot-0 assassination thrashing!)
+        if not self.training and route["state"] == "shell_known":
+            with torch.no_grad():
+                self._usage_clock.add_(1)
+                top_hits = alpha.argmax(dim=-1)
+                for h_i in top_hits.unique().tolist():
+                    if float(alpha[:, h_i].max().item()) > 0.15:
+                        self.orbital_last_used[int(h_i)].copy_(self._usage_clock)
+
         # 3. Adaptive Latent Resonance Core
         r_budget = int(recurrence_steps if recurrence_steps is not None else self.cfg.default_train_recurrence)
         r_budget = max(1, min(r_budget, self.cfg.max_recurrence))
@@ -1083,15 +1134,33 @@ class NativeValenceShell(nn.Module):
         halt_reason = "budget"
         deltas_trace: List[float] = []
 
-        # Myelin-Gated System-1 Short-Circuit: mastered myelinated orbital halts at R=1 immediately!
-        myelin_reflex = (
-            adaptive_halt
-            and not self.training
+        # Normalized active-orbital checks (FM-01, FM-03, FM-05):
+        # - Every active orbital (alpha > 0.15) must have valid myelin >= 0.75 (never average unnormalized alpha*myelin!)
+        # - Reflex-only orbitals (dendritic or workspace-reclaimed) execute cleanly at R=1 even if adaptive_halt=False!
+        active_sel_mask = (alpha > 0.15) & self.active_mask.view(1, -1)
+        has_active_orb = bool(active_sel_mask.any().item())
+        all_active_myelin = (
+            has_active_orb
             and route["state"] == "shell_known"
-            and bool((route["weighted_myelin"] >= 0.75).all().item())
+            and bool(
+                (
+                    (~active_sel_mask)
+                    | ((self.orbital_myelin.view(1, -1) >= 0.75) & self.orbital_reflex_valid.view(1, -1))
+                ).all().item()
+            )
         )
-        eff_budget = 1 if myelin_reflex else r_budget
-        if myelin_reflex:
+        all_active_reflex_only = (
+            has_active_orb
+            and route["state"] == "shell_known"
+            and bool(((~active_sel_mask) | self.orbital_reflex_only.view(1, -1)).all().item())
+        )
+        any_active_reflex_valid = bool((active_sel_mask & self.orbital_reflex_valid.view(1, -1)).any().item())
+
+        myelin_reflex = (not self.training) and (
+            all_active_reflex_only or (adaptive_halt and all_active_myelin)
+        )
+        eff_budget = 1 if (all_active_reflex_only and not self.training) else r_budget
+        if all_active_reflex_only and not self.training:
             halt_reason = "myelin_reflex_R1"
 
         prev_probs: Optional[torch.Tensor] = None
@@ -1110,11 +1179,27 @@ class NativeValenceShell(nn.Module):
                     d_rel = float(((s.float() - s_prev.float()).norm(dim=-1) / (s.float().norm(dim=-1) + 1e-6)).mean().item())
                     deltas_trace.append(round(d_rel, 4))
 
+            # High-Entropy System-2 Bailout for Myelinated Reflex (FM-03!):
+            # At r=0, check 1-token reflex entropy; halt at R=1 ONLY if confident, else escalate seamlessly to System-2!
+            if myelin_reflex and not all_active_reflex_only and steps_taken == 1:
+                with torch.no_grad():
+                    ref_probe = self._run_coda(s, cos, sin, alpha=alpha, use_reflex=True, last_token_only=True)[:, -1, :].float()
+                    ref_probs = F.softmax(ref_probe, dim=-1)
+                    ref_ent = -(ref_probs * torch.log(ref_probs.clamp(min=1e-9))).sum(dim=-1)
+                    bailout_tol = max(0.85, 2.5 * float(self.cfg.halt_entropy_tol))
+                    if bool((ref_ent < bailout_tol).all().item()) or eff_budget == 1:
+                        halt_reason = "myelin_reflex_R1"
+                        break
+                    # Uncertain edge case on myelinated orbital -> escalate to System-2 (R=2..r_budget)!
+                    halt_reason = "reflex_escalated_S2"
+                    prev_probs = ref_probs
+                    continue
+
             # System-2 Predictive Fixed-Point Convergence Halting
             # Uses last_token_only=True so lm_head projects ONLY 1 position instead of all seq_len tokens!
             # Always checks two consecutive steps (prev_probs is not None) so multi-hop step-aligned
             # queries never prematurely exit at R=1 when hop-1 is locally confident!
-            if adaptive_halt and not self.training and not myelin_reflex and steps_taken < eff_budget:
+            if adaptive_halt and not self.training and not all_active_reflex_only and steps_taken < eff_budget:
                 with torch.no_grad():
                     probe_logits = self._run_coda(s, cos, sin, last_token_only=True)[:, -1, :].float()
                     probs = F.softmax(probe_logits, dim=-1)
@@ -1127,13 +1212,14 @@ class NativeValenceShell(nn.Module):
                     prev_probs = probs
 
         assert s is not None
-        # Because reflex_up.weight is zero-initialized, undistilled orbitals output exact 0.0 at R=1,
-        # while distilled/dendritic orbitals execute cleanly at R=1 regardless of adaptive_halt flag!
+        # Strict FM-01 gating: use_reflex fires ONLY if orbital_reflex_valid is True (zero zombie reflex!)
         if use_reflex_override is not None:
             use_reflex = bool(use_reflex_override)
+            filter_vr = False
         else:
-            use_reflex = (steps_taken == 1) and (float(alpha.abs().max().item()) > 0.0)
-        logits = self._run_coda(s, cos, sin, alpha=alpha, use_reflex=use_reflex)
+            use_reflex = (steps_taken == 1) and any_active_reflex_valid and (float(alpha.abs().max().item()) > 0.0)
+            filter_vr = True
+        logits = self._run_coda(s, cos, sin, alpha=alpha, use_reflex=use_reflex, filter_valid_reflex=filter_vr)
 
         if return_telemetry:
             return logits, {
@@ -1445,13 +1531,27 @@ class NativeValenceShell(nn.Module):
     ) -> int:
         free = torch.where(~self.active_mask)[0]
         if len(free) == 0:
-            idx = int(self.orbital_utility.argmin().item())
+            # FM-06: Evict by lowest (utility, last_used) LRU rather than deterministic Slot-0 thrashing!
+            best_idx = 0
+            best_key = (float("inf"), 10**18)
+            for cand in range(self.cfg.max_branches):
+                key = (float(self.orbital_utility[cand].item()), int(self.orbital_last_used[cand].item()))
+                if key < best_key:
+                    best_key = key
+                    best_idx = cand
+            idx = best_idx
+            # Purge dead evicted orbital's episodes so sleep never mixes dead domains into new Orbital idx!
+            self.episodic_buffer = [ep for ep in self.episodic_buffer if ep[2] != idx]
         else:
             idx = int(free[0].item())
         self.active_mask[idx] = True
         self.orbitals[idx].reset_zero_init()
         self.orbital_myelin[idx] = 0.0
         self.orbital_utility[idx] = 0.0
+        self.orbital_reflex_valid[idx] = False
+        self.orbital_reflex_only[idx] = False
+        self._usage_clock.add_(1)
+        self.orbital_last_used[idx].copy_(self._usage_clock)
         self.engram.clear_branch(idx)
         self._orbital_subprotos[idx] = []
         self._orbital_samples[idx] = []
@@ -1465,21 +1565,85 @@ class NativeValenceShell(nn.Module):
         return idx
 
     def _record_episodes_dedup(self, sequences: Sequence[Tuple[torch.Tensor, int]], orb_id: int, max_per_orbital: int = 64) -> None:
-        existing_keys = {
-            (tuple(ids.tolist()), int(pl), int(bid))
-            for ids, pl, bid in self.episodic_buffer
-            if bid == orb_id
-        }
+        # FM-02: Key strictly by prompt prefix (ids[:p_len], orb_id) so revised answers REPLACE stale ones in-place!
+        prompt_to_idx: Dict[Tuple[Tuple[int, ...], int], int] = {}
+        for idx_e, (ids_e, pl_e, bid_e) in enumerate(self.episodic_buffer):
+            if bid_e == orb_id:
+                prompt_to_idx[(tuple(ids_e[:pl_e].tolist()), int(bid_e))] = idx_e
         for ids, p_len in sequences:
             c_ids = ids.detach().cpu()
-            key = (tuple(c_ids.tolist()), int(p_len), int(orb_id))
-            if key not in existing_keys:
+            pkey = (tuple(c_ids[:p_len].tolist()), int(orb_id))
+            if pkey in prompt_to_idx:
+                self.episodic_buffer[prompt_to_idx[pkey]] = (c_ids, int(p_len), int(orb_id))
+            else:
+                prompt_to_idx[pkey] = len(self.episodic_buffer)
                 self.episodic_buffer.append((c_ids, int(p_len), int(orb_id)))
-                existing_keys.add(key)
         orb_indices = [idx for idx, (_, _, bid) in enumerate(self.episodic_buffer) if bid == orb_id]
         if len(orb_indices) > max_per_orbital:
             drop_set = set(orb_indices[:-max_per_orbital])
             self.episodic_buffer = [ep for idx, ep in enumerate(self.episodic_buffer) if idx not in drop_set]
+
+    # --------------------------------------------------------------------------
+    # Step 3B — Reversible Demyelination & Wrong-Habit Erasure (FM-01, FM-02, FM-04)
+    # --------------------------------------------------------------------------
+    @torch.no_grad()
+    def demyelinate_orbital(
+        self,
+        orbital_idx: int,
+        evict_prompt_ids: Optional[Sequence[torch.Tensor]] = None,
+    ) -> Dict[str, Any]:
+        """Erase wrong/outdated System-1 reflex habit & restore full System-2 plasticity on `orbital_idx`.
+
+        - Zeroes `orbitals[orbital_idx].reflex_up` (and re-inits `reflex_down`) so stale R=1 habits vanish.
+        - Clears `orbital_myelin`, `orbital_reflex_valid`, and `orbital_reflex_only`.
+        - Clears targeted SimHash Engram slots (or entire branch if `evict_prompt_ids` is None).
+        - Evicts contradicted episodes from `episodic_buffer` so future sleep never re-distills old habits.
+        """
+        if not (0 <= orbital_idx < self.cfg.max_branches) or not bool(self.active_mask[orbital_idx].item()):
+            return {"orbital": orbital_idx, "demyelinated": False, "reason": "inactive"}
+        orb = self.orbitals[orbital_idx]
+        nn.init.kaiming_uniform_(orb.reflex_down.weight, a=math.sqrt(5))
+        nn.init.zeros_(orb.reflex_down.bias)
+        nn.init.zeros_(orb.reflex_up.weight)
+        # Re-wake Core down.weight if previously zeroed by reclaim_workspace=True (prevents dead 0-grad saddle point!)
+        if float(orb.down.weight.abs().max().item()) <= 1e-12:
+            nn.init.normal_(orb.down.weight, std=1.0 / math.sqrt(self.cfg.d_model))
+            nn.init.zeros_(orb.down.bias)
+        self.orbital_myelin[orbital_idx] = 0.0
+        self.orbital_reflex_valid[orbital_idx] = False
+        self.orbital_reflex_only[orbital_idx] = False
+
+        evicted_eps = 0
+        if evict_prompt_ids is None:
+            self.engram.clear_branch(orbital_idx)
+            before_n = len(self.episodic_buffer)
+            self.episodic_buffer = [ep for ep in self.episodic_buffer if ep[2] != orbital_idx]
+            evicted_eps = before_n - len(self.episodic_buffer)
+        else:
+            dev = self.embed_tokens.weight.device
+            evict_prefixes = set()
+            rvs_ev = []
+            for p_ids in evict_prompt_ids:
+                p_1d = p_ids.detach().cpu().reshape(-1)
+                evict_prefixes.add(tuple(p_1d.tolist()))
+                rv, _, _ = self._extract_prompt_route_and_tokens(p_1d.to(dev), prompt_end=int(p_1d.numel()))
+                rvs_ev.append(rv)
+            if rvs_ev:
+                self.engram.clear_slots(torch.stack(rvs_ev, dim=0), branch_idx=orbital_idx)
+            new_buf = []
+            for ids_e, pl_e, bid_e in self.episodic_buffer:
+                if bid_e == orbital_idx and tuple(ids_e[:pl_e].tolist()) in evict_prefixes:
+                    evicted_eps += 1
+                    continue
+                new_buf.append((ids_e, pl_e, bid_e))
+            self.episodic_buffer = new_buf
+
+        return {
+            "orbital": orbital_idx,
+            "demyelinated": True,
+            "evicted_episodes": evicted_eps,
+            "post_myelin": 0.0,
+        }
 
     # --------------------------------------------------------------------------
     # Continual Domain Learning on Frozen Native Proton
@@ -1536,7 +1700,24 @@ class NativeValenceShell(nn.Module):
                 orb_id = int(r_chk["alpha"].mean(dim=0).argmax().item())
                 self._add_multi_prototypes(orb_id, route_vecs, skill_mode=skill_mode, strict_subprotos=strict_subprotos, resonant_proto=res_proto)
 
-        # 3. Train strictly this orbital's down/up + Engram tables (zero WD on engram.tables; frozen engram_to_model!)
+        # 3. Clear any stale System-1 reflex before Core update (FM-01 & FM-05!)
+        # If upgrading a previously reflex-only orbital, replay its stored episodes into Core so nothing is lost.
+        train_seqs = list(valid_seqs)
+        if bool(self.orbital_reflex_only[orb_id].item()):
+            new_prefixes = {tuple(ids[:pl].detach().cpu().tolist()) for ids, pl in valid_seqs}
+            for ids_e, pl_e, bid_e in self.episodic_buffer:
+                if bid_e == orb_id and tuple(ids_e[:pl_e].tolist()) not in new_prefixes:
+                    train_seqs.append((ids_e, pl_e))
+        with torch.no_grad():
+            nn.init.zeros_(self.orbitals[orb_id].reflex_up.weight)
+            # Re-wake Core down.weight if previously zeroed by reclaim_workspace=True (prevents dead 0-grad saddle point!)
+            if float(self.orbitals[orb_id].down.weight.abs().max().item()) <= 1e-12:
+                nn.init.normal_(self.orbitals[orb_id].down.weight, std=1.0 / math.sqrt(self.cfg.d_model))
+                nn.init.zeros_(self.orbitals[orb_id].down.bias)
+            self.orbital_reflex_valid[orb_id] = False
+            self.orbital_reflex_only[orb_id] = False
+
+        # Train strictly this orbital's down/up + Engram tables (zero WD on engram.tables; frozen engram_to_model!)
         for i in range(self.cfg.max_branches):
             for p in self.orbitals[i].parameters():
                 p.requires_grad_(False)
@@ -1557,7 +1738,7 @@ class NativeValenceShell(nn.Module):
         self.train()
         last_loss = 0.0
         for st in range(steps):
-            mb = [valid_seqs[i % len(valid_seqs)] for i in range(st * batch_size, st * batch_size + min(batch_size, len(valid_seqs)))]
+            mb = [train_seqs[i % len(train_seqs)] for i in range(st * batch_size, st * batch_size + min(batch_size, len(train_seqs)))]
             if st > 0:
                 rng.shuffle(mb)
             opt.zero_grad(set_to_none=True)
@@ -1599,7 +1780,7 @@ class NativeValenceShell(nn.Module):
         return {"orbital": orb_id, "loss": round(last_loss, 4), "subprotos": len(self._orbital_subprotos[orb_id])}
 
     # --------------------------------------------------------------------------
-    # System-2 (R_deep) -> System-1 (R=1) Latent Resonance Sleep Distillation!
+    # System-2 (R_deep) -> System-1 (R=1) Latent Resonance Sleep Distillation + Workspace Reclamation!
     # --------------------------------------------------------------------------
     def sleep_distill_latent(
         self,
@@ -1608,16 +1789,21 @@ class NativeValenceShell(nn.Module):
         steps: int = 60,
         lr: float = 5e-3,
         temperature: float = 1.5,
+        pure_proton_basal: bool = False,
+        reclaim_workspace: bool = False,
+        val_sequences: Optional[Sequence[Tuple[torch.Tensor, int]]] = None,
     ) -> Dict[str, Any]:
         """Fast (~50x cached) distillation of converged R_deep teacher into R=1 myelinated reflex.
 
-        Precomputes frozen R=r_teacher logits and frozen R=1 Coda basal activations ONCE in
-        `torch.no_grad()` (with engram_dropout=0.0), then trains ONLY `reflex_down`/`reflex_up`
-        using exact token-averaged 2D KL + ground-truth CE on answer positions, gated by clean
-        `eval()` mean_ce & max_tok_ce mastery before promoting `orbital_myelin -> 1.0`.
+        - Standard (`pure_proton_basal=False`): distills onto R=1 Coda basal state (preserving Core weights).
+        - Workspace Reclamation (`reclaim_workspace=True`, implies `pure_proton_basal=True`, Step 3B / FM-15):
+          distills directly onto the **pure Frozen Proton R=1 state** (`alpha=0, engram=None`). Strictly
+          gated on BOTH training CE AND held-out `val_sequences` parity (`acc_val_R1 >= acc_val_Rteacher - 0.02`)
+          before zeroing & releasing `orbitals[orbital_idx].down/up` + `engram.clear_branch(orbital_idx)`!
         """
         dev = self.embed_tokens.weight.device
         r_t = int(r_teacher if r_teacher is not None else self.cfg.default_train_recurrence)
+        use_pure_basal = bool(pure_proton_basal or reclaim_workspace)
         orb_eps = [
             (ids.to(dev), p_len)
             for ids, p_len, bid in self.episodic_buffer
@@ -1634,6 +1820,7 @@ class NativeValenceShell(nn.Module):
         with torch.no_grad():
             alpha_one = torch.zeros(1, self.cfg.max_branches, device=dev, dtype=torch.float32)
             alpha_one[0, orbital_idx] = 1.0
+            alpha_zero = torch.zeros_like(alpha_one)
             for ids, p_len in orb_eps:
                 x = ids.unsqueeze(0)
                 t_logits = self.forward(
@@ -1647,34 +1834,43 @@ class NativeValenceShell(nn.Module):
                     use_reflex_override=False,
                     return_telemetry=False,
                 )
-                # Exact R=1 basal Coda output h (matching eval with engram_dropout=0.0 & require_seen_gate=True)
                 cos, sin = self._get_rope(x.size(1), dev, self.embed_tokens.weight.dtype)
                 emb_raw = self.embed_tokens(x)
                 e = emb_raw
                 for blk in self.prelude:
                     e = blk(e, cos, sin)
-                rv = self._compute_route_vec(e, emb_raw=emb_raw, prompt_end=p_len)
-                eng_emb = self.engram.fetch_embedding(
-                    rv, alpha_one, engram_dropout=0.0, training=False, require_seen_gate=True,
-                    min_head_matches=max(2, self.cfg.engram_heads // 4),
-                )
-                eng_delta = self.engram_to_model(eng_emb.to(self.engram_to_model.weight.dtype)).float().unsqueeze(1)
-                # Cache BOTH engram_on AND engram_off basal states so distilled R=1 reflex generalizes to paraphrases!
-                for cur_ed in (eng_delta, None):
-                    s1 = self._run_core_step(e, None, 0, cos, sin, alpha_one, cur_ed)
+                if use_pure_basal:
+                    # Pure Frozen Proton R=1 basal state (zero Core orbital / zero Engram dependency!)
+                    s1 = self._run_core_step(e, None, 0, cos, sin, alpha_zero, None)
                     h1 = s1
                     for blk in self.coda:
                         h1 = blk(h1, cos, sin)
                     cached_h.append(h1[0, p_len - 1 : -1, :].detach().float())
                     cached_y.append(x[0, p_len:].detach())
                     cached_t.append(t_logits[0, p_len - 1 : -1, :].detach().float())
+                else:
+                    rv = self._compute_route_vec(e, emb_raw=emb_raw, prompt_end=p_len)
+                    eng_emb = self.engram.fetch_embedding(
+                        rv, alpha_one, engram_dropout=0.0, training=False, require_seen_gate=True,
+                        min_head_matches=max(2, self.cfg.engram_heads // 4),
+                    )
+                    eng_delta = self.engram_to_model(eng_emb.to(self.engram_to_model.weight.dtype)).float().unsqueeze(1)
+                    # Cache BOTH engram_on AND engram_off basal states so distilled R=1 reflex generalizes to paraphrases!
+                    for cur_ed in (eng_delta, None):
+                        s1 = self._run_core_step(e, None, 0, cos, sin, alpha_one, cur_ed)
+                        h1 = s1
+                        for blk in self.coda:
+                            h1 = blk(h1, cos, sin)
+                        cached_h.append(h1[0, p_len - 1 : -1, :].detach().float())
+                        cached_y.append(x[0, p_len:].detach())
+                        cached_t.append(t_logits[0, p_len - 1 : -1, :].detach().float())
 
         h_all = torch.cat(cached_h, dim=0)  # (N_ans, d)
         y_all = torch.cat(cached_y, dim=0)  # (N_ans,)
         t_all = torch.cat(cached_t, dim=0)  # (N_ans, V)
         p_t_all = F.softmax(t_all / temperature, dim=-1)
 
-        # 2. Distill into R=1 System-1 reflex shortcut ONLY (preserves R_deep weights untouched!)
+        # 2. Distill into R=1 System-1 reflex shortcut ONLY (preserves R_deep weights until reclaim gate passes!)
         for i in range(self.cfg.max_branches):
             for p in self.orbitals[i].parameters():
                 p.requires_grad_(False)
@@ -1694,7 +1890,6 @@ class NativeValenceShell(nn.Module):
             s_logits = self.lm_head(self.final_norm(h_tot)).float()
             ce = F.cross_entropy(s_logits, y_all)
             log_p_s = F.log_softmax(s_logits / temperature, dim=-1)
-            # Exact 2D token-averaged KL (shape (N_ans, V) -> divides by N_ans, NOT 1!)
             kl = F.kl_div(log_p_s, p_t_all, reduction="batchmean") * (temperature ** 2)
             loss = ce + 0.5 * kl
             loss.backward()
@@ -1711,17 +1906,86 @@ class NativeValenceShell(nn.Module):
             eval_mean_ce = float(per_tok_ce.mean().item())
             eval_max_ce = float(per_tok_ce.max().item())
 
-        if eval_mean_ce < 0.25 and eval_max_ce < 0.55:
+        mastered = (eval_mean_ce < 0.25 and eval_max_ce < 0.55)
+        reclaimed = False
+        reclaimed_params = 0
+        val_r1_acc: Optional[float] = None
+        val_rt_acc: Optional[float] = None
+
+        if reclaim_workspace:
+            # FM-15 Hard Gate: REQUIRE non-empty val_sequences and FULL answer-sequence parity BEFORE freeing Core down/up!
+            parity_ok = False
+            if mastered and val_sequences and len(val_sequences) > 0:
+                hits_rt, hits_r1, n_v = 0, 0, 0
+                alpha_zero = torch.zeros(1, self.cfg.max_branches, device=dev, dtype=torch.float32)
+                with torch.no_grad():
+                    for ids_v, pl_v in val_sequences:
+                        if not (1 <= int(pl_v) < int(ids_v.numel()) <= self.cfg.max_seq_len):
+                            continue
+                        xv = ids_v.unsqueeze(0).to(dev)
+                        tgt_seq = xv[0, pl_v:]
+                        lg_rt = self.forward(
+                            xv, recurrence_steps=r_t, adaptive_halt=False, prompt_end=pl_v,
+                            forced_orbital=orbital_idx, use_shell=True, engram_dropout_override=0.0, use_reflex_override=False,
+                        )
+                        preds_rt = lg_rt[0, pl_v - 1 : -1].argmax(dim=-1)
+                        hits_rt += int(bool((preds_rt == tgt_seq).all().item()))
+                        # Pure Proton R=1 + reflex_down/up over full answer span
+                        cos_v, sin_v = self._get_rope(xv.size(1), dev, self.embed_tokens.weight.dtype)
+                        ev = self.embed_tokens(xv)
+                        for blk in self.prelude:
+                            ev = blk(ev, cos_v, sin_v)
+                        s1_v = self._run_core_step(ev, None, 0, cos_v, sin_v, alpha_zero, None)
+                        h1_v = s1_v
+                        for blk in self.coda:
+                            h1_v = blk(h1_v, cos_v, sin_v)
+                        h_span = h1_v[:, pl_v - 1 : -1, :]
+                        h_ref = h_span.float() + orb.forward_reflex(h_span.to(w_dtype)).float()
+                        lg_r1 = self.lm_head(self.final_norm(h_ref.to(self.final_norm.weight.dtype)))
+                        preds_r1 = lg_r1[0].argmax(dim=-1)
+                        hits_r1 += int(bool((preds_r1 == tgt_seq).all().item()))
+                        n_v += 1
+                if n_v > 0:
+                    val_rt_acc = hits_rt / float(n_v)
+                    val_r1_acc = hits_r1 / float(n_v)
+                    parity_ok = val_r1_acc >= val_rt_acc - 0.02
+            if parity_ok:
+                with torch.no_grad():
+                    reclaimed_params = sum(p.numel() for p in list(orb.down.parameters()) + list(orb.up.parameters()))
+                    nn.init.zeros_(orb.down.weight)
+                    nn.init.zeros_(orb.down.bias)
+                    nn.init.zeros_(orb.up.weight)
+                    self.engram.clear_branch(orbital_idx)
+                    self.orbital_reflex_only[orbital_idx] = True
+                    self.orbital_reflex_valid[orbital_idx] = True
+                    self.orbital_myelin[orbital_idx] = 1.0
+                    self.orbital_utility[orbital_idx] = 1.0
+                reclaimed = True
+            else:
+                # Parity failed (e.g. algorithmic multi-hop skill!) -> clear pure-basal reflex, keep Core down/up intact!
+                with torch.no_grad():
+                    nn.init.zeros_(orb.reflex_up.weight)
+                    self.orbital_reflex_valid[orbital_idx] = False
+        elif mastered:
             self.orbital_myelin[orbital_idx] = 1.0
             self.orbital_utility[orbital_idx] = 1.0
-        return {
+            self.orbital_reflex_valid[orbital_idx] = True
+
+        out = {
             "orbital": orbital_idx,
             "distilled": True,
             "r1_ce_loss": round(eval_mean_ce, 4),
             "r1_max_tok_ce": round(eval_max_ce, 4),
             "r1_kl_loss": round(last_kl, 4),
             "post_myelin": round(float(self.orbital_myelin[orbital_idx].item()), 3),
+            "pure_proton_basal": use_pure_basal,
+            "workspace_reclaimed": reclaimed,
+            "reclaimed_core_params": reclaimed_params,
         }
+        if val_r1_acc is not None and val_rt_acc is not None:
+            out["val_r1_acc"] = round(val_r1_acc, 3)
+            out["val_rt_acc"] = round(val_rt_acc, 3)
+        return out
 
     # --------------------------------------------------------------------------
     # Native Mid-Generation Dynamic Re-Routing (Lifting the T=1 Prompt Lock!)
@@ -1813,6 +2077,7 @@ class NativeValenceShell(nn.Module):
         w_sz = max(1, min(int(reroute_window), self.cfg.max_seq_len))
         locked_start = max(0, cur.size(1) - w_sz)
         locked_end = cur.size(1)
+        ood_streak = 0
 
         for step in range(max_new_tokens):
             if cur.size(1) >= self.cfg.max_seq_len:
@@ -1827,6 +2092,13 @@ class NativeValenceShell(nn.Module):
                 rt_c, cand_lo, cand_hi = self._route_local_window(cur, cur.size(1), w_sz)
                 if rt_c["state"] == "shell_known":
                     locked_start, locked_end = cand_lo, cand_hi
+                    ood_streak = 0
+                else:
+                    # FM-09: 2-step consecutive-OOD exit hysteresis lets generation cleanly leave Shell back to Proton!
+                    ood_streak += 1
+                    if ood_streak >= 2 and (cur.size(1) - locked_end) >= max(4, w_sz // 2):
+                        locked_start, locked_end = cand_lo, cand_hi
+                        ood_streak = 0
 
             logits, tel = self.forward(
                 cur,
@@ -2026,7 +2298,7 @@ class NativeValenceShell(nn.Module):
             tok_packs.append((u_tok, w_sal))
         res_proto = self._compute_resonant_prototype(tok_packs)
 
-        # 2. Mitosis check with is_training=True (eliminates 0.35..0.65 dead-zone Orbital-0 overwrite!)
+        # 2. Mitosis check with is_training=True (FM-05: never silently overwrite a non-reflex-only Core orbital!)
         if forced_orbital is not None and 0 <= forced_orbital < self.cfg.max_branches and bool(self.active_mask[forced_orbital].item()):
             orb_id = forced_orbital
             self._add_multi_prototypes(orb_id, route_vecs, resonant_proto=res_proto)
@@ -2034,10 +2306,12 @@ class NativeValenceShell(nn.Module):
             orb_id = self.spawn_orbital(route_vecs, resonant_proto=res_proto)
         else:
             r_chk = self._route_native(torch.stack(route_vecs, dim=0), is_training=True)
-            if float(r_chk["alpha_0"].mean().item()) >= 0.35:
+            cand_id = int(r_chk["alpha"].mean(dim=0).argmax().item())
+            cand_has_core = float(self.orbitals[cand_id].up.weight.abs().max().item()) > 1e-12
+            if float(r_chk["alpha_0"].mean().item()) >= 0.35 or cand_has_core:
                 orb_id = self.spawn_orbital(route_vecs, resonant_proto=res_proto)
             else:
-                orb_id = int(r_chk["alpha"].mean(dim=0).argmax().item())
+                orb_id = cand_id
                 self._add_multi_prototypes(orb_id, route_vecs, resonant_proto=res_proto)
 
         # 3. Precompute frozen R=1 Coda basal states (including actual orbital core output if non-zero!)
@@ -2117,9 +2391,14 @@ class NativeValenceShell(nn.Module):
         orb.reflex_up.weight.copy_(wu.to(orb.reflex_up.weight.dtype))
         # Do NOT call engram.mark_seen since engram.tables is not updated here!
         self._record_episodes_dedup(valid_seqs, orb_id)
-        # Reflex-only orbital always halts at R=1 when converged (and executes at R=1 even if adaptive_halt=False)
-        self.orbital_utility[orb_id] = 1.0 if last_loss < 0.35 else 0.75
-        self.orbital_myelin[orb_id] = 1.0 if last_loss < 0.35 else 0.75
+        # FM-03 & FM-05: Never activate myelin or reflex_only on a failed update! Zero invalid reflex_up on failure.
+        converged_d = last_loss < 0.35
+        if not converged_d:
+            nn.init.zeros_(orb.reflex_up.weight)
+        self.orbital_utility[orb_id] = 1.0 if converged_d else 0.35
+        self.orbital_myelin[orb_id] = 1.0 if converged_d else 0.0
+        self.orbital_reflex_valid[orb_id] = converged_d
+        self.orbital_reflex_only[orb_id] = converged_d and (float(orb.up.weight.abs().max().item()) <= 1e-12)
         return {
             "orbital": orb_id,
             "loss": round(last_loss, 4),
@@ -2129,11 +2408,403 @@ class NativeValenceShell(nn.Module):
         }
 
     # --------------------------------------------------------------------------
-    # Verifiable RLVR Sandbox Apprenticeship (Zero Gold CoT / Zero Teacher Labels!)
+    # Step 3B — Generational Shell -> Proton Promotion & Zero-Init Capacity Growth (FM-14, FM-16)
+    # --------------------------------------------------------------------------
+    @torch.no_grad()
+    def expand_proton_ffn_width(self, delta_d_ff: int) -> Dict[str, Any]:
+        """Exact function-preserving zero-init SwiGLU width growth on every Core block (`d_ff -> d_ff + delta_d_ff`).
+
+        Preserves all existing Core FFN weights verbatim, initializes new `gate_proj` / `up_proj` rows
+        with small random weights, and initializes new `down_proj` columns to exact `0.0` so the
+        initial output change is mathematically `0.000000` (exact function preservation!).
+        """
+        delta = int(delta_d_ff)
+        if delta <= 0:
+            raise ValueError("delta_d_ff must be > 0")
+        old_d_ff = int(self.cfg.core_d_ff) if self.cfg.core_d_ff is not None else int(self.cfg.d_ff)
+        new_d_ff = old_d_ff + delta
+        added_params = 0
+        for blk in self.core:
+            mlp = blk.mlp
+            dev = mlp.down_proj.weight.device
+            dtype = mlp.down_proj.weight.dtype
+            d_model = int(mlp.gate_proj.in_features)
+
+            new_gate = nn.Linear(d_model, new_d_ff, bias=False, device=dev, dtype=dtype)
+            new_up = nn.Linear(d_model, new_d_ff, bias=False, device=dev, dtype=dtype)
+            new_down = nn.Linear(new_d_ff, d_model, bias=False, device=dev, dtype=dtype)
+
+            # Copy existing weights verbatim
+            new_gate.weight[:old_d_ff].copy_(mlp.gate_proj.weight)
+            new_up.weight[:old_d_ff].copy_(mlp.up_proj.weight)
+            new_down.weight[:, :old_d_ff].copy_(mlp.down_proj.weight)
+
+            # New rows: Kaiming scale -> O(1) activations so new_down wakes up on step 1;
+            # new down_proj columns: EXACT ZERO -> mathematically 0.000000 initial output delta!
+            k_std = 1.0 / math.sqrt(float(d_model))
+            nn.init.normal_(new_gate.weight[old_d_ff:], mean=0.0, std=k_std)
+            nn.init.normal_(new_up.weight[old_d_ff:], mean=0.0, std=k_std)
+            nn.init.zeros_(new_down.weight[:, old_d_ff:])
+
+            req_g = mlp.down_proj.weight.requires_grad
+            new_gate.weight.requires_grad_(req_g)
+            new_up.weight.requires_grad_(req_g)
+            new_down.weight.requires_grad_(req_g)
+
+            mlp.gate_proj = new_gate
+            mlp.up_proj = new_up
+            mlp.down_proj = new_down
+            added_params += 3 * d_model * delta
+
+        # Mutate ONLY core_d_ff (leave cfg.d_ff untouched so Prelude & Coda reload cleanly from checkpoint!)
+        self.cfg.core_d_ff = new_d_ff
+        return {"old_d_ff": old_d_ff, "new_d_ff": new_d_ff, "added_proton_params": added_params}
+
+    def promote_shells_to_proton(
+        self,
+        orbital_ids: Optional[Sequence[int]] = None,
+        base_anchor_chunks: Sequence[torch.Tensor] = (),
+        neutral_cal_ids: Optional[Sequence[torch.Tensor]] = None,
+        r_teacher: Optional[int] = None,
+        steps: int = 80,
+        lr: float = 1.5e-4,
+        temperature: float = 1.5,
+        base_kl_weight: float = 1.0,
+        skill_ce_weight: float = 1.0,
+        skill_kl_weight: float = 0.5,
+        max_ppl_drift: float = 2.0,
+        min_skill_acc: float = 0.85,
+        min_coreset_acc: float = 0.85,
+        coreset_per_orbital: int = 8,
+        allow_capacity_growth: bool = True,
+        growth_delta_d_ff: int = 256,
+        recycle_shells: bool = True,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """Generational Shell -> Proton promotion via Dual-KL Distillation with Immutable Anchor Invariant (FM-14, FM-16).
+
+        - Permanently freezes `embed_tokens`, `prelude`, `route_proj`, `lm_head`, and `vacuum_*` across
+          generations so ZERO routing/Engram coordinate drift can occur!
+        - Trains strictly `Core` + `Coda` (at `alpha = 0`, pure Proton!) to match:
+            1) Gen-g Proton on `base_anchor_chunks` + `self.promoted_coreset` (prevents compounding forgetting),
+            2) Mastered Shell teacher (`forced_orbital=oid`) on `orbital_ids` episodes.
+        - Strict acceptance gate (`ppl_drift <= max_ppl_drift`, `skill_acc >= min_skill_acc`, `coreset_acc >= min_coreset_acc`).
+          If fixed capacity fails and `allow_capacity_growth=True`, restores Gen-g snapshot, invokes
+          zero-init `expand_proton_ffn_width(growth_delta_d_ff)`, and retries promotion.
+        - Upon acceptance: freezes Gen-(g+1) Proton, increments `self.generation`, appends compact coreset,
+          recycles promoted Shell slots to 0% occupied, and recalibrates `immune_gate` on `neutral_cal_ids`.
+        """
+        dev = self.embed_tokens.weight.device
+        r_t = int(r_teacher if r_teacher is not None else self.cfg.default_train_recurrence)
+        targets = (
+            [int(o) for o in orbital_ids if 0 <= int(o) < self.cfg.max_branches and bool(self.active_mask[int(o)].item())]
+            if orbital_ids is not None
+            else torch.where(self.active_mask)[0].tolist()
+        )
+        if not targets:
+            return {"promoted": False, "reason": "no_active_orbitals", "generation": int(self.generation.item())}
+
+        promoted_eps: List[Tuple[torch.Tensor, int, int]] = [
+            (ids.to(dev), int(pl), int(bid))
+            for ids, pl, bid in self.episodic_buffer
+            if int(bid) in targets and 1 <= int(pl) < int(ids.numel()) <= self.cfg.max_seq_len
+        ]
+        if not promoted_eps:
+            return {"promoted": False, "reason": "no_episodes_for_orbitals", "generation": int(self.generation.item())}
+
+        base_chunks = [ch.to(dev) for ch in base_anchor_chunks if 2 <= int(ch.numel()) <= self.cfg.max_seq_len]
+        coreset_eps = [
+            (ids.to(dev), int(pl))
+            for ids, pl in self.promoted_coreset
+            if 1 <= int(pl) < int(ids.numel()) <= self.cfg.max_seq_len
+        ]
+
+        # 1. Precompute ALL frozen teacher distributions BEFORE touching any Proton weight!
+        # Memory-safe Top-K teacher distillation (exact full-vocab when V <= 128; top-128 at V=50K-152K -> ~400x less VRAM!)
+        v_size = int(self.cfg.vocab_size)
+        kl_topk = v_size if v_size <= 128 else 128
+
+        def _pack_teacher(logits_2d: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            """Returns `(probs_cpu, topk_idx_cpu_or_None)` for memory-safe KL distillation."""
+            scaled = logits_2d.float() / float(temperature)
+            if kl_topk >= v_size:
+                return F.softmax(scaled, dim=-1).detach().cpu(), None
+            top_vals, top_idx = torch.topk(scaled, k=kl_topk, dim=-1)
+            return F.softmax(top_vals, dim=-1).detach().cpu(), top_idx.detach().cpu()
+
+        def _kl_against_packed(student_2d: torch.Tensor, p_cpu: torch.Tensor, idx_cpu: Optional[torch.Tensor]) -> torch.Tensor:
+            # Always compute full-vocab log_softmax BEFORE gathering top-K indices so out-of-top-K mass leakage is penalized!
+            log_p_full = F.log_softmax(student_2d.float() / float(temperature), dim=-1)
+            p_t = p_cpu.to(dev)
+            if idx_cpu is None:
+                log_p_s = log_p_full
+            else:
+                log_p_s = log_p_full.gather(-1, idx_cpu.to(dev))
+            return F.kl_div(log_p_s, p_t, reduction="batchmean") * (float(temperature) ** 2)
+
+        self.eval()
+        teacher_base_probs: List[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
+        base_nll_pre = 0.0
+        with torch.no_grad():
+            for ch in base_chunks:
+                x = ch.unsqueeze(0)
+                lg = self.forward(x, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+                base_nll_pre += float(F.cross_entropy(lg[:, :-1, :].reshape(-1, lg.size(-1)).float(), x[:, 1:].reshape(-1)).item())
+                p_b, idx_b = _pack_teacher(lg[0, :-1, :])
+                teacher_base_probs.append((x, p_b, idx_b))
+        base_ppl_pre = math.exp(min(base_nll_pre / max(1, len(base_chunks)), 15.0)) if base_chunks else 0.0
+
+        teacher_coreset: List[Tuple[torch.Tensor, int, torch.Tensor, Optional[torch.Tensor]]] = []
+        with torch.no_grad():
+            for ids_c, pl_c in coreset_eps:
+                xc = ids_c.unsqueeze(0)
+                lg = self.forward(xc, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+                p_c, idx_c = _pack_teacher(lg[0, pl_c - 1 : -1, :])
+                teacher_coreset.append((xc, pl_c, p_c, idx_c))
+
+        teacher_skills: List[Tuple[torch.Tensor, int, int, torch.Tensor, Optional[torch.Tensor]]] = []
+        with torch.no_grad():
+            for ids_s, pl_s, oid_s in promoted_eps:
+                xs = ids_s.unsqueeze(0)
+                use_r1 = bool(self.orbital_reflex_only[oid_s].item())
+                r_src = 1 if use_r1 else r_t
+                lg = self.forward(
+                    xs,
+                    recurrence_steps=r_src,
+                    adaptive_halt=False,
+                    prompt_end=pl_s,
+                    forced_orbital=oid_s,
+                    use_shell=True,
+                    engram_dropout_override=0.0,
+                    use_reflex_override=use_r1,
+                )
+                p_s, idx_s = _pack_teacher(lg[0, pl_s - 1 : -1, :])
+                teacher_skills.append((xs, pl_s, oid_s, p_s, idx_s))
+
+        # Helper to snapshot/restore Core + Coda + final_norm + input_adapter + step_embed ONLY
+        def _trainable_proton_modules() -> List[nn.Module]:
+            return [self.core, self.coda, self.final_norm, self.core_in_norm, self.input_adapter]
+
+        def _snapshot_core_coda() -> Dict[str, Any]:
+            cur_core_dff = int(self.cfg.core_d_ff) if self.cfg.core_d_ff is not None else int(self.cfg.d_ff)
+            return {
+                "core": {k: v.detach().cpu().clone() for k, v in self.core.state_dict().items()},
+                "coda": {k: v.detach().cpu().clone() for k, v in self.coda.state_dict().items()},
+                "final_norm": {k: v.detach().cpu().clone() for k, v in self.final_norm.state_dict().items()},
+                "core_in_norm": {k: v.detach().cpu().clone() for k, v in self.core_in_norm.state_dict().items()},
+                "input_adapter": {k: v.detach().cpu().clone() for k, v in self.input_adapter.state_dict().items()},
+                "core_d_ff": cur_core_dff,
+                "core_d_ff_raw": self.cfg.core_d_ff,
+            }
+
+        def _restore_core_coda(snap: Dict[str, Any]) -> None:
+            cur_core_dff = int(self.cfg.core_d_ff) if self.cfg.core_d_ff is not None else int(self.cfg.d_ff)
+            orig_dff = int(snap["core_d_ff"])
+            if cur_core_dff != orig_dff:
+                for blk in self.core:
+                    d_m = int(blk.mlp.gate_proj.in_features)
+                    dt = blk.mlp.down_proj.weight.dtype
+                    blk.mlp.gate_proj = nn.Linear(d_m, orig_dff, bias=False, device=dev, dtype=dt)
+                    blk.mlp.up_proj = nn.Linear(d_m, orig_dff, bias=False, device=dev, dtype=dt)
+                    blk.mlp.down_proj = nn.Linear(orig_dff, d_m, bias=False, device=dev, dtype=dt)
+            self.cfg.core_d_ff = snap["core_d_ff_raw"]
+            self.core.load_state_dict({k: v.to(dev) for k, v in snap["core"].items()})
+            self.coda.load_state_dict({k: v.to(dev) for k, v in snap["coda"].items()})
+            self.final_norm.load_state_dict({k: v.to(dev) for k, v in snap["final_norm"].items()})
+            self.core_in_norm.load_state_dict({k: v.to(dev) for k, v in snap["core_in_norm"].items()})
+            self.input_adapter.load_state_dict({k: v.to(dev) for k, v in snap["input_adapter"].items()})
+
+        @torch.no_grad()
+        def _eval_pure_proton() -> Tuple[float, float, float]:
+            self.eval()
+            ppl_post = 0.0
+            if base_chunks:
+                nll_sum = 0.0
+                for ch in base_chunks:
+                    x = ch.unsqueeze(0)
+                    lg = self.forward(x, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+                    nll_sum += float(F.cross_entropy(lg[:, :-1, :].reshape(-1, lg.size(-1)).float(), x[:, 1:].reshape(-1)).item())
+                ppl_post = math.exp(min(nll_sum / len(base_chunks), 15.0))
+            s_hits = 0
+            for xs, pl_s, _oid, _ps, _is in teacher_skills:
+                lg = self.forward(xs, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+                preds = lg[0, pl_s - 1 : -1].argmax(dim=-1)
+                s_hits += int(bool((preds == xs[0, pl_s:]).all().item()))
+            skill_acc = s_hits / float(max(1, len(teacher_skills)))
+            c_hits = 0
+            for xc, pl_c, _pc, _ic in teacher_coreset:
+                lg = self.forward(xc, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+                preds = lg[0, pl_c - 1 : -1].argmax(dim=-1)
+                c_hits += int(bool((preds == xc[0, pl_c:]).all().item()))
+            coreset_acc = (c_hits / float(len(teacher_coreset))) if teacher_coreset else 1.0
+            return ppl_post, skill_acc, coreset_acc
+
+        def _run_dual_kl_pass(run_steps: int, run_lr: float, run_seed: int) -> Tuple[float, float, float]:
+            # Freeze EVERYTHING first, then unfreeze ONLY Core + Coda (Immutable Anchor Invariant FM-14!)
+            for p in self.parameters():
+                p.requires_grad_(False)
+            train_params: List[nn.Parameter] = []
+            for mod in _trainable_proton_modules():
+                for p in mod.parameters():
+                    p.requires_grad_(True)
+                    train_params.append(p)
+            opt = torch.optim.AdamW(train_params, lr=run_lr, weight_decay=1e-3)
+            rng = random.Random(run_seed)
+            s_order = list(range(len(teacher_skills)))
+            c_order = list(range(len(teacher_coreset)))
+            self.train()
+            for st_i in range(run_steps):
+                # Smooth cosine LR annealing prevents late-step bouncing between base, coreset & new skills!
+                lr_t = run_lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * float(st_i) / float(max(1, run_steps)))))
+                for pg in opt.param_groups:
+                    pg["lr"] = lr_t
+                opt.zero_grad(set_to_none=True)
+
+                # Per-sample gradient accumulation (O(1) peak VRAM instead of holding 9 autograd graphs at 1.5B!)
+                # (a) Mastered Shell skills -> Pure Proton (alpha=0)
+                if st_i % max(1, (len(s_order) + 3) // 4) == 0:
+                    rng.shuffle(s_order)
+                mb_s = [teacher_skills[s_order[(st_i * 4 + j) % len(s_order)]] for j in range(min(4, len(s_order)))]
+                for xs, pl_s, _oid, p_t, idx_t in mb_s:
+                    lg = self.forward(xs, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+                    ans_lg = lg[0, pl_s - 1 : -1, :].float()
+                    y_ans = xs[0, pl_s:]
+                    ce = F.cross_entropy(ans_lg, y_ans)
+                    kl = _kl_against_packed(ans_lg, p_t, idx_t)
+                    ((skill_ce_weight * ce + skill_kl_weight * kl) / float(len(mb_s))).backward()
+
+                # (b) Prior-gen coreset anchor (prevents Gen-1 forgetting during Gen-2 promotion!)
+                if teacher_coreset:
+                    if st_i % max(1, (len(c_order) + 3) // 4) == 0:
+                        rng.shuffle(c_order)
+                    mb_c = [teacher_coreset[c_order[(st_i * 4 + j) % len(c_order)]] for j in range(min(4, len(c_order)))]
+                    for xc, pl_c, p_c, idx_c in mb_c:
+                        lg = self.forward(xc, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+                        ans_lg = lg[0, pl_c - 1 : -1, :].float()
+                        y_ans = xc[0, pl_c:]
+                        ce_c = F.cross_entropy(ans_lg, y_ans)
+                        kl_c = _kl_against_packed(ans_lg, p_c, idx_c)
+                        ((skill_ce_weight * ce_c + skill_kl_weight * kl_c) / float(len(mb_c))).backward()
+
+                # (c) Base language anchor (keeps base PPL drift <= max_ppl_drift!)
+                if teacher_base_probs and base_kl_weight > 0.0:
+                    xb, p_b, idx_b = teacher_base_probs[st_i % len(teacher_base_probs)]
+                    lg_b = self.forward(xb, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+                    kl_b = _kl_against_packed(lg_b[0, :-1, :], p_b, idx_b)
+                    (base_kl_weight * kl_b).backward()
+
+                torch.nn.utils.clip_grad_norm_(train_params, 1.0)
+                opt.step()
+            return _eval_pure_proton()
+
+        snap_pre = _snapshot_core_coda()
+        ppl_post, skill_acc, coreset_acc = _run_dual_kl_pass(steps, lr, seed)
+        ppl_drift = (ppl_post - base_ppl_pre) if base_chunks else 0.0
+        accepted = (ppl_drift <= max_ppl_drift) and (skill_acc >= min_skill_acc) and (coreset_acc >= min_coreset_acc)
+        expanded_info = None
+
+        if (not accepted) and allow_capacity_growth and growth_delta_d_ff > 0:
+            _restore_core_coda(snap_pre)
+            expanded_info = self.expand_proton_ffn_width(growth_delta_d_ff)
+            ppl_post, skill_acc, coreset_acc = _run_dual_kl_pass(int(steps * 1.25), lr, seed + 77)
+            ppl_drift = (ppl_post - base_ppl_pre) if base_chunks else 0.0
+            accepted = (ppl_drift <= max_ppl_drift) and (skill_acc >= min_skill_acc) and (coreset_acc >= min_coreset_acc)
+
+        if not accepted:
+            _restore_core_coda(snap_pre)
+            self.freeze_proton()
+            return {
+                "promoted": False,
+                "rolled_back": True,
+                "generation": int(self.generation.item()),
+                "base_ppl_pre": round(base_ppl_pre, 3),
+                "base_ppl_post": round(ppl_post, 3),
+                "ppl_drift": round(ppl_drift, 4),
+                "skill_acc": round(skill_acc, 3),
+                "coreset_acc": round(coreset_acc, 3),
+                "expanded": expanded_info,
+            }
+
+        # Promotion ACCEPTED -> freeze Gen-(g+1) Proton, save coreset, recycle Shells, recalibrate immune_gate!
+        self.freeze_proton()
+        with torch.no_grad():
+            self.generation.add_(1)
+            # Save compact coreset for future generations (deduplicated by prompt prefix)
+            existing_cs = {tuple(ids_c[:pl_c].tolist()) for ids_c, pl_c in self.promoted_coreset}
+            for oid_t in targets:
+                oid_eps_cpu = [(ids.detach().cpu(), pl) for ids, pl, bid in self.episodic_buffer if bid == oid_t]
+                for ids_c, pl_c in oid_eps_cpu[:coreset_per_orbital]:
+                    pk = tuple(ids_c[:pl_c].tolist())
+                    if pk not in existing_cs:
+                        self.promoted_coreset.append((ids_c, pl_c))
+                        existing_cs.add(pk)
+
+            recycled_count = 0
+            if recycle_shells:
+                for oid_t in targets:
+                    self.active_mask[oid_t] = False
+                    self.orbitals[oid_t].reset_zero_init()
+                    self.orbital_myelin[oid_t] = 0.0
+                    self.orbital_utility[oid_t] = 0.0
+                    self.orbital_reflex_valid[oid_t] = False
+                    self.orbital_reflex_only[oid_t] = False
+                    self.orbital_last_used[oid_t] = 0
+                    self.engram.clear_branch(oid_t)
+                    self._orbital_subprotos.pop(oid_t, None)
+                    self._orbital_samples.pop(oid_t, None)
+                    recycled_count += 1
+                self.episodic_buffer = [ep for ep in self.episodic_buffer if ep[2] not in targets]
+                self.router._invalidate_cache()
+
+            # FM-14: Re-calibrate immune_gate on new Core/Coda (Prelude + vacuum_basis stay untouched!)
+            immune_recalibrated = False
+            if neutral_cal_ids is not None and len(neutral_cal_ids) >= 8:
+                self.immune_centered.fill_(False)
+                raw_recs = [self._extract_immune_record(ids_i) for ids_i in list(neutral_cal_ids)[:128]]
+                for st_idx in range(5):
+                    st_mu = torch.stack([r["layer_means"][st_idx] for r in raw_recs], dim=0).mean(dim=0)
+                    self.immune_stage_means[st_idx].copy_(st_mu.to(self.immune_stage_means.dtype))
+                self.immune_centered.fill_(True)
+                imm_recs = [
+                    {
+                        "layer_means": {i: r["layer_means"][i] - self.immune_stage_means[i].to(r["layer_means"][i].device).float() for i in range(5)},
+                        "layer_lasts": {i: r["layer_lasts"][i] - self.immune_stage_means[i].to(r["layer_lasts"][i].device).float() for i in range(5)},
+                        "pred_stats": r["pred_stats"],
+                    }
+                    for r in raw_recs
+                ]
+                self.immune_gate.calibrate(imm_recs)
+                # Refresh immune_gate anchors & quarantine in the new Gen-(g+1) Core/Coda coordinates (FM-14!)
+                self.immune_gate.reset_anchors_and_quarantine()
+                for ids_a, _pl_a in self.promoted_coreset:
+                    self.register_hygiene_anchor(ids_a)
+                for ids_e, _pl_e, _bid_e in self.episodic_buffer:
+                    self.register_hygiene_anchor(ids_e)
+                immune_recalibrated = True
+
+        return {
+            "promoted": True,
+            "rolled_back": False,
+            "generation": int(self.generation.item()),
+            "promoted_orbitals": targets,
+            "recycled_orbitals": recycled_count,
+            "active_orbitals_after": int(self.active_mask.sum().item()),
+            "base_ppl_pre": round(base_ppl_pre, 3),
+            "base_ppl_post": round(ppl_post, 3),
+            "ppl_drift": round(ppl_drift, 4),
+            "skill_acc": round(skill_acc, 3),
+            "coreset_acc": round(coreset_acc, 3),
+            "coreset_size": len(self.promoted_coreset),
+            "expanded": expanded_info,
+            "immune_recalibrated": immune_recalibrated,
+        }
+
+    # --------------------------------------------------------------------------
+    # Verifiable RLVR Sandbox Apprenticeship — Production GRPO + Schulman k3 KL Tether (FM-19)
     # --------------------------------------------------------------------------
     def learn_from_verifier_rlvr(
         self,
-        tasks: Sequence[Tuple[torch.Tensor, Callable[[torch.Tensor], Tuple[bool, float]]]],
+        tasks: Sequence[Tuple[torch.Tensor, Callable[[torch.Tensor], Tuple[Any, ...]]]],
         max_new_tokens: int = 8,
         r_explore: int = 4,
         n_rollouts: int = 6,
@@ -2148,122 +2819,365 @@ class NativeValenceShell(nn.Module):
         distill_to_r1: bool = False,
         min_mastery_for_myelin: float = 0.75,
         early_stop_loss: float = 0.0,
+        beta_kl: float = 0.04,
+        clip_eps: float = 0.20,
+        ppo_epochs: int = 2,
+        target_kl: float = 0.50,
+        entropy_coef: float = 0.005,
+        sft_anchor_steps: Optional[int] = None,
+        val_fraction: float = 0.20,
         seed: int = 42,
     ) -> Dict[str, Any]:
-        """Multi-round RLVR bootstrapping with verified-span truncation & mastery-gated myelination.
+        """Production GRPO Verifiable RLVR on Native ValenceShell Orbitals (FM-19).
 
-        - Truncates verified rollouts to exact verified answer tokens (+ EOS) so unverified trailing
-          noise tokens are never learned.
-        - Runs up to `n_rounds` iterative explore -> crystallize rounds (exiting early on 100% solve).
-        - Anchors the `skill_mode` prototype ball on ALL task prompts so unseen queries route cleanly.
-        - Gates `R_explore -> R=1` myelination strictly on `solved_ratio >= min_mastery_for_myelin`
-          (preventing premature myelination from disabling System-2 when only a few tasks were solved!).
+        - **Batched Parallel Rollouts (`B = n_rollouts`):** generates greedy + G-1 stochastic rollouts
+          in a single batched forward pass per decoding step (with per-rollout EOS stopping).
+        - **Group-Relative Positive + Negative Advantages:** `A_k = (r_k - mean) / (std + 1e-4)` over
+          graded partial rewards `rew in [0, 1]` and optional `(passed, rew, verified_end_idx)`.
+        - **Memory-Safe Schulman `k3` KL Tether:** caches strictly token-level Frozen-Proton `ref_lp`
+          (`O(T)` memory instead of `O(T * V)` — 50,000x less VRAM at `V=50K..152K`!) and optimizes
+          clipped surrogate + unbiased non-negative `k3 = exp(ref - new) - (ref - new) - 1`, with
+          token-level Dr.GRPO normalization, `ppo_epochs` full-dataset cycling, and `target_kl` early stop.
+        - **Held-Out Validation Gate (FM-19):** splits `val_fraction` (when `len(tasks) >= 5`) to gate
+          R_explore -> R=1 myelination and reports per-round reward/pass-rate/KL/clip telemetry.
         """
         assert bool(self.proton_frozen.item()), "Call freeze_proton() before RLVR apprenticeship!"
-        torch.manual_seed(seed)
         dev = self.embed_tokens.weight.device
+        n_all = len(tasks)
+        if n_all == 0:
+            return {"tasks": 0, "solved_tasks": 0, "orbital": None, "myelinated": False}
+
+        # Internal held-out validation split (when >= 5 tasks) so myelination never overfits train!
+        if val_fraction > 0.0 and n_all >= 5:
+            n_val = max(1, int(round(n_all * float(val_fraction))))
+            train_tasks = list(tasks[:-n_val])
+            val_tasks = list(tasks[-n_val:])
+        else:
+            train_tasks = list(tasks)
+            val_tasks = []
+
+        def _call_verifier(vfn, comp_ids: torch.Tensor) -> Tuple[bool, float, Optional[int]]:
+            res = vfn(comp_ids)
+            if len(res) >= 3:
+                return bool(res[0]), float(res[1]), (None if res[2] is None else int(res[2]))
+            return bool(res[0]), float(res[1]), None
+
+        # Precompute route vectors & token packs across train prompts (keyed by t_idx so skips never misalign!)
+        self.eval()
+        train_prompt_rv_map: Dict[int, torch.Tensor] = {}
+        train_prompt_rvs: List[torch.Tensor] = []
+        train_prompt_toks: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        with torch.no_grad():
+            for t_i, (p_ids, _) in enumerate(train_tasks):
+                if 1 <= int(p_ids.numel()) < self.cfg.max_seq_len:
+                    rv, u_tok, w_sal = self._extract_prompt_route_and_tokens(p_ids, prompt_end=int(p_ids.numel()))
+                    train_prompt_rv_map[t_i] = rv
+                    train_prompt_rvs.append(rv)
+                    train_prompt_toks.append((u_tok, w_sal))
+            skill_res_proto = self._compute_resonant_prototype(train_prompt_toks) if skill_mode else None
+
+        eff_rlvr_edrop = (1.0 if skill_mode else 0.50) if engram_dropout is None else float(engram_dropout)
         solved_map: Dict[int, Tuple[torch.Tensor, int]] = {}
         total_rollouts = 0
         passed_rollouts = 0
+        effective_groups = 0
         orb_id: Optional[int] = None
-        last_learn_loss = None
+        last_grpo_loss = 0.0
+        last_sft_loss = None
+        mean_kl_last = 0.0
+        clip_frac_last = 0.0
+        mean_reward_by_round: List[float] = []
+        pass_rate_by_round: List[float] = []
 
-        # Precompute route vectors & token packs across ALL task prompts to anchor skill_mode prototype cleanly
-        self.eval()
-        all_prompt_rvs: List[torch.Tensor] = []
-        all_prompt_toks: List[Tuple[torch.Tensor, torch.Tensor]] = []
-        with torch.no_grad():
-            for p_ids, _ in tasks:
-                if 1 <= int(p_ids.numel()) < self.cfg.max_seq_len:
-                    rv, u_tok, w_sal = self._extract_prompt_route_and_tokens(p_ids, prompt_end=int(p_ids.numel()))
-                    all_prompt_rvs.append(rv)
-                    all_prompt_toks.append((u_tok, w_sal))
-            all_skill_res = self._compute_resonant_prototype(all_prompt_toks) if skill_mode else None
+        rng_py = random.Random(seed)
+        torch_gen = torch.Generator(device=dev)
+        torch_gen.manual_seed(seed)
 
+        def _sample_rollouts_batched(p_ids: torch.Tensor, g_cnt: int, temp: float) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+            """Generate all `g_cnt` rollouts in parallel (`k=0` greedy, `k=1..G-1` temp-sampled)."""
+            p_1d = p_ids.to(dev)
+            p_l = int(p_1d.numel())
+            cur = p_1d.unsqueeze(0).expand(g_cnt, -1).clone()  # (G, p_l)
+            finished = torch.zeros(g_cnt, dtype=torch.bool, device=dev)
+            lps_steps: List[torch.Tensor] = []
+            gen_lens = torch.zeros(g_cnt, dtype=torch.long, device=dev)
+            eos_id = int(eos_token_id) if eos_token_id is not None else -1
+
+            for _ in range(max_new_tokens):
+                if cur.size(1) >= self.cfg.max_seq_len or bool(finished.all().item()):
+                    break
+                lg = self.forward(
+                    cur, recurrence_steps=r_explore, adaptive_halt=False,
+                    prompt_start=0, prompt_end=p_l,
+                    forced_orbital=orb_id if (orb_id is not None) else None,
+                    use_shell=(orb_id is not None), engram_dropout_override=eff_rlvr_edrop, use_reflex_override=False,
+                )
+                nl = lg[:, -1, :].float()  # (G, V)
+                logp_all = F.log_softmax(nl, dim=-1)
+                nt = torch.empty(g_cnt, dtype=torch.long, device=dev)
+                # Slot 0: greedy baseline; Slots 1..G-1: stochastic exploration
+                nt[0] = nl[0].argmax(dim=-1)
+                if g_cnt > 1:
+                    if temp > 0.0:
+                        probs = F.softmax(nl[1:] / max(float(temp), 1e-4), dim=-1)
+                        nt[1:] = torch.multinomial(probs, num_samples=1, generator=torch_gen).squeeze(-1)
+                    else:
+                        nt[1:] = nl[1:].argmax(dim=-1)
+                if eos_id >= 0:
+                    nt = torch.where(finished, torch.full_like(nt, eos_id), nt)
+                step_lp = logp_all.gather(1, nt.unsqueeze(1)).squeeze(1)
+                lps_steps.append(step_lp)
+                gen_lens = gen_lens + (~finished).long()
+                cur = torch.cat([cur, nt.unsqueeze(1)], dim=1)
+                if eos_id >= 0:
+                    finished = finished | (nt == eos_id)
+
+            seqs_out: List[torch.Tensor] = []
+            lps_out: List[torch.Tensor] = []
+            lp_mat = torch.stack(lps_steps, dim=1) if lps_steps else torch.zeros(g_cnt, 0, device=dev)
+            for k_i in range(g_cnt):
+                gl = int(gen_lens[k_i].item())
+                seqs_out.append(cur[k_i, : p_l + gl].detach().cpu())
+                lps_out.append(lp_mat[k_i, :gl].detach().cpu())
+            return seqs_out, lps_out
+
+        g_size = max(2, int(n_rollouts))
         for rd in range(max(1, int(n_rounds))):
             self.eval()
-            newly_solved = 0
-            for t_idx, (prompt_ids, verify_fn) in enumerate(tasks):
-                if t_idx in solved_map:
-                    continue
-                p_len = int(prompt_ids.numel())
-                if p_len < 1 or p_len >= self.cfg.max_seq_len:
-                    continue
-                best_seq: Optional[torch.Tensor] = None
-                best_rew = -1e9
-                for k in range(n_rollouts):
-                    total_rollouts += 1
-                    temp_k = 0.0 if k == 0 else temperature
-                    gen_ids, _ = self.generate_dynamic(
-                        prompt_ids,
-                        max_new_tokens=max_new_tokens,
-                        recurrence_steps=r_explore,
-                        adaptive_halt=False,
-                        reroute_window=p_len,
-                        reroute_every=0,
-                        temperature=temp_k,
-                        eos_token_id=eos_token_id,
-                        use_shell=True,
-                    )
-                    comp_ids = gen_ids[p_len:]
-                    if comp_ids.numel() < 1:
+            group_records: List[Tuple[torch.Tensor, int, torch.Tensor, float]] = []  # (seq, p_len, old_lps, adv)
+            rd_rews: List[float] = []
+            rd_passes = 0
+
+            with torch.no_grad():
+                for t_idx, (prompt_ids, verify_fn) in enumerate(train_tasks):
+                    p_len = int(prompt_ids.numel())
+                    if p_len < 1 or p_len >= self.cfg.max_seq_len:
                         continue
-                    passed, rew = verify_fn(comp_ids)
-                    if passed:
-                        passed_rollouts += 1
-                        if rew > best_rew:
-                            best_rew = rew
-                            # Trim strictly to verified answer span (+ EOS) — zero unverified trailing garbage!
-                            if verified_span_tokens is not None:
-                                kept_comp = comp_ids[: int(verified_span_tokens)].detach().cpu()
-                                if eos_token_id is not None and (kept_comp.numel() == 0 or int(kept_comp[-1].item()) != int(eos_token_id)):
-                                    kept_comp = torch.cat([kept_comp, torch.tensor([int(eos_token_id)], dtype=torch.long)])
-                                best_seq = torch.cat([prompt_ids.detach().cpu(), kept_comp], dim=0)
-                            else:
-                                best_seq = gen_ids.detach().cpu()
-                if best_seq is not None:
-                    solved_map[t_idx] = (best_seq, p_len)
-                    newly_solved += 1
+                    b_seqs, b_lps = _sample_rollouts_batched(prompt_ids, g_size, temperature)
+                    roll_seqs, roll_lps, roll_rews, roll_passed, roll_ends = [], [], [], [], []
+                    for gen_ids, old_lps in zip(b_seqs, b_lps):
+                        total_rollouts += 1
+                        comp_ids = gen_ids[p_len:]
+                        if comp_ids.numel() < 1:
+                            continue
+                        passed, rew, end_idx = _call_verifier(verify_fn, comp_ids)
+                        rd_rews.append(rew)
+                        if passed:
+                            passed_rollouts += 1
+                            rd_passes += 1
+                        roll_seqs.append(gen_ids)
+                        roll_lps.append(old_lps)
+                        roll_rews.append(rew)
+                        roll_passed.append(passed)
+                        roll_ends.append(end_idx)
 
-            if not solved_map:
+                    if not roll_rews:
+                        continue
+                    best_k, best_r = -1, -1e9
+                    for k_i, (ps_k, rw_k) in enumerate(zip(roll_passed, roll_rews)):
+                        if ps_k and rw_k > best_r:
+                            best_r, best_k = rw_k, k_i
+                    if best_k >= 0:
+                        g_best = roll_seqs[best_k]
+                        comp_b = g_best[p_len:]
+                        span_cap = roll_ends[best_k] if roll_ends[best_k] is not None else verified_span_tokens
+                        if span_cap is not None:
+                            kept_c = comp_b[: max(1, int(span_cap))].detach().cpu()
+                            if eos_token_id is not None and (kept_c.numel() == 0 or int(kept_c[-1].item()) != int(eos_token_id)):
+                                kept_c = torch.cat([kept_c, torch.tensor([int(eos_token_id)], dtype=torch.long)])
+                            trimmed = torch.cat([prompt_ids.detach().cpu(), kept_c], dim=0)
+                        else:
+                            trimmed = g_best
+                        solved_map[t_idx] = (trimmed, p_len)
+
+                    # GRPO group-relative advantages A_k = (r_k - mu) / (std + 1e-4)
+                    r_t = torch.tensor(roll_rews, dtype=torch.float32)
+                    r_std = float(r_t.std(unbiased=False).item())
+                    if r_std > 1e-5:
+                        effective_groups += 1
+                        advs = (r_t - r_t.mean()) / (r_std + 1e-4)
+                        for g_k, lp_k, a_k, e_k in zip(roll_seqs, roll_lps, advs.tolist(), roll_ends):
+                            span_k = e_k if e_k is not None else verified_span_tokens
+                            if span_k is not None:
+                                keep_n = min(int(lp_k.numel()), max(1, int(span_k)))
+                                g_k = g_k[: p_len + keep_n]
+                                lp_k = lp_k[:keep_n]
+                            if lp_k.numel() > 0:
+                                group_records.append((g_k, p_len, lp_k, float(a_k)))
+
+            if rd_rews:
+                mean_reward_by_round.append(round(sum(rd_rews) / float(len(rd_rews)), 4))
+                pass_rate_by_round.append(round(rd_passes / float(len(rd_rews)), 4))
+
+            if not solved_map and not group_records:
                 continue
-            if newly_solved == 0 and orb_id is not None:
+
+            # Spawn orbital once on first signal (positive OR graded partial-reward variance!)
+            if orb_id is None:
+                init_rvs = [train_prompt_rv_map[i] for i in sorted(solved_map.keys()) if i in train_prompt_rv_map] or train_prompt_rvs
+                orb_id = self.spawn_orbital(init_rvs, skill_mode=skill_mode, resonant_proto=skill_res_proto)
+
+            # 1) Production GRPO Clipped Policy Gradient + Memory-Safe Schulman k3 KL Tether
+            if group_records:
+                # Cache strictly TOKEN-LEVEL Frozen-Proton reference log-probs: O(T) VRAM, NOT O(T*V)!
+                ref_tok_lps: List[torch.Tensor] = []
+                self.eval()
+                with torch.no_grad():
+                    for g_k, pl_k, _lp_k, _a_k in group_records:
+                        xg = g_k.unsqueeze(0).to(dev)
+                        y_c = xg[0, pl_k:]
+                        lg_ref = self.forward(xg, recurrence_steps=r_explore, adaptive_halt=False, use_shell=False)
+                        rlp = F.log_softmax(lg_ref[0, pl_k - 1 : -1, :].float(), dim=-1).gather(1, y_c.unsqueeze(1)).squeeze(1)
+                        ref_tok_lps.append(rlp.detach().cpu())
+
+                for i in range(self.cfg.max_branches):
+                    for p in self.orbitals[i].parameters():
+                        p.requires_grad_(False)
+                orb_params = list(self.orbitals[orb_id].down.parameters()) + list(self.orbitals[orb_id].up.parameters())
+                for p in orb_params:
+                    p.requires_grad_(True)
+                self.engram.tables.requires_grad_(False)
+
+                grpo_opt = torch.optim.AdamW(orb_params, lr=lr * 0.5, weight_decay=1e-2 if skill_mode else 1e-4)
+                self.train()
+                idxs = list(range(len(group_records)))
+                mb_size = min(8, len(idxs))
+                kl_stopped = False
+                rd_kl_sum, rd_clip_sum, rd_tok_total = 0.0, 0.0, 0
+                for _ep in range(max(1, int(ppo_epochs))):
+                    rng_py.shuffle(idxs)
+                    for start_i in range(0, len(idxs), mb_size):
+                        mb_idx = idxs[start_i : start_i + mb_size]
+                        grpo_opt.zero_grad(set_to_none=True)
+                        tok_loss_sum = torch.zeros((), device=dev, dtype=torch.float32)
+                        tok_count = 0
+                        kl_acc = 0.0
+                        clip_acc = 0.0
+                        for gi in mb_idx:
+                            g_k, pl_k, old_lp_k, adv_k = group_records[gi]
+                            xg = g_k.unsqueeze(0).to(dev)
+                            y_c = xg[0, pl_k:]
+                            lg_new = self.forward(
+                                xg, recurrence_steps=r_explore, adaptive_halt=False, prompt_end=pl_k,
+                                forced_orbital=orb_id, use_shell=True, engram_dropout_override=eff_rlvr_edrop, use_reflex_override=False,
+                            )
+                            new_logp_all = F.log_softmax(lg_new[0, pl_k - 1 : -1, :].float(), dim=-1)
+                            new_lp = new_logp_all.gather(1, y_c.unsqueeze(1)).squeeze(1)
+                            n_t = int(new_lp.numel())
+                            old_lp = old_lp_k.to(dev).float()[:n_t]
+                            ref_lp = ref_tok_lps[gi].to(dev).float()[:n_t]
+
+                            log_ratio = torch.clamp(new_lp - old_lp, min=-4.0, max=4.0)
+                            ratio = torch.exp(log_ratio)
+                            adv_t = torch.tensor(adv_k, device=dev, dtype=torch.float32)
+                            surr1 = ratio * adv_t
+                            surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
+                            pg_tok = -torch.minimum(surr1, surr2)
+
+                            # Schulman unbiased non-negative k3 KL estimator: exp(ref - new) - (ref - new) - 1 >= 0
+                            log_r_ref = torch.clamp(ref_lp - new_lp, min=-8.0, max=8.0)
+                            kl_k3 = torch.exp(log_r_ref) - log_r_ref - 1.0
+
+                            # Mild entropy regularization (prevents premature greedy collapse on early rounds)
+                            if entropy_coef > 0.0:
+                                probs_new = new_logp_all.exp()
+                                ent_tok = -(probs_new * new_logp_all).sum(dim=-1)
+                                tok_obj = pg_tok + float(beta_kl) * kl_k3 - float(entropy_coef) * ent_tok
+                            else:
+                                tok_obj = pg_tok + float(beta_kl) * kl_k3
+
+                            tok_loss_sum = tok_loss_sum + tok_obj.sum()
+                            tok_count += n_t
+                            kl_acc += float(kl_k3.detach().sum().item())
+                            clip_acc += float(((ratio - 1.0).abs() > clip_eps).float().sum().item())
+
+                        if tok_count > 0:
+                            batch_loss = tok_loss_sum / float(tok_count)
+                            batch_loss.backward()
+                            torch.nn.utils.clip_grad_norm_(orb_params, 1.0)
+                            grpo_opt.step()
+                            last_grpo_loss = float(batch_loss.item())
+                            mb_kl = kl_acc / float(tok_count)
+                            rd_kl_sum += kl_acc
+                            rd_clip_sum += clip_acc
+                            rd_tok_total += tok_count
+                            mean_kl_last = rd_kl_sum / float(rd_tok_total)
+                            clip_frac_last = rd_clip_sum / float(rd_tok_total)
+                            if target_kl > 0.0 and mb_kl > float(target_kl):
+                                kl_stopped = True
+                                break
+                    if kl_stopped:
+                        break
+
+            # 2) Mild optional verified-positive SFT anchor (preserves GRPO KL tether; records episodes!)
+            eff_sft = int(sft_anchor_steps) if sft_anchor_steps is not None else max(8, min(18, train_steps // 3))
+            if solved_map:
+                verified_seqs = list(solved_map.values())
+                if eff_sft > 0:
+                    learn_res = self.learn_domain_batch(
+                        verified_seqs,
+                        steps=eff_sft,
+                        recurrence_steps=r_explore,
+                        lr=lr,
+                        batch_size=min(8, len(verified_seqs)),
+                        forced_orbital=orb_id,
+                        engram_dropout=eff_rlvr_edrop,
+                        skill_mode=skill_mode,
+                        early_stop_loss=early_stop_loss,
+                        seed=seed + rd * 101,
+                    )
+                    orb_id = int(learn_res["orbital"])
+                    last_sft_loss = learn_res["loss"]
+                else:
+                    self._record_episodes_dedup(verified_seqs, orb_id)
+                    self.orbital_utility[orb_id] = max(float(self.orbital_utility[orb_id].item()), 0.35)
+
+            # Update skill prototype across rounds so subsequent dynamic evaluations route cleanly
+            if skill_mode and train_prompt_rvs and len(solved_map) >= max(2, len(train_tasks) // 2):
+                self._add_multi_prototypes(orb_id, train_prompt_rvs, skill_mode=True, resonant_proto=skill_res_proto)
+
+            if len(solved_map) >= len(train_tasks) and len(mean_reward_by_round) >= 2 and mean_reward_by_round[-1] >= 0.90:
                 break
 
-            verified_seqs = list(solved_map.values())
-            eff_rlvr_edrop = (1.0 if skill_mode else 0.50) if engram_dropout is None else float(engram_dropout)
-            learn_res = self.learn_domain_batch(
-                verified_seqs,
-                steps=train_steps if rd == 0 else max(20, train_steps // 2),
-                recurrence_steps=r_explore,
-                lr=lr,
-                batch_size=min(8, len(verified_seqs)),
-                forced_orbital=orb_id,
-                engram_dropout=eff_rlvr_edrop,
-                skill_mode=skill_mode,
-                early_stop_loss=early_stop_loss,
-                seed=seed + rd * 101,
-            )
-            orb_id = int(learn_res["orbital"])
-            last_learn_loss = learn_res["loss"]
-            if skill_mode and all_prompt_rvs:
-                self._add_multi_prototypes(orb_id, all_prompt_rvs, skill_mode=True, resonant_proto=all_skill_res)
-            if len(solved_map) >= len(tasks):
-                break
-
-        if not solved_map or orb_id is None:
+        if orb_id is None or (not solved_map and effective_groups == 0):
             return {
                 "tasks": len(tasks),
+                "train_tasks": len(train_tasks),
+                "val_tasks": len(val_tasks),
                 "solved_tasks": 0,
                 "total_rollouts": total_rollouts,
-                "passed_rollouts": 0,
+                "passed_rollouts": passed_rollouts,
+                "effective_groups": effective_groups,
+                "mean_reward_by_round": mean_reward_by_round,
+                "pass_rate_by_round": pass_rate_by_round,
                 "orbital": None,
                 "myelinated": False,
             }
 
-        solved_ratio = float(len(solved_map)) / float(max(1, len(tasks)))
+        # Ensure full skill prototype is active before held-out val evaluation if competence met
+        if skill_mode and train_prompt_rvs and len(solved_map) >= max(1, len(train_tasks) // 3):
+            self._add_multi_prototypes(orb_id, train_prompt_rvs, skill_mode=True, resonant_proto=skill_res_proto)
+
+        # Evaluate internal held-out val split (FM-19: strictly gates R_explore -> R=1 myelination!)
+        self.eval()
+        val_hits = 0
+        if val_tasks:
+            with torch.no_grad():
+                for p_v, vfn_v in val_tasks:
+                    g_v, _ = self.generate_dynamic(
+                        p_v, max_new_tokens=max_new_tokens, recurrence_steps=r_explore,
+                        adaptive_halt=False, reroute_window=int(p_v.numel()), reroute_every=0,
+                        temperature=0.0, eos_token_id=eos_token_id, use_shell=True,
+                    )
+                    ok_v, _, _ = _call_verifier(vfn_v, g_v[int(p_v.numel()):])
+                    val_hits += int(ok_v)
+            val_ratio = float(val_hits) / float(len(val_tasks))
+        else:
+            val_ratio = float(len(solved_map)) / float(max(1, len(train_tasks)))
+
+        solved_ratio = float(len(solved_map)) / float(max(1, len(train_tasks)))
         distill_res = None
-        if distill_to_r1 and solved_ratio >= float(min_mastery_for_myelin):
+        if distill_to_r1 and solved_ratio >= float(min_mastery_for_myelin) and val_ratio >= float(min_mastery_for_myelin):
             distill_res = self.sleep_distill_latent(
                 orbital_idx=orb_id,
                 r_teacher=r_explore,
@@ -2272,12 +3186,21 @@ class NativeValenceShell(nn.Module):
             )
         return {
             "tasks": len(tasks),
+            "train_tasks": len(train_tasks),
+            "val_tasks": len(val_tasks),
             "solved_tasks": len(solved_map),
             "solved_ratio": round(solved_ratio, 3),
+            "val_ratio": round(val_ratio, 3),
             "total_rollouts": total_rollouts,
             "passed_rollouts": passed_rollouts,
+            "effective_groups": effective_groups,
+            "mean_reward_by_round": mean_reward_by_round,
+            "pass_rate_by_round": pass_rate_by_round,
+            "mean_kl": round(mean_kl_last, 4),
+            "clip_fraction": round(clip_frac_last, 4),
             "orbital": orb_id,
-            "learn_loss": last_learn_loss,
+            "grpo_loss": round(last_grpo_loss, 4),
+            "learn_loss": last_sft_loss,
             "myelinated": bool(distill_res is not None and distill_res.get("post_myelin", 0.0) >= 0.75),
             "distill": distill_res,
         }

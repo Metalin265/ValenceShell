@@ -128,6 +128,15 @@ class V1ThreeShotCosineQuarantine:
         )
 
     @torch.no_grad()
+    def reset_anchors_and_quarantine(self) -> None:
+        """Clear all stored anchors & quarantine buckets (e.g. after generational Core/Coda promotion)."""
+        self._anchors_18.clear()
+        self._anchors_24.clear()
+        self._anchors_24l.clear()
+        self._quarantine.clear()
+        self._eff_conflict_thresh = None
+
+    @torch.no_grad()
     def register_anchor(self, record: Dict[str, Any]) -> None:
         v18, v24, v24l = self._vecs(record)
         self._anchors_18.append(v18)
@@ -929,6 +938,15 @@ class ThymicImmuneGate(nn.Module):
         )
 
     @torch.no_grad()
+    def reset_anchors_and_quarantine(self) -> None:
+        """Clear all stored anchors & quarantine buckets (e.g. after generational Core/Coda promotion)."""
+        self._anchors_18.clear()
+        self._anchors_24.clear()
+        self._anchors_24l.clear()
+        self._quarantine.clear()
+        self._eff_conflict_thresh = None
+
+    @torch.no_grad()
     def register_anchor(self, record: Dict[str, Any]) -> None:
         v18, v24, v24l = self._anchor_vectors(record)
         self._anchors_18.append(v18)
@@ -1198,6 +1216,7 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
     @torch.no_grad()
     def calibrate(self, self_records: Sequence[Dict[str, Any]]) -> None:
         super().calibrate(self_records)
+        self._eff_conflict_thresh = None
         dev = self.damp_mu.device
         ps_mat = torch.stack([_extract_pred_stats(r, dev) for r in self_records], dim=0)
         nlls = ps_mat[:, 0]
@@ -1248,37 +1267,52 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
                 )
         return super().evaluate(record, update_memory=update_memory)
 
+    def get_extra_state(self) -> Dict[str, Any]:
+        st = super().get_extra_state()
+        st.update(
+            {
+                "cal_subject_floor": self._cal_subject_floor,
+                "cal_conflict_thresh": self._cal_conflict_thresh,
+                "subject_match_floor": self.subject_match_floor,
+            }
+        )
+        return st
+
+    def set_extra_state(self, state: Dict[str, Any]) -> None:
+        if not state:
+            return
+        super().set_extra_state(state)
+        self._cal_subject_floor = state.get("cal_subject_floor", self._cal_subject_floor)
+        self._cal_conflict_thresh = state.get("cal_conflict_thresh", self._cal_conflict_thresh)
+        if state.get("subject_match_floor") is not None:
+            self.subject_match_floor = float(state["subject_match_floor"])
+
     @torch.no_grad()
     def _get_conflict_threshold(self) -> float:
         if self._eff_conflict_thresh is not None:
             return self._eff_conflict_thresh
+        # O(1) fast path for auto_calibrate_thresholds=True (eliminates wasted O(N^2) A @ A.T bomb, FM-13!)
+        if self.auto_calibrate_thresholds:
+            if self._cal_subject_floor is not None:
+                self.subject_match_floor = self._cal_subject_floor
+            base_cal = self._cal_conflict_thresh if self._cal_conflict_thresh is not None else 0.62
+            self._eff_conflict_thresh = min(0.70, max(0.62, base_cal))
+            return self._eff_conflict_thresh
         n = len(self._anchors_18)
         if n < 8:
-            if self.auto_calibrate_thresholds and self._cal_conflict_thresh is not None:
-                self._eff_conflict_thresh = self._cal_conflict_thresh
-            else:
-                self._eff_conflict_thresh = 0.68 if self.auto_calibrate_thresholds else 0.83
+            self._eff_conflict_thresh = 0.83
             return self._eff_conflict_thresh
         A18 = torch.stack(self._anchors_18, dim=0)
         A24 = torch.stack(self._anchors_24, dim=0)
         S18 = A18 @ A18.T
         S = 0.5 * (S18 + A24 @ A24.T)
         S.fill_diagonal_(-10.0)
-        if self.auto_calibrate_thresholds:
-            # Preserve neutral-calibrated subject_match_floor AND conflict threshold!
-            # Never recompute q95(top1) over unmasked grouped domain anchors (same-entity siblings inflate
-            # _eff_conflict_thresh to ~0.72-0.80, causing paraphrased shift shots to bypass as "ok"!).
-            if self._cal_subject_floor is not None:
-                self.subject_match_floor = self._cal_subject_floor
-            base_cal = self._cal_conflict_thresh if self._cal_conflict_thresh is not None else 0.62
-            self._eff_conflict_thresh = min(0.70, max(0.62, base_cal))
-        else:
-            # Calibrate LOO null quantile on distinct-subject anchor pairs
-            S = S.masked_fill(S18 >= self.subject_match_floor, -10.0)
-            top1 = S.max(dim=1).values
-            valid = top1[top1 > -5.0]
-            q = float(torch.quantile(valid, 1.0 - self.conflict_alpha_fpr).item()) if valid.numel() > 0 else 0.83
-            self._eff_conflict_thresh = min(0.855, max(0.82, q))
+        # Calibrate LOO null quantile on distinct-subject anchor pairs
+        S = S.masked_fill(S18 >= self.subject_match_floor, -10.0)
+        top1 = S.max(dim=1).values
+        valid = top1[top1 > -5.0]
+        q = float(torch.quantile(valid, 1.0 - self.conflict_alpha_fpr).item()) if valid.numel() > 0 else 0.83
+        self._eff_conflict_thresh = min(0.855, max(0.82, q))
         return self._eff_conflict_thresh
 
     @torch.no_grad()
