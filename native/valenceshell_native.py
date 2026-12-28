@@ -3694,6 +3694,7 @@ class NativeValenceShell(nn.Module):
         allow_capacity_growth: bool = True,
         growth_delta_d_ff: int = 256,
         growth_schedule: Optional[Sequence[int]] = None,
+        always_expand_on_promote: bool = False,
         recycle_shells: bool = True,
         seed: int = 42,
     ) -> Dict[str, Any]:
@@ -4152,20 +4153,6 @@ class NativeValenceShell(nn.Module):
             return _eval_pure_proton()
 
         snap_pre = _snapshot_core_coda()
-        ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(steps, lr, seed)
-        ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
-        ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
-        ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
-        chatml_drift = max(
-            (cm_post - chatml_nll_pre) if chatml_seqs else 0.0,
-            (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
-        )
-        accepted = (
-            (ppl_drift <= max_ppl_drift)
-            and (chatml_drift <= max_chatml_nll_drift)
-            and (skill_acc >= min_skill_acc)
-            and (coreset_acc >= min_coreset_acc)
-        )
         expanded_info = None
         growth_attempts: List[Dict[str, Any]] = []
         eff_schedule = (
@@ -4174,12 +4161,37 @@ class NativeValenceShell(nn.Module):
             else ([int(growth_delta_d_ff)] if int(growth_delta_d_ff) > 0 else [])
         )
 
+        if always_expand_on_promote and allow_capacity_growth and eff_schedule:
+            # Guaranteed generational capacity growth: skip fixed-capacity squeeze, allocate fresh zero-init FFN
+            # neurons directly (5x plasticity on new slice vs 0.4x protected step on prior generations!).
+            accepted = False
+            ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = (
+                base_ppl_pre, base_ppl_pre_r1, chatml_nll_pre, chatml_nll_pre_r1, 0.0, 0.0
+            )
+            ppl_drift, ppl_drift_r1, chatml_drift = 0.0, 0.0, 0.0
+        else:
+            ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(steps, lr, seed)
+            ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
+            ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
+            ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
+            chatml_drift = max(
+                (cm_post - chatml_nll_pre) if chatml_seqs else 0.0,
+                (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
+            )
+            accepted = (
+                (ppl_drift <= max_ppl_drift)
+                and (chatml_drift <= max_chatml_nll_drift)
+                and (skill_acc >= min_skill_acc)
+                and (coreset_acc >= min_coreset_acc)
+            )
+
         if (not accepted) and allow_capacity_growth and eff_schedule:
             for g_stage, delta_dff in enumerate(eff_schedule):
                 _restore_core_coda(snap_pre)
                 expanded_info = self.expand_proton_ffn_width(delta_dff)
+                stage_steps = int(steps * (1.0 + 0.35 * g_stage)) if always_expand_on_promote else int(steps * (1.5 + 0.25 * g_stage))
                 ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
-                    int(steps * (1.5 + 0.25 * g_stage)), lr, seed + 77 + g_stage * 31, expanded_old_dff=int(expanded_info["old_d_ff"])
+                    stage_steps, lr, seed + 77 + g_stage * 31, expanded_old_dff=int(expanded_info["old_d_ff"])
                 )
                 ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
                 ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0

@@ -408,10 +408,10 @@ def test_5_bf16_promotion_and_coreset_revision() -> None:
         chatml_anchor_seqs=chatml_anchors, ref_teachers=ref_teachers, neutral_cal_ids=None,
         r_teacher=2, steps=60, lr=1e-3, base_kl_weight=1.0, chatml_kl_weight=1.5,
         max_ppl_drift=3.0, max_chatml_nll_drift=1.5, min_skill_acc=0.99,
-        allow_capacity_growth=True, growth_delta_d_ff=64, recycle_shells=True,
+        allow_capacity_growth=True, growth_schedule=(64, 128), always_expand_on_promote=True, recycle_shells=True,
     )
-    print(f"  Gen-0->Gen-1 bf16 promo: promoted={p1['promoted']} | skill={p1['skill_acc']} | drift_R2={p1['ppl_drift']} | drift_R1={p1['ppl_drift_r1']} | chatml_drift={p1['chatml_nll_drift']}")
-    assert p1["promoted"] and p1["skill_acc"] >= 0.99 and "ppl_drift_r1" in p1 and "chatml_nll_drift" in p1
+    print(f"  Gen-0->Gen-1 bf16 promo (always_expand): promoted={p1['promoted']} | expanded={p1['expanded']['new_d_ff']} | skill={p1['skill_acc']} | drift_R2={p1['ppl_drift']} | drift_R1={p1['ppl_drift_r1']} | chatml_drift={p1['chatml_nll_drift']}")
+    assert p1["promoted"] and p1["expanded"] is not None and p1["expanded"]["new_d_ff"] == 448 and p1["skill_acc"] >= 0.99 and "ppl_drift_r1" in p1 and "chatml_nll_drift" in p1
 
     # Now REVISE fact da[0]'s answer to a different valid token & promote again!
     # Without coreset-prefix exclusion & in-place replacement, stale da[0] in promoted_coreset would fight the revision!
