@@ -841,29 +841,47 @@ class NativeValenceShell(nn.Module):
     def from_hf_qwen3(
         cls,
         hf_model: nn.Module,
-        n_prelude: int = 6,
-        n_core: int = 16,
-        n_coda: int = 6,
+        n_prelude: Optional[int] = None,
+        n_core: Optional[int] = None,
+        n_coda: Optional[int] = None,
         max_seq_len: int = 4096,
         max_recurrence: int = 4,
         max_branches: int = 16,
-        branch_rank: int = 64,
+        branch_rank: Optional[int] = None,
         d_route: int = 256,
         engram_heads: int = 8,
         engram_bits: int = 10,
         engram_d_val: int = 64,
     ) -> "NativeValenceShell":
-        """Construct a bit-exact R=1 NativeValenceShell directly from a HuggingFace `Qwen3ForCausalLM`."""
+        """Construct a bit-exact R=1 NativeValenceShell directly from a HuggingFace `Qwen3ForCausalLM`.
+
+        When `n_prelude/n_core/n_coda` or `branch_rank` are omitted (`None`), they are derived purely
+        from the model's architecture geometry (~21%/58%/21% depth split; `branch_rank = d_model // 16`
+        rounded to a multiple of 32 in `[32, 256]`) so shell overhead stays scale-invariant across 0.6B..32B!
+        """
         hf_cfg = hf_model.config
         n_layers = int(hf_cfg.num_hidden_layers)
-        assert n_prelude + n_core + n_coda == n_layers, (
-            f"Layer split {n_prelude}+{n_core}+{n_coda} != Qwen3 num_hidden_layers={n_layers}"
+        if n_prelude is None and n_core is None and n_coda is None:
+            assert n_layers >= 3, f"from_hf_qwen3 requires at least 3 layers, got {n_layers}"
+            n_prelude = min(max(1, int(round(n_layers * 0.21))), (n_layers - 1) // 2)
+            n_coda = n_prelude
+            n_core = n_layers - n_prelude - n_coda
+        else:
+            assert n_prelude is not None and n_core is not None and n_coda is not None, (
+                "Specify all three of n_prelude, n_core, n_coda or leave all three None for automatic split."
+            )
+        assert n_core >= 1 and (n_prelude + n_core + n_coda == n_layers), (
+            f"Layer split {n_prelude}+{n_core}+{n_coda} invalid for Qwen3 num_hidden_layers={n_layers}"
         )
+        if branch_rank is None:
+            d_m_hf = int(hf_cfg.hidden_size)
+            branch_rank = max(32, min(256, int(round((d_m_hf / 16.0) / 32.0)) * 32))
+        eff_d_route = min(int(d_route), int(hf_cfg.hidden_size))
         hd = int(getattr(hf_cfg, "head_dim", int(hf_cfg.hidden_size) // int(hf_cfg.num_attention_heads)))
         rope_theta = float(getattr(hf_cfg, "rope_theta", 1_000_000.0))
         rope_scaling_type = "none"
         rope_scaling_factor = 1.0
-        rope_orig_max = 32768
+        rope_orig_max = min(32768, int(getattr(hf_cfg, "max_position_embeddings", 32768)))
         rope_bf = 32.0
         rope_bs = 1.0
         rp = getattr(hf_cfg, "rope_parameters", None) or getattr(hf_cfg, "rope_scaling", None)
@@ -875,10 +893,9 @@ class NativeValenceShell(nn.Module):
                 rope_orig_max = int(rp.get("original_max_position_embeddings") or 32768)
                 rope_bf = float(rp.get("beta_fast") or 32.0)
                 rope_bs = float(rp.get("beta_slow") or 1.0)
-        if rope_scaling_type == "none" and int(max_seq_len) > 32768:
-            # Automatic dynamic_yarn: bit-exact Qwen3 RoPE <= 32K, seamless HF YaRN scaling 32K..128K+!
+        if rope_scaling_type == "none" and int(max_seq_len) > rope_orig_max:
+            # Automatic dynamic_yarn: bit-exact Qwen3 RoPE <= native ctx, seamless HF YaRN scaling beyond!
             rope_scaling_type = "dynamic_yarn"
-            rope_orig_max = 32768
             rope_scaling_factor = max(1.0, float(max_seq_len) / float(rope_orig_max))
 
         cfg = NativeValenceConfig(
@@ -906,7 +923,7 @@ class NativeValenceShell(nn.Module):
             max_branches=int(max_branches),
             branch_rank=int(branch_rank),
             top_k=1,
-            d_route=int(d_route),
+            d_route=eff_d_route,
             engram_heads=int(engram_heads),
             engram_bits=int(engram_bits),
             engram_d_val=int(engram_d_val),
@@ -3376,7 +3393,12 @@ class NativeValenceShell(nn.Module):
                             s = (sf + shell_delta).to(s_mid.dtype)
                 x_cat = torch.cat(xs_in, dim=0)
                 y_cat = torch.cat(ys_out, dim=0)
-                if x_cat.size(0) >= max(16, self.cfg.branch_rank):
+                if x_cat.size(0) >= 16:
+                    # Cap O(N^2) lattice similarity matrix to <= 2048 evenly-strided rows on huge RLVR orbitals!
+                    if x_cat.size(0) > 2048:
+                        idx_zr = torch.linspace(0, x_cat.size(0) - 1, steps=2048, device=x_cat.device).round().long()
+                        x_cat = x_cat[idx_zr]
+                        y_cat = y_cat[idx_zr]
                     snap_dw = self.orbitals[oid].down.weight.detach().clone()
                     snap_db = self.orbitals[oid].down.bias.detach().clone()
                     snap_uw = self.orbitals[oid].up.weight.detach().clone()
@@ -3690,19 +3712,20 @@ class NativeValenceShell(nn.Module):
         ref_teachers: Optional[Dict[str, Any]] = None,
         neutral_cal_ids: Optional[Sequence[torch.Tensor]] = None,
         r_teacher: Optional[int] = None,
-        steps: int = 80,
+        steps: Union[int, str] = 80,
         lr: float = 1.5e-4,
         temperature: float = 1.5,
         base_kl_weight: float = 1.0,
         chatml_kl_weight: float = 2.0,
         skill_ce_weight: float = 1.0,
         skill_kl_weight: float = 0.5,
-        max_ppl_drift: float = 2.0,
+        max_ppl_drift: Optional[float] = 2.0,
+        max_ppl_rel_drift: Optional[float] = None,
         max_chatml_nll_drift: float = 0.30,
         min_skill_acc: float = 0.85,
         min_coreset_acc: float = 0.85,
-        coreset_per_orbital: int = 8,
-        max_eps_per_orbital: int = 256,
+        coreset_per_orbital: Union[int, str] = 8,
+        max_eps_per_orbital: Optional[int] = None,
         allow_capacity_growth: bool = True,
         growth_delta_d_ff: int = 256,
         growth_schedule: Optional[Sequence[int]] = None,
@@ -3734,9 +3757,9 @@ class NativeValenceShell(nn.Module):
         if not targets:
             return {"promoted": False, "reason": "no_active_orbitals", "generation": int(self.generation.item())}
 
-        # Retain up to max_eps_per_orbital (default 256) per orbital; orbital-balanced sampling below
-        # ensures small 4-fact orbitals are NEVER starved by 250-episode RLVR orbitals!
-        eff_max_eps = max(1, int(max_eps_per_orbital))
+        # Retain ALL recorded episodes per orbital when max_eps_per_orbital is None (up to episodic_buffer cap);
+        # orbital-balanced sampling below ensures small 4-fact orbitals are NEVER starved by large RLVR orbitals!
+        eff_max_eps = max(1, int(max_eps_per_orbital)) if max_eps_per_orbital is not None else None
         promoted_eps: List[Tuple[torch.Tensor, int, int]] = []
         for oid_t in targets:
             oid_list = [
@@ -3744,7 +3767,7 @@ class NativeValenceShell(nn.Module):
                 for ids, pl, bid in self.episodic_buffer
                 if int(bid) == int(oid_t) and 1 <= int(pl) < int(ids.numel()) <= self.cfg.max_seq_len
             ]
-            promoted_eps.extend(oid_list[-eff_max_eps:])
+            promoted_eps.extend(oid_list[-eff_max_eps:] if eff_max_eps is not None else oid_list)
         if not promoted_eps:
             return {"promoted": False, "reason": "no_episodes_for_orbitals", "generation": int(self.generation.item())}
 
@@ -4216,12 +4239,20 @@ class NativeValenceShell(nn.Module):
                         (p_chk - base_ppl_pre) if base_chunks else 0.0,
                         (p1_chk - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0,
                     )
+                    drel_chk = max(
+                        (p_chk / max(base_ppl_pre, 1e-6) - 1.0) if base_chunks else 0.0,
+                        (p1_chk / max(base_ppl_pre_r1, 1e-6) - 1.0) if (base_chunks and r_t > 1) else 0.0,
+                    )
                     dcm_chk = max(
                         (cm_chk - chatml_nll_pre) if chatml_seqs else 0.0,
                         (cm1_chk - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
                     )
+                    ppl_ok_es = (
+                        (max_ppl_drift is None or d_chk <= (0.60 * max_ppl_drift if max_ppl_drift > 0 else max_ppl_drift))
+                        and (max_ppl_rel_drift is None or drel_chk <= (0.60 * max_ppl_rel_drift if max_ppl_rel_drift > 0 else max_ppl_rel_drift))
+                    )
                     if (
-                        d_chk <= (0.60 * max_ppl_drift if max_ppl_drift > 0 else max_ppl_drift)
+                        ppl_ok_es
                         and dcm_chk <= (0.60 * max_chatml_nll_drift if max_chatml_nll_drift > 0 else max_chatml_nll_drift)
                         and s_chk >= min_skill_acc
                         and c_chk >= min_coreset_acc
@@ -4231,6 +4262,24 @@ class NativeValenceShell(nn.Module):
             return _eval_pure_proton(eval_cap=96)
 
         snap_pre = _snapshot_core_coda()
+        # Data-driven adaptive promotion steps when steps="auto" (~5 epochs skills, >=2 epochs max orbital & coreset!)
+        if isinstance(steps, str):
+            assert steps.lower() == "auto", f"Unknown steps={steps!r}; expected int or 'auto'"
+            n_sk_tot = len(teacher_skills)
+            mb_est = min(8 if n_sk_tot > 32 else 4, max(1, n_sk_tot))
+            orb_cnts_est: Dict[int, int] = {}
+            for sk_it in teacher_skills:
+                oid_k = int(sk_it[2])
+                orb_cnts_est[oid_k] = orb_cnts_est.get(oid_k, 0) + 1
+            max_bkt_est = max(orb_cnts_est.values()) if orb_cnts_est else 1
+            n_orbs_est = max(1, len(orb_cnts_est))
+            ep_tot = int(math.ceil(n_sk_tot / float(mb_est)))
+            ep_max = int(math.ceil((max_bkt_est * n_orbs_est) / float(mb_est)))
+            c_mb_est = min(6 if len(teacher_coreset) > 48 else 4, max(1, len(teacher_coreset)))
+            ep_cs = int(math.ceil(len(teacher_coreset) / float(c_mb_est))) if teacher_coreset else 0
+            eff_steps = max(60, min(200, max(5 * ep_tot, 2 * ep_max, 2 * ep_cs)))
+        else:
+            eff_steps = max(1, int(steps))
         expanded_info = None
         growth_attempts: List[Dict[str, Any]] = []
         eff_schedule = (
@@ -4246,24 +4295,33 @@ class NativeValenceShell(nn.Module):
             and (max_core_d_ff is None or orig_dff_base < int(max_core_d_ff))
         )
 
+        def _ppl_gate_ok(p_abs: float, p_rel: float) -> bool:
+            ok_abs = True if max_ppl_drift is None else (p_abs <= float(max_ppl_drift))
+            ok_rel = True if max_ppl_rel_drift is None else (p_rel <= float(max_ppl_rel_drift))
+            return ok_abs and ok_rel
+
         if always_expand_on_promote and can_expand:
             # Guaranteed generational capacity growth: skip fixed-capacity squeeze, allocate fresh zero-init FFN
-            # neurons directly (5x plasticity on new slice vs 0.4x protected step on prior generations!).
+            # neurons directly (7.7x plasticity on new slice vs 0.39x protected step on prior generations!).
             accepted = False
             ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = (
                 base_ppl_pre, base_ppl_pre_r1, chatml_nll_pre, chatml_nll_pre_r1, 0.0, 0.0
             )
-            ppl_drift, ppl_drift_r1, chatml_drift_rt, chatml_drift_r1, chatml_drift = 0.0, 0.0, 0.0, 0.0, 0.0
+            ppl_drift, ppl_drift_r1, ppl_rel_drift, chatml_drift_rt, chatml_drift_r1, chatml_drift = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         else:
-            ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(steps, lr, seed)
+            ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(eff_steps, lr, seed)
             ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
             ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
             ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
+            ppl_rel_drift = max(
+                (ppl_post / max(base_ppl_pre, 1e-6) - 1.0) if base_chunks else 0.0,
+                (ppl_post_r1 / max(base_ppl_pre_r1, 1e-6) - 1.0) if (base_chunks and r_t > 1) else 0.0,
+            )
             chatml_drift_rt = (cm_post - chatml_nll_pre) if chatml_seqs else 0.0
             chatml_drift_r1 = (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0
             chatml_drift = max(chatml_drift_rt, chatml_drift_r1)
             accepted = (
-                (ppl_drift <= max_ppl_drift)
+                _ppl_gate_ok(ppl_drift, ppl_rel_drift)
                 and (chatml_drift <= max_chatml_nll_drift)
                 and (skill_acc >= min_skill_acc)
                 and (coreset_acc >= min_coreset_acc)
@@ -4286,18 +4344,22 @@ class NativeValenceShell(nn.Module):
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
                 expanded_info = self.expand_proton_ffn_width(delta_dff)
-                stage_steps = int(steps * (1.2 + 0.30 * g_stage)) if always_expand_on_promote else int(steps * (1.5 + 0.25 * g_stage))
+                stage_steps = int(eff_steps * (1.2 + 0.30 * g_stage)) if always_expand_on_promote else int(eff_steps * (1.5 + 0.25 * g_stage))
                 ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
                     stage_steps, lr, seed + 77 + g_stage * 31, expanded_old_dff=int(expanded_info["old_d_ff"])
                 )
                 ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
                 ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
                 ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
+                ppl_rel_drift = max(
+                    (ppl_post / max(base_ppl_pre, 1e-6) - 1.0) if base_chunks else 0.0,
+                    (ppl_post_r1 / max(base_ppl_pre_r1, 1e-6) - 1.0) if (base_chunks and r_t > 1) else 0.0,
+                )
                 chatml_drift_rt = (cm_post - chatml_nll_pre) if chatml_seqs else 0.0
                 chatml_drift_r1 = (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0
                 chatml_drift = max(chatml_drift_rt, chatml_drift_r1)
                 accepted = (
-                    (ppl_drift <= max_ppl_drift)
+                    _ppl_gate_ok(ppl_drift, ppl_rel_drift)
                     and (chatml_drift <= max_chatml_nll_drift)
                     and (skill_acc >= min_skill_acc)
                     and (coreset_acc >= min_coreset_acc)
@@ -4309,6 +4371,7 @@ class NativeValenceShell(nn.Module):
                         "added_params": expanded_info["added_proton_params"],
                         "accepted": accepted,
                         "ppl_drift": round(ppl_drift, 4),
+                        "ppl_rel_drift": round(ppl_rel_drift, 4),
                         "chatml_nll_drift": round(chatml_drift, 4),
                         "chatml_nll_drift_r1": round(chatml_drift_r1, 4),
                         "chatml_nll_drift_r2": round(chatml_drift_rt, 4),
@@ -4333,11 +4396,13 @@ class NativeValenceShell(nn.Module):
                 "base_ppl_r1_post": round(ppl_post_r1, 3),
                 "ppl_drift": round(ppl_drift, 4),
                 "ppl_drift_r1": round(ppl_drift_r1, 4),
+                "ppl_rel_drift": round(ppl_rel_drift, 4),
                 "chatml_nll_drift": round(chatml_drift, 4),
                 "chatml_nll_drift_r1": round(chatml_drift_r1, 4),
                 "chatml_nll_drift_r2": round(chatml_drift_rt, 4),
                 "skill_acc": round(skill_acc, 3),
                 "coreset_acc": round(coreset_acc, 3),
+                "effective_steps": eff_steps,
                 "expanded": expanded_info,
                 "growth_attempts": growth_attempts,
             }
@@ -4352,7 +4417,20 @@ class NativeValenceShell(nn.Module):
             }
             for oid_t in targets:
                 oid_eps_cpu = [(ids.detach().cpu(), pl) for ids, pl, bid in self.episodic_buffer if bid == oid_t]
-                for ids_c, pl_c in oid_eps_cpu[-coreset_per_orbital:]:
+                n_ep_o = len(oid_eps_cpu)
+                if n_ep_o == 0:
+                    continue
+                if isinstance(coreset_per_orbital, str):
+                    assert coreset_per_orbital.lower() == "auto", f"Unknown coreset_per_orbital={coreset_per_orbital!r}"
+                    k_cs = min(n_ep_o, max(4, min(16, int(round(math.sqrt(n_ep_o))))))
+                else:
+                    k_cs = min(n_ep_o, max(1, int(coreset_per_orbital)))
+                # Evenly-strided sampling preserves all sub-families (rather than tail-biasing only last episodes!)
+                if k_cs < n_ep_o and k_cs > 1:
+                    sel_cs = [oid_eps_cpu[round(i * (n_ep_o - 1) / float(k_cs - 1))] for i in range(k_cs)]
+                else:
+                    sel_cs = oid_eps_cpu[-k_cs:]
+                for ids_c, pl_c in sel_cs:
                     pk = tuple(ids_c[:pl_c].tolist())
                     if pk in cs_prefix_to_idx:
                         self.promoted_coreset[cs_prefix_to_idx[pk]] = (ids_c, pl_c)
@@ -4394,12 +4472,14 @@ class NativeValenceShell(nn.Module):
             "base_ppl_r1_post": round(ppl_post_r1, 3),
             "ppl_drift": round(ppl_drift, 4),
             "ppl_drift_r1": round(ppl_drift_r1, 4),
+            "ppl_rel_drift": round(ppl_rel_drift, 4),
             "chatml_nll_drift": round(chatml_drift, 4),
             "chatml_nll_drift_r1": round(chatml_drift_r1, 4),
             "chatml_nll_drift_r2": round(chatml_drift_rt, 4),
             "skill_acc": round(skill_acc, 3),
             "coreset_acc": round(coreset_acc, 3),
             "coreset_size": len(self.promoted_coreset),
+            "effective_steps": eff_steps,
             "expanded": expanded_info,
             "growth_attempts": growth_attempts,
             "immune_recalibrated": immune_recalibrated,
@@ -4464,7 +4544,7 @@ class NativeValenceShell(nn.Module):
         sft_anchor_steps: Optional[int] = None,
         val_fraction: float = 0.20,
         max_val_tasks: int = 24,
-        tasks_per_round: Optional[int] = None,
+        tasks_per_round: Union[int, str, None] = None,
         seed: int = 42,
     ) -> Dict[str, Any]:
         """Production GRPO Verifiable RLVR on Native ValenceShell Orbitals (FM-19).
@@ -4484,7 +4564,7 @@ class NativeValenceShell(nn.Module):
         dev = self.embed_tokens.weight.device
         n_all = len(tasks)
         if n_all == 0:
-            return {"tasks": 0, "solved_tasks": 0, "orbital": None, "myelinated": False}
+            return {"tasks": 0, "train_tasks": 0, "val_tasks": 0, "effective_tasks_per_round": None, "solved_tasks": 0, "orbital": None, "myelinated": False}
 
         # Internal held-out validation split (when >= 5 tasks; capped at max_val_tasks so large datasets keep 90%+ for train!)
         if val_fraction > 0.0 and n_all >= 5:
@@ -4651,7 +4731,20 @@ class NativeValenceShell(nn.Module):
             return seqs_out, lps_out
 
         g_size = max(2, int(n_rollouts))
-        for rd in range(max(1, int(n_rounds))):
+        r_total = max(1, int(n_rounds))
+        if isinstance(tasks_per_round, str):
+            assert tasks_per_round.lower() == "auto", f"Unknown tasks_per_round={tasks_per_round!r}; expected int, 'auto', or None"
+            if len(train_tasks) <= 32 or r_total == 1:
+                eff_tasks_per_round: Optional[int] = None
+            else:
+                # 75% of each round after round 0 visits unsolved tasks -> guarantees ~100% pass coverage across n_rounds!
+                cov_denom = 1.0 + 0.75 * float(r_total - 1)
+                eff_tasks_per_round = max(24, min(96, int(math.ceil(len(train_tasks) / cov_denom))))
+        else:
+            eff_tasks_per_round = int(tasks_per_round) if tasks_per_round is not None else None
+
+        visit_counts = [0] * len(train_tasks)
+        for rd in range(r_total):
             self.eval()
             # Keep records grouped by prompt so every minibatch preserves exact zero-mean group advantage cancellation!
             prompt_groups: List[List[Tuple[torch.Tensor, int, torch.Tensor, float]]] = []
@@ -4659,19 +4752,19 @@ class NativeValenceShell(nn.Module):
             rd_passes = 0
 
             # Optional mini-epoch sampling when train_tasks is large (200..400 real HF tasks!):
-            # prioritizes unsolved tasks (75%) + review of solved tasks (25%) for rapid high-coverage mastery!
-            if tasks_per_round is not None and int(tasks_per_round) < len(train_tasks):
-                k_rd = max(2, int(tasks_per_round))
+            # prioritizes least-visited unsolved tasks (75%) + review of solved tasks (25%) for guaranteed 100% pass coverage!
+            if eff_tasks_per_round is not None and eff_tasks_per_round < len(train_tasks):
+                k_rd = max(2, eff_tasks_per_round)
                 unsolved_idxs = [i for i in range(len(train_tasks)) if i not in solved_map]
                 solved_idxs = [i for i in range(len(train_tasks)) if i in solved_map]
-                rng_py.shuffle(unsolved_idxs)
+                unsolved_idxs.sort(key=lambda idx_u: (visit_counts[idx_u], rng_py.random()))
                 rng_py.shuffle(solved_idxs)
                 n_sol_rev = min(len(solved_idxs), max(0, k_rd // 4))
                 n_unsol = min(len(unsolved_idxs), k_rd - n_sol_rev)
                 rd_task_indices = unsolved_idxs[:n_unsol] + solved_idxs[:n_sol_rev]
                 if len(rd_task_indices) < k_rd:
                     rem = [i for i in range(len(train_tasks)) if i not in set(rd_task_indices)]
-                    rng_py.shuffle(rem)
+                    rem.sort(key=lambda idx_r: (visit_counts[idx_r], rng_py.random()))
                     rd_task_indices.extend(rem[: k_rd - len(rd_task_indices)])
                 rng_py.shuffle(rd_task_indices)
             else:
@@ -4679,6 +4772,7 @@ class NativeValenceShell(nn.Module):
 
             with torch.no_grad():
                 for t_idx in rd_task_indices:
+                    visit_counts[t_idx] += 1
                     prompt_ids, verify_fn = train_tasks[t_idx]
                     p_len = int(prompt_ids.numel())
                     if p_len < 1 or p_len >= self.cfg.max_seq_len:
@@ -4929,6 +5023,7 @@ class NativeValenceShell(nn.Module):
                 "tasks": len(tasks),
                 "train_tasks": len(train_tasks),
                 "val_tasks": len(val_tasks),
+                "effective_tasks_per_round": eff_tasks_per_round,
                 "solved_tasks": 0,
                 "solved_ratio": 0.0,
                 "val_ratio": 0.0,
@@ -4975,6 +5070,7 @@ class NativeValenceShell(nn.Module):
             "tasks": len(tasks),
             "train_tasks": len(train_tasks),
             "val_tasks": len(val_tasks),
+            "effective_tasks_per_round": eff_tasks_per_round,
             "solved_tasks": len(solved_map),
             "solved_ratio": round(solved_ratio, 3),
             "val_ratio": round(val_ratio, 3),
