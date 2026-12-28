@@ -259,14 +259,20 @@ class SimHashEngramMemory(nn.Module):
         engram_dropout: float = 0.0,
         training: bool = False,
         require_seen_gate: bool = True,
+        min_head_matches: int = 0,
     ) -> torch.Tensor:
         """Retrieve context-bound per-orbital SimHash value embedding `(..., d_val)`.
 
         Gathers strictly from active orbitals (`alpha > 0`), excludes neutral buckets,
         and short-circuits to exact `0.0000` when `alpha == 0` everywhere.
+        When `require_seen_gate=True` at eval time, normalizes by `num_heads` (preventing
+        1-3 accidental sibling collisions from being amplified by 5x-8x!) and optionally
+        requires `valid_count >= min_head_matches`.
         """
         idx = self.hash_vectors(q_white)  # (..., H)
         orig_prefix = torch.broadcast_shapes(idx.shape[:-1], alpha.shape[:-1])
+        if training and engram_dropout >= 1.0:
+            return q_white.new_zeros(*orig_prefix, self.d_val, dtype=torch.float32)
         flat_idx = idx.expand(*orig_prefix, self.num_heads).reshape(-1, self.num_heads)               # (N, H)
         flat_alpha = alpha.float().expand(*orig_prefix, alpha.shape[-1]).reshape(-1, alpha.shape[-1])  # (N, M)
         n = flat_idx.shape[0]
@@ -291,7 +297,12 @@ class SimHashEngramMemory(nn.Module):
                     valid_h = valid_h * self.branch_seen[b, h, h_idx].float().unsqueeze(-1)
                 sum_v = sum_v + v_bh * valid_h
                 valid_count = valid_count + valid_h
-            emb_b = sum_v / valid_count.clamp(min=1.0)
+            if use_seen_gate:
+                emb_b = sum_v / float(self.num_heads)
+                if min_head_matches > 0:
+                    emb_b = emb_b * (valid_count >= float(min_head_matches)).float()
+            else:
+                emb_b = sum_v / valid_count.clamp(min=1.0)
             emb_total = emb_total + flat_alpha[:, b : b + 1] * emb_b
 
         emb = emb_total.reshape(*orig_prefix, self.d_val)

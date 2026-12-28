@@ -100,10 +100,10 @@ class NativeValenceConfig:
 
     @classmethod
     def preset_50m(cls, vocab_size: int = 50257) -> "NativeValenceConfig":
-        """~55M Native ValenceShell (Prelude 2L + Core 4L x R<=8 + Coda 2L => 36L effective depth!).
+        """~54M Native ValenceShell (Prelude 2L + Core 5L x R<=8 + Coda 1L => 43L effective depth!).
 
-        Designed for single-session Colab TPU v6e-1 from-scratch pretraining + full 6-axis evaluation
-        with ungated GPT-2 BPE (vocab_size=50257) before scaling to 300M / 1B.
+        Using n_coda=1 prevents 2-layer Coda induction shortcuts outside the recurrence loop so
+        multi-hop reasoning is cleanly stored in the recurrent latent state s_r.
         """
         return cls(
             vocab_size=vocab_size,
@@ -112,8 +112,8 @@ class NativeValenceConfig:
             n_kv_heads=4,
             d_ff=1536,
             n_prelude=2,
-            n_core=4,
-            n_coda=2,
+            n_core=5,
+            n_coda=1,
             max_seq_len=512,
             max_recurrence=8,
             default_train_recurrence=4,
@@ -744,9 +744,11 @@ class NativeValenceShell(nn.Module):
             nlls = F.cross_entropy(sh_l, sh_y, reduction="none")
             probs = F.softmax(sh_l, dim=-1)
             ents = -(probs * torch.log(probs.clamp(min=1e-9))).sum(dim=-1)
+            # Periodic autocorrelation over lags with overlap >= max(4, T//4) catches ANY period (k=1..T*3/4)
+            max_lag = max(2, seq_len - max(4, seq_len // 4) + 1) if seq_len >= 8 else seq_len
             adj_rep = max(
                 float((x[0, k:] == x[0, :-k]).float().mean().item())
-                for k in range(1, min(5, seq_len))
+                for k in range(1, max_lag)
             )
             pred_stats = torch.tensor(
                 [
@@ -937,6 +939,7 @@ class NativeValenceShell(nn.Module):
         sin: torch.Tensor,
         alpha: torch.Tensor,
         engram_delta: Optional[torch.Tensor],
+        shell_start: int = 0,
     ) -> torch.Tensor:
         """One Huginn-anchored latent resonance step through the shared Core + active Native Orbitals."""
         e_n = self.prelude_norm(e)
@@ -968,6 +971,11 @@ class NativeValenceShell(nn.Module):
             s_mag = sf.norm(dim=-1, keepdim=True).clamp(min=1e-6)
             d_mag = shell_delta.norm(dim=-1, keepdim=True).clamp(min=1e-6)
             shell_delta = shell_delta * torch.clamp((0.40 * s_mag) / d_mag, max=1.0)
+            # When dynamically re-routing mid-stream (shell_start > 0), mask shell injection strictly to
+            # the active segment [shell_start:] so prior-turn tokens stay pure Frozen Proton!
+            if shell_start > 0:
+                pos_mask = (torch.arange(sf.size(1), device=sf.device) >= int(shell_start)).view(1, -1, 1).float()
+                shell_delta = shell_delta * pos_mask
             s = (sf + shell_delta).to(s.dtype)
         return s
 
@@ -1043,13 +1051,14 @@ class NativeValenceShell(nn.Module):
                 is_training=self.training,
             )
             alpha = route["alpha"]
-            eff_eng_drop = float(engram_dropout_override) if engram_dropout_override is not None else (0.20 if self.training else 0.0)
+            eff_eng_drop = float(engram_dropout_override) if engram_dropout_override is not None else (0.50 if self.training else 0.0)
             eng_emb = self.engram.fetch_embedding(
                 route_vec,
                 alpha,
                 engram_dropout=eff_eng_drop,
                 training=self.training and (eff_eng_drop > 0.0),
                 require_seen_gate=not self.training,
+                min_head_matches=max(2, self.cfg.engram_heads // 4),
             )
             engram_delta = self.engram_to_model(eng_emb.to(self.engram_to_model.weight.dtype)).float().unsqueeze(1)
         else:
@@ -1090,10 +1099,10 @@ class NativeValenceShell(nn.Module):
             s_prev = s
             if self.training and r < no_grad_steps:
                 with torch.no_grad():
-                    s = self._run_core_step(e, s_prev, r, cos, sin, alpha, engram_delta)
+                    s = self._run_core_step(e, s_prev, r, cos, sin, alpha, engram_delta, shell_start=prompt_start)
                 s = s.detach()
             else:
-                s = self._run_core_step(e, s_prev, r, cos, sin, alpha, engram_delta)
+                s = self._run_core_step(e, s_prev, r, cos, sin, alpha, engram_delta, shell_start=prompt_start)
             steps_taken = r + 1
 
             if return_telemetry and s_prev is not None:
@@ -1142,11 +1151,14 @@ class NativeValenceShell(nn.Module):
         input_ids: torch.Tensor,
         recurrence_steps: int = 6,
         answer_positions: Optional[torch.Tensor] = None,
+        step_grad_decay: float = 1.0,
     ) -> List[torch.Tensor]:
         """Return Coda logits at every recurrence step r = 1..R (zero CoT tokens; dense iterative supervision).
 
         When `answer_positions` (shape `(B,)`) is provided, projects ONLY `h[b, answer_positions[b]]`
         through `final_norm + lm_head`, returning `(B, V)` per step (saving ~97% lm_head FLOPs!).
+        `step_grad_decay < 1.0` damps opposing downstream gradients onto earlier latent states s_r
+        while preserving live 1-hop credit assignment.
         """
         bsz, seq_len = input_ids.shape
         r_steps = max(1, min(int(recurrence_steps), self.cfg.max_recurrence))
@@ -1158,8 +1170,13 @@ class NativeValenceShell(nn.Module):
         b_idx = torch.arange(bsz, device=input_ids.device) if answer_positions is not None else None
         s: Optional[torch.Tensor] = None
         step_logits: List[torch.Tensor] = []
+        decay = float(step_grad_decay)
         for r in range(r_steps):
-            u = e_n if s is None else self.input_adapter(torch.cat([self.core_in_norm(s), e_n], dim=-1))
+            if s is None:
+                u = e_n
+            else:
+                s_in = s if decay >= 1.0 else (decay * s + (1.0 - decay) * s.detach())
+                u = self.input_adapter(torch.cat([self.core_in_norm(s_in), e_n], dim=-1))
             u = u + self.step_embed.weight[r].to(u.dtype).view(1, 1, -1)
             s = u
             for blk in self.core:
@@ -1348,8 +1365,8 @@ class NativeValenceShell(nn.Module):
                 r_vac_p05 = 1.20
 
             if used_resonant:
-                # Scale-invariant spread expansion (1.18x intrinsic radius), bounded strictly below vacuum & swaps
-                r_cut = min(0.84 * r_vac_p05, max(r_max_cl + 0.04, 1.18 * r_max_cl))
+                # Scale-invariant spread expansion (1.14x intrinsic radius), guaranteed >= r_max_cl + 0.02
+                r_cut = max(r_max_cl + 0.02, min(0.83 * r_vac_p05, max(r_max_cl + 0.04, 1.14 * r_max_cl)))
             elif skill_mode:
                 r_cut = min(0.82 * r_vac_p05, max(r_max_cl + 0.05, 1.20 * r_max_cl))
             elif strict_subprotos:
@@ -1475,9 +1492,10 @@ class NativeValenceShell(nn.Module):
         lr: float = 4e-3,
         batch_size: int = 8,
         forced_orbital: Optional[int] = None,
-        engram_dropout: float = 0.20,
+        engram_dropout: float = 0.50,
         skill_mode: bool = False,
         strict_subprotos: bool = False,
+        early_stop_loss: float = 0.0,
         seed: int = 42,
     ) -> Dict[str, Any]:
         """Teach a new continual domain into a Native Orbital using R_deep latent resonance."""
@@ -1527,9 +1545,10 @@ class NativeValenceShell(nn.Module):
             p.requires_grad_(True)
         self.engram.tables.requires_grad_(True)
 
+        orb_wd = 1e-2 if skill_mode else 1e-4
         opt = torch.optim.AdamW(
             [
-                {"params": orb_core_params, "weight_decay": 1e-4},
+                {"params": orb_core_params, "weight_decay": orb_wd},
                 {"params": [self.engram.tables], "weight_decay": 0.0},
             ],
             lr=lr,
@@ -1567,10 +1586,13 @@ class NativeValenceShell(nn.Module):
             torch.nn.utils.clip_grad_norm_(orb_core_params + [self.engram.tables], 2.0)
             opt.step()
             last_loss = step_loss
+            if early_stop_loss > 0.0 and st >= 8 and last_loss <= early_stop_loss:
+                break
 
         self.eval()
-        for rv in route_vecs:
-            self.engram.mark_seen(rv.unsqueeze(0), branch_idx=orb_id)
+        if engram_dropout < 1.0:
+            for rv in route_vecs:
+                self.engram.mark_seen(rv.unsqueeze(0), branch_idx=orb_id)
         self._record_episodes_dedup(valid_seqs, orb_id)
         self.orbital_utility[orb_id] = max(float(self.orbital_utility[orb_id].item()), 0.35)
         self.orbital_myelin[orb_id] = min(0.50, float(self.orbital_utility[orb_id].item()))
@@ -1632,15 +1654,20 @@ class NativeValenceShell(nn.Module):
                 for blk in self.prelude:
                     e = blk(e, cos, sin)
                 rv = self._compute_route_vec(e, emb_raw=emb_raw, prompt_end=p_len)
-                eng_emb = self.engram.fetch_embedding(rv, alpha_one, engram_dropout=0.0, training=False, require_seen_gate=True)
+                eng_emb = self.engram.fetch_embedding(
+                    rv, alpha_one, engram_dropout=0.0, training=False, require_seen_gate=True,
+                    min_head_matches=max(2, self.cfg.engram_heads // 4),
+                )
                 eng_delta = self.engram_to_model(eng_emb.to(self.engram_to_model.weight.dtype)).float().unsqueeze(1)
-                s1 = self._run_core_step(e, None, 0, cos, sin, alpha_one, eng_delta)
-                h1 = s1
-                for blk in self.coda:
-                    h1 = blk(h1, cos, sin)
-                cached_h.append(h1[0, p_len - 1 : -1, :].detach().float())
-                cached_y.append(x[0, p_len:].detach())
-                cached_t.append(t_logits[0, p_len - 1 : -1, :].detach().float())
+                # Cache BOTH engram_on AND engram_off basal states so distilled R=1 reflex generalizes to paraphrases!
+                for cur_ed in (eng_delta, None):
+                    s1 = self._run_core_step(e, None, 0, cos, sin, alpha_one, cur_ed)
+                    h1 = s1
+                    for blk in self.coda:
+                        h1 = blk(h1, cos, sin)
+                    cached_h.append(h1[0, p_len - 1 : -1, :].detach().float())
+                    cached_y.append(x[0, p_len:].detach())
+                    cached_t.append(t_logits[0, p_len - 1 : -1, :].detach().float())
 
         h_all = torch.cat(cached_h, dim=0)  # (N_ans, d)
         y_all = torch.cat(cached_y, dim=0)  # (N_ans,)
@@ -2113,10 +2140,11 @@ class NativeValenceShell(nn.Module):
         verified_span_tokens: Optional[int] = None,
         train_steps: int = 60,
         lr: float = 5e-3,
-        engram_dropout: float = 0.50,
+        engram_dropout: Optional[float] = None,
         skill_mode: bool = True,
-        distill_to_r1: bool = True,
+        distill_to_r1: bool = False,
         min_mastery_for_myelin: float = 0.75,
+        early_stop_loss: float = 0.0,
         seed: int = 42,
     ) -> Dict[str, Any]:
         """Multi-round RLVR bootstrapping with verified-span truncation & mastery-gated myelination.
@@ -2200,15 +2228,17 @@ class NativeValenceShell(nn.Module):
                 break
 
             verified_seqs = list(solved_map.values())
+            eff_rlvr_edrop = (1.0 if skill_mode else 0.50) if engram_dropout is None else float(engram_dropout)
             learn_res = self.learn_domain_batch(
                 verified_seqs,
-                steps=train_steps if rd == 0 else max(25, train_steps // 2),
+                steps=train_steps if rd == 0 else max(20, train_steps // 2),
                 recurrence_steps=r_explore,
                 lr=lr,
                 batch_size=min(8, len(verified_seqs)),
                 forced_orbital=orb_id,
-                engram_dropout=engram_dropout,
+                engram_dropout=eff_rlvr_edrop,
                 skill_mode=skill_mode,
+                early_stop_loss=early_stop_loss,
                 seed=seed + rd * 101,
             )
             orb_id = int(learn_res["orbital"])

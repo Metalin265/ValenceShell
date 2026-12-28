@@ -1188,17 +1188,24 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
         )
         self.subject_match_floor = float(subject_match_floor)
         self.auto_calibrate_thresholds = bool(auto_calibrate_thresholds)
+        self._cal_subject_floor: Optional[float] = None
         self._cal_conflict_thresh: Optional[float] = None
         self.register_buffer("self_nll_mu", torch.tensor(4.0))
         self.register_buffer("self_nll_std", torch.tensor(1.0))
+        self.register_buffer("self_ent_mu", torch.tensor(3.5))
+        self.register_buffer("self_ent_std", torch.tensor(1.0))
 
     @torch.no_grad()
     def calibrate(self, self_records: Sequence[Dict[str, Any]]) -> None:
         super().calibrate(self_records)
         dev = self.damp_mu.device
-        nlls = torch.stack([_extract_pred_stats(r, dev)[0] for r in self_records])
+        ps_mat = torch.stack([_extract_pred_stats(r, dev) for r in self_records], dim=0)
+        nlls = ps_mat[:, 0]
+        ents = ps_mat[:, 3]
         self.self_nll_mu.fill_(float(nlls.mean().item()))
-        self.self_nll_std.fill_(max(0.50, float(nlls.std(unbiased=False).item())))
+        self.self_nll_std.fill_(max(0.65, float(nlls.std(unbiased=False).item())))
+        self.self_ent_mu.fill_(float(ents.mean().item()))
+        self.self_ent_std.fill_(max(0.35, float(ents.std(unbiased=False).item())))
         if self.auto_calibrate_thresholds and len(self_records) >= 8:
             vecs18, vecs24 = [], []
             for r in self_records:
@@ -1211,22 +1218,24 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
             S18_off = S18.clone()
             S18_off.fill_diagonal_(-10.0)
             q18 = float(torch.quantile(S18_off.max(dim=1).values, 0.85).item())
-            self.subject_match_floor = min(0.80, max(0.55, q18 + 0.04))
+            self._cal_subject_floor = min(0.72, max(0.50, q18 + 0.04))
+            self.subject_match_floor = self._cal_subject_floor
             S = 0.5 * (S18 + A24 @ A24.T)
             S.fill_diagonal_(-10.0)
             S = S.masked_fill(S18 >= self.subject_match_floor, -10.0)
             top1 = S.max(dim=1).values
             valid = top1[top1 > -5.0]
             q = float(torch.quantile(valid, 1.0 - self.conflict_alpha_fpr).item()) if valid.numel() > 0 else 0.65
-            self._cal_conflict_thresh = min(0.855, max(0.58, q + 0.04))
+            self._cal_conflict_thresh = min(0.855, max(0.58, q + 0.02))
 
     @torch.no_grad()
     def evaluate(self, record: Dict[str, Any], update_memory: bool = True) -> GateDecision:
         if self.auto_calibrate_thresholds and self._is_calibrated:
             ps = _extract_pred_stats(record, self.damp_mu.device)
             z_nll = (float(ps[0].item()) - float(self.self_nll_mu.item())) / float(self.self_nll_std.item())
-            # Extreme >4.5-sigma mean_nll catches non-repeating gibberish without flagging clean novel facts!
-            if z_nll > 4.5:
+            z_ent = (float(ps[3].item()) - float(self.self_ent_mu.item())) / float(self.self_ent_std.item())
+            # Joint NLL + entropy guard catches non-repeating gibberish while letting short technical facts pass!
+            if z_nll > 6.0 or (z_nll > 5.0 and z_ent > 2.0):
                 return GateDecision(
                     accepted=False,
                     danger_score=z_nll,
@@ -1253,24 +1262,22 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
         A18 = torch.stack(self._anchors_18, dim=0)
         A24 = torch.stack(self._anchors_24, dim=0)
         S18 = A18 @ A18.T
-        if self.auto_calibrate_thresholds:
-            # Adapt subject_match_floor & conflict threshold to the true isotropy of the backbone
-            # (anisotropic Gemma-3 -> ~0.80; isotropic Native d_route -> ~0.60-0.68)!
-            S18_off = S18.clone()
-            S18_off.fill_diagonal_(-10.0)
-            top1_s18 = S18_off.max(dim=1).values
-            q18 = float(torch.quantile(top1_s18, 0.85).item())
-            self.subject_match_floor = min(0.80, max(0.58, q18 + 0.04))
         S = 0.5 * (S18 + A24 @ A24.T)
         S.fill_diagonal_(-10.0)
-        # Calibrate LOO null quantile on distinct-subject anchor pairs
-        S = S.masked_fill(S18 >= self.subject_match_floor, -10.0)
-        top1 = S.max(dim=1).values
-        valid = top1[top1 > -5.0]
         if self.auto_calibrate_thresholds:
-            q = float(torch.quantile(valid, 1.0 - self.conflict_alpha_fpr).item()) if valid.numel() > 0 else 0.68
-            self._eff_conflict_thresh = min(0.855, max(0.60, q + 0.04))
+            # Preserve neutral-calibrated subject_match_floor (never let same-entity sibling anchors
+            # push subject_match_floor up to 0.80!), and set LOO conflict threshold cleanly from distinct facts.
+            if self._cal_subject_floor is not None:
+                self.subject_match_floor = self._cal_subject_floor
+            top1 = S.max(dim=1).values
+            q = float(torch.quantile(top1, 1.0 - self.conflict_alpha_fpr).item())
+            base_cal = self._cal_conflict_thresh if self._cal_conflict_thresh is not None else 0.62
+            self._eff_conflict_thresh = min(0.80, max(base_cal, q + 0.01))
         else:
+            # Calibrate LOO null quantile on distinct-subject anchor pairs
+            S = S.masked_fill(S18 >= self.subject_match_floor, -10.0)
+            top1 = S.max(dim=1).values
+            valid = top1[top1 > -5.0]
             q = float(torch.quantile(valid, 1.0 - self.conflict_alpha_fpr).item()) if valid.numel() > 0 else 0.83
             self._eff_conflict_thresh = min(0.855, max(0.82, q))
         return self._eff_conflict_thresh
