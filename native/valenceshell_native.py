@@ -28,6 +28,7 @@ Scales cleanly via `NativeValenceConfig`:
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
+import gc
 import math
 import random
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -3695,6 +3696,7 @@ class NativeValenceShell(nn.Module):
         growth_delta_d_ff: int = 256,
         growth_schedule: Optional[Sequence[int]] = None,
         always_expand_on_promote: bool = False,
+        max_core_d_ff: Optional[int] = None,
         recycle_shells: bool = True,
         seed: int = 42,
     ) -> Dict[str, Any]:
@@ -3790,7 +3792,11 @@ class NativeValenceShell(nn.Module):
         self.eval()
         # Use immutable Gen-0 reference teachers when provided (zero cumulative telephone-game drift!),
         # else capture fresh teachers from current Gen-g Proton.
-        if ref_teachers is not None and int(ref_teachers.get("r_teacher", -1)) == r_t:
+        if (
+            ref_teachers is not None
+            and int(ref_teachers.get("r_teacher", -1)) == r_t
+            and abs(float(ref_teachers.get("temperature", -1.0)) - float(temperature)) < 1e-6
+        ):
             teacher_base_probs = [(x.to(dev), p, idx, tl) for x, p, idx, tl in ref_teachers.get("base_rt", [])]
             teacher_base_probs_r1 = [(x.to(dev), p, idx, tl) for x, p, idx, tl in ref_teachers.get("base_r1", [])]
             teacher_chatml = [(x.to(dev), pl, p, idx, tl) for x, pl, p, idx, tl in ref_teachers.get("chatml_rt", [])]
@@ -4004,14 +4010,17 @@ class NativeValenceShell(nn.Module):
             opt_recur = _map_group(recur_ctrl_params)
             opt_all_params = opt_core_mlp + opt_core_attn + opt_coda + opt_recur
 
-            # Protect Coda->lm_head interface (0.15x LR) on upcycled pretrained LLMs so Core absorbs new knowledge!
+            # Protect Coda->lm_head & Core Attention on upcycled LLMs so new zero-init FFN neurons absorb the wave!
             coda_mult = 0.15 if self.cfg.upcycled_identity_r1 else (0.30 if expanded_old_dff is not None else 1.0)
             if expanded_old_dff is not None:
+                exp_attn = 0.10 if self.cfg.upcycled_identity_r1 else 0.30
+                exp_coda = 0.05 if self.cfg.upcycled_identity_r1 else min(0.30, coda_mult)
+                exp_recur = 0.10 if self.cfg.upcycled_identity_r1 else 0.15
                 param_groups = [
                     {"params": opt_core_mlp, "lr": run_lr * 2.0, "lr_mult": 2.0},
-                    {"params": opt_core_attn, "lr": run_lr * 0.30, "lr_mult": 0.30},
-                    {"params": opt_coda, "lr": run_lr * min(0.30, coda_mult), "lr_mult": min(0.30, coda_mult)},
-                    {"params": opt_recur, "lr": run_lr * 0.15, "lr_mult": 0.15},
+                    {"params": opt_core_attn, "lr": run_lr * exp_attn, "lr_mult": exp_attn},
+                    {"params": opt_coda, "lr": run_lr * exp_coda, "lr_mult": exp_coda},
+                    {"params": opt_recur, "lr": run_lr * exp_recur, "lr_mult": exp_recur},
                 ]
             else:
                 param_groups = [
@@ -4053,7 +4062,7 @@ class NativeValenceShell(nn.Module):
                         s_loss = (eff_skill_ce + skill_kl_weight) * ce
                     (s_loss / float(len(mb_s))).backward()
 
-                # (b) Prior-gen coreset anchor (prevents Gen-1 forgetting during Gen-2 promotion!)
+                # (b) Prior-gen coreset anchor (keep at base skill_ce_weight — do NOT over-boost vs ChatML KL!)
                 if teacher_coreset:
                     if st_i % max(1, (len(c_order) + 3) // 4) == 0:
                         rng.shuffle(c_order)
@@ -4064,7 +4073,7 @@ class NativeValenceShell(nn.Module):
                         y_ans = xc[0, pl_c:]
                         ce_c = F.cross_entropy(ans_lg, y_ans)
                         kl_c = _kl_against_packed(ans_lg, p_c, idx_c, tail_c)
-                        ((eff_skill_ce * ce_c + skill_kl_weight * kl_c) / float(len(mb_c))).backward()
+                        ((skill_ce_weight * ce_c + skill_kl_weight * kl_c) / float(len(mb_c))).backward()
 
                 # (c) Pure exact Residual-Tail KL base anchor on BOTH R=r_t and R=1 (when r_t > 1)
                 if teacher_base_probs and base_kl_weight > 0.0:
@@ -4130,13 +4139,15 @@ class NativeValenceShell(nn.Module):
                             _eff_w(blk.mlp.gate_proj.weight)[:expanded_old_dff].lerp_(og, 0.80)
                             _eff_w(blk.mlp.up_proj.weight)[:expanded_old_dff].lerp_(ou, 0.80)
                             _eff_w(blk.mlp.down_proj.weight)[:, :expanded_old_dff].lerp_(od, 0.80)
+                    del old_ffn_snaps
+                    old_ffn_snaps = None
 
                 if use_fp32_master:
                     with torch.no_grad():
                         for p_orig, m_p in master_pairs:
                             p_orig.data.copy_(m_p.data.to(p_orig.dtype))
 
-                # Early-stop as soon as all acceptance gates pass cleanly (prevents unnecessary Core drift!)
+                # Early-stop only with strict 0.60x drift headroom (prevents step-by-step ratchet across 10 gens!)
                 if (st_i + 1) >= 20 and (st_i + 1) % 20 == 0 and (st_i + 1) < run_steps:
                     p_chk, p1_chk, cm_chk, cm1_chk, s_chk, c_chk = _eval_pure_proton()
                     d_chk = max(
@@ -4147,7 +4158,12 @@ class NativeValenceShell(nn.Module):
                         (cm_chk - chatml_nll_pre) if chatml_seqs else 0.0,
                         (cm1_chk - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
                     )
-                    if d_chk <= max_ppl_drift and dcm_chk <= max_chatml_nll_drift and s_chk >= min_skill_acc and c_chk >= min_coreset_acc:
+                    if (
+                        d_chk <= (0.60 * max_ppl_drift if max_ppl_drift > 0 else max_ppl_drift)
+                        and dcm_chk <= (0.60 * max_chatml_nll_drift if max_chatml_nll_drift > 0 else max_chatml_nll_drift)
+                        and s_chk >= min_skill_acc
+                        and c_chk >= min_coreset_acc
+                    ):
                         return p_chk, p1_chk, cm_chk, cm1_chk, s_chk, c_chk
                     self.train()
             return _eval_pure_proton()
@@ -4168,16 +4184,15 @@ class NativeValenceShell(nn.Module):
             ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = (
                 base_ppl_pre, base_ppl_pre_r1, chatml_nll_pre, chatml_nll_pre_r1, 0.0, 0.0
             )
-            ppl_drift, ppl_drift_r1, chatml_drift = 0.0, 0.0, 0.0
+            ppl_drift, ppl_drift_r1, chatml_drift_rt, chatml_drift_r1, chatml_drift = 0.0, 0.0, 0.0, 0.0, 0.0
         else:
             ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(steps, lr, seed)
             ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
             ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
             ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
-            chatml_drift = max(
-                (cm_post - chatml_nll_pre) if chatml_seqs else 0.0,
-                (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
-            )
+            chatml_drift_rt = (cm_post - chatml_nll_pre) if chatml_seqs else 0.0
+            chatml_drift_r1 = (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0
+            chatml_drift = max(chatml_drift_rt, chatml_drift_r1)
             accepted = (
                 (ppl_drift <= max_ppl_drift)
                 and (chatml_drift <= max_chatml_nll_drift)
@@ -4186,20 +4201,29 @@ class NativeValenceShell(nn.Module):
             )
 
         if (not accepted) and allow_capacity_growth and eff_schedule:
+            orig_dff_base = int(snap_pre["core_d_ff"])
             for g_stage, delta_dff in enumerate(eff_schedule):
+                if max_core_d_ff is not None and (orig_dff_base + delta_dff) > int(max_core_d_ff):
+                    eff_delta = max(0, int(max_core_d_ff) - orig_dff_base)
+                    if eff_delta <= 0:
+                        break
+                    delta_dff = eff_delta
                 _restore_core_coda(snap_pre)
+                if g_stage > 0:
+                    gc.collect()
+                    if dev.type == "cuda":
+                        torch.cuda.empty_cache()
                 expanded_info = self.expand_proton_ffn_width(delta_dff)
-                stage_steps = int(steps * (1.0 + 0.35 * g_stage)) if always_expand_on_promote else int(steps * (1.5 + 0.25 * g_stage))
+                stage_steps = int(steps * (1.2 + 0.30 * g_stage)) if always_expand_on_promote else int(steps * (1.5 + 0.25 * g_stage))
                 ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
                     stage_steps, lr, seed + 77 + g_stage * 31, expanded_old_dff=int(expanded_info["old_d_ff"])
                 )
                 ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
                 ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
                 ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
-                chatml_drift = max(
-                    (cm_post - chatml_nll_pre) if chatml_seqs else 0.0,
-                    (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
-                )
+                chatml_drift_rt = (cm_post - chatml_nll_pre) if chatml_seqs else 0.0
+                chatml_drift_r1 = (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0
+                chatml_drift = max(chatml_drift_rt, chatml_drift_r1)
                 accepted = (
                     (ppl_drift <= max_ppl_drift)
                     and (chatml_drift <= max_chatml_nll_drift)
@@ -4214,6 +4238,8 @@ class NativeValenceShell(nn.Module):
                         "accepted": accepted,
                         "ppl_drift": round(ppl_drift, 4),
                         "chatml_nll_drift": round(chatml_drift, 4),
+                        "chatml_nll_drift_r1": round(chatml_drift_r1, 4),
+                        "chatml_nll_drift_r2": round(chatml_drift_rt, 4),
                         "skill_acc": round(skill_acc, 3),
                         "coreset_acc": round(coreset_acc, 3),
                     }
@@ -4236,6 +4262,8 @@ class NativeValenceShell(nn.Module):
                 "ppl_drift": round(ppl_drift, 4),
                 "ppl_drift_r1": round(ppl_drift_r1, 4),
                 "chatml_nll_drift": round(chatml_drift, 4),
+                "chatml_nll_drift_r1": round(chatml_drift_r1, 4),
+                "chatml_nll_drift_r2": round(chatml_drift_rt, 4),
                 "skill_acc": round(skill_acc, 3),
                 "coreset_acc": round(coreset_acc, 3),
                 "expanded": expanded_info,
@@ -4279,33 +4307,7 @@ class NativeValenceShell(nn.Module):
                 self.router._invalidate_cache()
 
             # FM-14: Re-calibrate immune_gate on new Core/Coda (Prelude + vacuum_basis stay untouched!)
-            immune_recalibrated = False
-            if neutral_cal_ids is not None and len(neutral_cal_ids) >= 8:
-                self.immune_centered.fill_(False)
-                raw_recs = [self._extract_immune_record(ids_i) for ids_i in list(neutral_cal_ids)[:128]]
-                for st_idx in range(5):
-                    st_mu = torch.stack([r["layer_means"][st_idx] for r in raw_recs], dim=0).mean(dim=0)
-                    lt_mu = torch.stack([r["layer_lasts"][st_idx] for r in raw_recs], dim=0).mean(dim=0)
-                    self.immune_stage_means[st_idx].copy_(st_mu.to(self.immune_stage_means.dtype))
-                    self.immune_last_means[st_idx].copy_(lt_mu.to(self.immune_last_means.dtype))
-                self.immune_centered.fill_(True)
-                imm_recs = [
-                    {
-                        "layer_means": {i: r["layer_means"][i] - self.immune_stage_means[i].to(r["layer_means"][i].device).float() for i in range(5)},
-                        "layer_lasts": {i: r["layer_lasts"][i] - self.immune_last_means[i].to(r["layer_lasts"][i].device).float() for i in range(5)},
-                        "pred_stats": r["pred_stats"],
-                        "subject_vec": r["subject_vec"],
-                    }
-                    for r in raw_recs
-                ]
-                self.immune_gate.calibrate(imm_recs)
-                # Refresh immune_gate anchors & quarantine in the new Gen-(g+1) Core/Coda coordinates (FM-14!)
-                self.immune_gate.reset_anchors_and_quarantine()
-                for ids_a, _pl_a in self.promoted_coreset:
-                    self.register_hygiene_anchor(ids_a)
-                for ids_e, _pl_e, _bid_e in self.episodic_buffer:
-                    self.register_hygiene_anchor(ids_e)
-                immune_recalibrated = True
+            immune_recalibrated = self.recalibrate_immune_gate_only(neutral_cal_ids)
 
         return {
             "promoted": True,
@@ -4321,6 +4323,8 @@ class NativeValenceShell(nn.Module):
             "ppl_drift": round(ppl_drift, 4),
             "ppl_drift_r1": round(ppl_drift_r1, 4),
             "chatml_nll_drift": round(chatml_drift, 4),
+            "chatml_nll_drift_r1": round(chatml_drift_r1, 4),
+            "chatml_nll_drift_r2": round(chatml_drift_rt, 4),
             "skill_acc": round(skill_acc, 3),
             "coreset_acc": round(coreset_acc, 3),
             "coreset_size": len(self.promoted_coreset),
@@ -4328,6 +4332,37 @@ class NativeValenceShell(nn.Module):
             "growth_attempts": growth_attempts,
             "immune_recalibrated": immune_recalibrated,
         }
+
+    @torch.no_grad()
+    def recalibrate_immune_gate_only(self, neutral_cal_ids: Optional[Sequence[torch.Tensor]]) -> bool:
+        """Re-calibrate immune_gate & anchors on current Core/Coda WITHOUT overwriting `vacuum_basis` (FM-14)."""
+        if neutral_cal_ids is None or len(neutral_cal_ids) < 8:
+            return False
+        self.eval()
+        self.immune_centered.fill_(False)
+        raw_recs = [self._extract_immune_record(ids_i) for ids_i in list(neutral_cal_ids)[:128]]
+        for st_idx in range(5):
+            st_mu = torch.stack([r["layer_means"][st_idx] for r in raw_recs], dim=0).mean(dim=0)
+            lt_mu = torch.stack([r["layer_lasts"][st_idx] for r in raw_recs], dim=0).mean(dim=0)
+            self.immune_stage_means[st_idx].copy_(st_mu.to(self.immune_stage_means.dtype))
+            self.immune_last_means[st_idx].copy_(lt_mu.to(self.immune_last_means.dtype))
+        self.immune_centered.fill_(True)
+        imm_recs = [
+            {
+                "layer_means": {i: r["layer_means"][i] - self.immune_stage_means[i].to(r["layer_means"][i].device).float() for i in range(5)},
+                "layer_lasts": {i: r["layer_lasts"][i] - self.immune_last_means[i].to(r["layer_lasts"][i].device).float() for i in range(5)},
+                "pred_stats": r["pred_stats"],
+                "subject_vec": r["subject_vec"],
+            }
+            for r in raw_recs
+        ]
+        self.immune_gate.calibrate(imm_recs)
+        self.immune_gate.reset_anchors_and_quarantine()
+        for ids_a, _pl_a in self.promoted_coreset:
+            self.register_hygiene_anchor(ids_a)
+        for ids_e, _pl_e, _bid_e in self.episodic_buffer:
+            self.register_hygiene_anchor(ids_e)
+        return True
 
     # --------------------------------------------------------------------------
     # Verifiable RLVR Sandbox Apprenticeship — Production GRPO + Schulman k3 KL Tether (FM-19)
