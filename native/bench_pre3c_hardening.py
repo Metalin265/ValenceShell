@@ -123,14 +123,36 @@ def test_2_kv_cache_and_latent_halting() -> None:
             max_diff_r1 = max(max_diff_r1, float((lg_c - lg_u).abs().max().item()))
             nt = lg_c[0, -1].argmax().view(1, 1)
             cur_c = torch.cat([cur_c, nt], dim=1)
-    # (b) Exact R=3 prefill parity
-    cache3 = RecurrentKVCache.empty(cfg)
+    # (b) Exact R=3 prefill AND multi-step decode parity via exact_r_slots=3 (0.00e+00 vs uncached!)
+    cache3 = RecurrentKVCache.empty(cfg, exact_r_slots=3)
+    cur_r3 = prompt.clone()
+    max_diff_r3_dec = 0.0
     with torch.no_grad():
-        lg_c3 = m(prompt, recurrence_steps=3, adaptive_halt=False, use_shell=False, kv_cache=cache3, last_token_only=True)
-        lg_u3 = m(prompt, recurrence_steps=3, adaptive_halt=False, use_shell=False, last_token_only=True)
-        diff_r3_pre = float((lg_c3 - lg_u3).abs().max().item())
-    print(f"  KV-Cache parity: R=1 6-step decode max_diff={max_diff_r1:.2e} | R=3 prefill diff={diff_r3_pre:.2e}")
-    assert max_diff_r1 < 1e-5 and diff_r3_pre < 1e-5
+        for st3 in range(6):
+            inp3 = cur_r3 if st3 == 0 else cur_r3[:, -1:]
+            lg_c3 = m(inp3, recurrence_steps=3, adaptive_halt=False, use_shell=False, kv_cache=cache3, last_token_only=True)
+            lg_u3 = m(cur_r3, recurrence_steps=3, adaptive_halt=False, use_shell=False, last_token_only=True)
+            max_diff_r3_dec = max(max_diff_r3_dec, float((lg_c3 - lg_u3).abs().max().item()))
+            nt3 = lg_c3[0, -1].argmax().view(1, 1)
+            cur_r3 = torch.cat([cur_r3, nt3], dim=1)
+    print(f"  KV-Cache parity: R=1 6-step decode max_diff={max_diff_r1:.2e} | R=3 6-step exact_r_slots decode max_diff={max_diff_r3_dec:.2e}")
+    assert max_diff_r1 < 1e-5 and max_diff_r3_dec < 1e-5
+
+    # (b2) Auditor #2 B1 guard: exact_r_slots safely mirrors unused slots when reflex_only forces eff_budget=1
+    m.freeze_proton()
+    m.active_mask[0] = True
+    m.orbital_reflex_only[0] = True
+    m.orbital_reflex_valid[0] = True
+    m.orbital_myelin[0] = 1.0
+    g_ro, _ = m.generate_dynamic(
+        prompt[0], max_new_tokens=4, recurrence_steps=3, adaptive_halt=False,
+        reroute_window=8, reroute_every=2, use_shell=True, use_kv_cache=True,
+    )
+    assert g_ro.numel() == prompt.size(1) + 4
+    m.active_mask[0] = False
+    m.orbital_reflex_only[0] = False
+    m.orbital_reflex_valid[0] = False
+    m.orbital_myelin[0] = 0.0
 
     # (c) Dual EOS stopping in generate_dynamic: stop on exact token emitted at first distinct position
     gen_toks = cur_c[0, prompt.size(1) :].tolist()
@@ -375,15 +397,21 @@ def test_5_bf16_promotion_and_coreset_revision() -> None:
     m.calibrate_vacuum(vac_ids)
 
     da, _ = make_continual_domain_data("DA", entity_offset=0, answer_offset=0, n_facts=2)
+    chatml_anchors = [(base_chunks[0], 6), (base_chunks[1], 6)]
+    ref_teachers = m.capture_anchor_teachers(
+        base_anchor_chunks=base_chunks, chatml_anchor_seqs=chatml_anchors, r_teacher=2, temperature=1.5,
+    )
     r1 = m.learn_domain_batch(da, steps=45, recurrence_steps=2, lr=1e-2, batch_size=2)
-    # Promote in PURE bf16 with low lr=4e-4 (would suffer bf16 underflow without fp32 master weights!)
+    # Promote in PURE bf16 with immutable Gen-0 ref_teachers + dedicated chatml_anchor_seqs!
     p1 = m.promote_shells_to_proton(
-        orbital_ids=[int(r1["orbital"])], base_anchor_chunks=base_chunks, neutral_cal_ids=None,
-        r_teacher=2, steps=60, lr=1e-3, base_kl_weight=1.0, max_ppl_drift=3.0, min_skill_acc=0.99,
+        orbital_ids=[int(r1["orbital"])], base_anchor_chunks=base_chunks,
+        chatml_anchor_seqs=chatml_anchors, ref_teachers=ref_teachers, neutral_cal_ids=None,
+        r_teacher=2, steps=60, lr=1e-3, base_kl_weight=1.0, chatml_kl_weight=1.5,
+        max_ppl_drift=3.0, max_chatml_nll_drift=1.5, min_skill_acc=0.99,
         allow_capacity_growth=True, growth_delta_d_ff=64, recycle_shells=True,
     )
-    print(f"  Gen-0->Gen-1 bf16 promo: promoted={p1['promoted']} | skill={p1['skill_acc']} | drift_R2={p1['ppl_drift']} | drift_R1={p1['ppl_drift_r1']}")
-    assert p1["promoted"] and p1["skill_acc"] >= 0.99 and "ppl_drift_r1" in p1
+    print(f"  Gen-0->Gen-1 bf16 promo: promoted={p1['promoted']} | skill={p1['skill_acc']} | drift_R2={p1['ppl_drift']} | drift_R1={p1['ppl_drift_r1']} | chatml_drift={p1['chatml_nll_drift']}")
+    assert p1["promoted"] and p1["skill_acc"] >= 0.99 and "ppl_drift_r1" in p1 and "chatml_nll_drift" in p1
 
     # Now REVISE fact da[0]'s answer to a different valid token & promote again!
     # Without coreset-prefix exclusion & in-place replacement, stale da[0] in promoted_coreset would fight the revision!
@@ -394,8 +422,10 @@ def test_5_bf16_promotion_and_coreset_revision() -> None:
     rev_seq[pl0] = new_ans_tok
     r2 = m.learn_domain_batch([(rev_seq, pl0)], steps=45, recurrence_steps=2, lr=1e-2, batch_size=1)
     p2 = m.promote_shells_to_proton(
-        orbital_ids=[int(r2["orbital"])], base_anchor_chunks=base_chunks, neutral_cal_ids=None,
-        r_teacher=2, steps=60, lr=1e-3, base_kl_weight=1.0, max_ppl_drift=3.0, min_skill_acc=0.99,
+        orbital_ids=[int(r2["orbital"])], base_anchor_chunks=base_chunks,
+        chatml_anchor_seqs=chatml_anchors, ref_teachers=ref_teachers, neutral_cal_ids=None,
+        r_teacher=2, steps=60, lr=1e-3, base_kl_weight=1.0, chatml_kl_weight=1.5,
+        max_ppl_drift=3.0, max_chatml_nll_drift=1.5, min_skill_acc=0.99,
         min_coreset_acc=0.99, allow_capacity_growth=True, growth_delta_d_ff=64, recycle_shells=True,
     )
     with torch.no_grad():

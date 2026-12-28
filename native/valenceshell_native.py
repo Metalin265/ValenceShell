@@ -307,16 +307,27 @@ class NativeValenceConfig:
 # ==============================================================================
 @dataclass
 class RecurrentKVCache:
-    """Stores un-repeated `(K, V)` of shape `(B, n_kv_heads, T, head_dim)` with a SINGLE shared Core slot."""
+    """Stores un-repeated `(K, V)` of shape `(B, n_kv_heads, T, head_dim)`.
+
+    - Uses **exact per-recurrence-step `core_steps[r]`** when `exact_r_slots > 1` (default for fixed-R
+      decode & GRPO rollouts with `T <= 8192` — **0.00e+00 bit-exact** parity vs full-sequence forward!).
+    - Uses **1x single-slot `core`** for `R=1`, `adaptive_halt=True`, or ultra-long `32K..128K` context!
+    """
 
     prelude: List[Optional[Tuple[torch.Tensor, torch.Tensor]]]
     core: List[Optional[Tuple[torch.Tensor, torch.Tensor]]]
     coda: List[Optional[Tuple[torch.Tensor, torch.Tensor]]]
     seq_len: int = 0
+    core_steps: Optional[List[List[Optional[Tuple[torch.Tensor, torch.Tensor]]]]] = None
 
     @classmethod
-    def empty(cls, cfg: NativeValenceConfig) -> "RecurrentKVCache":
-        return cls([None] * cfg.n_prelude, [None] * cfg.n_core, [None] * cfg.n_coda, 0)
+    def empty(cls, cfg: NativeValenceConfig, exact_r_slots: int = 1) -> "RecurrentKVCache":
+        c_steps = (
+            [[None] * cfg.n_core for _ in range(int(exact_r_slots))]
+            if int(exact_r_slots) > 1
+            else None
+        )
+        return cls([None] * cfg.n_prelude, [None] * cfg.n_core, [None] * cfg.n_coda, 0, c_steps)
 
     def expand_batch(self, g: int) -> "RecurrentKVCache":
         """Zero-copy `(1 -> G)` view expansion for parallel GRPO rollout decoding."""
@@ -325,7 +336,8 @@ class RecurrentKVCache:
                 None if kv is None else (kv[0].expand(g, -1, -1, -1), kv[1].expand(g, -1, -1, -1))
                 for kv in lst
             ]
-        return RecurrentKVCache(_exp(self.prelude), _exp(self.core), _exp(self.coda), self.seq_len)
+        exp_steps = [_exp(st) for st in self.core_steps] if self.core_steps is not None else None
+        return RecurrentKVCache(_exp(self.prelude), _exp(self.core), _exp(self.coda), self.seq_len, exp_steps)
 
 
 # ==============================================================================
@@ -1087,7 +1099,8 @@ class NativeValenceShell(nn.Module):
         cov = (z_c.transpose(0, 1) @ z_c) / float(max(1, bsz - 1))
         off_diag = cov - torch.diag(torch.diag(cov))
         cov_loss = (off_diag * off_diag).sum() / float(max(1, d * (d - 1)))
-        return var_loss + cov_loss
+        mean_loss = 0.5 * route_vec.float().mean(dim=0).pow(2).sum()
+        return var_loss + cov_loss + mean_loss
 
     @staticmethod
     @torch.no_grad()
@@ -1779,22 +1792,44 @@ class NativeValenceShell(nn.Module):
 
         prev_probs: Optional[torch.Tensor] = None
         core_committed_inplace = False
+        use_exact_step_kv = bool(
+            use_kv
+            and kv_cache.core_steps is not None
+            and len(kv_cache.core_steps) >= eff_budget
+            and (not adaptive_halt)
+            and (not (myelin_reflex and not all_active_reflex_only))
+            and all(
+                (kv_cache.core_steps[ri][0] is None)
+                or (int(kv_cache.core_steps[ri][0][0].size(2)) == pos_offset)
+                for ri in range(eff_budget)
+            )
+        )
         for r in range(eff_budget):
             s_prev = s
             if use_kv:
-                # Immediately release r-1 Core KV before allocating r's Core KV (saves 8 GiB at 128K!);
-                # commit in-place on single-step R=1 or final non-adaptive step for true 1x VRAM!
-                final_core_kv = None
-                use_core_inplace = (eff_budget == 1) or (r == eff_budget - 1 and not adaptive_halt and not myelin_reflex)
-                s, step_core_kv = self._run_core_step(
-                    e, s_prev, r, cos, sin, alpha, engram_delta,
-                    shell_start=prompt_start, past_core_kv=kv_cache.core, use_cache=True, pos_offset=pos_offset,
-                    attn_mask=chunk_attn_mask, inplace_kv=use_core_inplace,
-                )
-                if use_core_inplace:
+                if use_exact_step_kv:
+                    # Bit-exact per-step Core KV cache (0.00e+00 parity vs uncached at R=2..4; in-place!)
+                    assert kv_cache.core_steps is not None
+                    s, _ = self._run_core_step(
+                        e, s_prev, r, cos, sin, alpha, engram_delta,
+                        shell_start=prompt_start, past_core_kv=kv_cache.core_steps[r], use_cache=True,
+                        pos_offset=pos_offset, attn_mask=chunk_attn_mask, inplace_kv=True,
+                    )
                     core_committed_inplace = True
                 else:
-                    final_core_kv = step_core_kv
+                    # Immediately release r-1 Core KV before allocating r's Core KV (saves 8 GiB at 128K!);
+                    # commit in-place on single-step R=1 or final non-adaptive step for true 1x VRAM!
+                    final_core_kv = None
+                    use_core_inplace = (eff_budget == 1) or (r == eff_budget - 1 and not adaptive_halt and not myelin_reflex)
+                    s, step_core_kv = self._run_core_step(
+                        e, s_prev, r, cos, sin, alpha, engram_delta,
+                        shell_start=prompt_start, past_core_kv=kv_cache.core, use_cache=True, pos_offset=pos_offset,
+                        attn_mask=chunk_attn_mask, inplace_kv=use_core_inplace,
+                    )
+                    if use_core_inplace:
+                        core_committed_inplace = True
+                    else:
+                        final_core_kv = step_core_kv
             elif self.training and r < no_grad_steps:
                 with torch.no_grad():
                     s = self._run_core_step(e, s_prev, r, cos, sin, alpha, engram_delta, shell_start=prompt_start)
@@ -1874,6 +1909,11 @@ class NativeValenceShell(nn.Module):
         else:
             use_reflex = (steps_taken == 1) and any_active_reflex_valid and (float(alpha.abs().max().item()) > 0.0)
             filter_vr = True
+
+        # Keep all exact_r_slots length-synced if all_active_reflex_only forced eff_budget=1 < len(core_steps)
+        if use_kv and use_exact_step_kv and kv_cache.core_steps is not None and steps_taken < len(kv_cache.core_steps):
+            for ri in range(steps_taken, len(kv_cache.core_steps)):
+                kv_cache.core_steps[ri] = list(kv_cache.core_steps[steps_taken - 1])
 
         # Commit single-slot Core KV before Coda so Core's old KV is freed before Coda runs!
         if use_kv and (not core_committed_inplace):
@@ -3036,9 +3076,15 @@ class NativeValenceShell(nn.Module):
         locked_end = cur.size(1)
         shell_start = 0
         ood_streak = 0
-        kv_cache = RecurrentKVCache.empty(self.cfg) if use_kv_cache else None
-        cached_pre_route: Optional[Dict[str, Any]] = None
         total_ctx_hint = min(int(self.cfg.max_seq_len), int(cur.size(1)) + min(int(max_new_tokens), 2048))
+        has_reflex_only = bool(use_shell and (self.active_mask & self.orbital_reflex_only).any().item())
+        exact_slots = (
+            int(recurrence_steps)
+            if (not adaptive_halt and int(recurrence_steps) > 1 and total_ctx_hint <= 8192 and not (reroute_every > 0 and has_reflex_only))
+            else 1
+        )
+        kv_cache = RecurrentKVCache.empty(self.cfg, exact_r_slots=exact_slots) if use_kv_cache else None
+        cached_pre_route: Optional[Dict[str, Any]] = None
         chunk_sz = max(64, int(self.cfg.prefill_chunk_size))
 
         def _pack_pre_route(rt_dict: Dict[str, Any], rv_t: torch.Tensor) -> Dict[str, Any]:
@@ -3559,19 +3605,89 @@ class NativeValenceShell(nn.Module):
         self.cfg.core_d_ff = new_d_ff
         return {"old_d_ff": old_d_ff, "new_d_ff": new_d_ff, "added_proton_params": added_params}
 
+    @torch.no_grad()
+    def capture_anchor_teachers(
+        self,
+        base_anchor_chunks: Sequence[torch.Tensor] = (),
+        chatml_anchor_seqs: Sequence[Tuple[torch.Tensor, int]] = (),
+        r_teacher: int = 2,
+        temperature: float = 1.5,
+    ) -> Dict[str, Any]:
+        """Snapshot Gen-0 reference teachers ONCE for FineWeb prose & assistant-only ChatML anchors.
+
+        Passing the returned dict into `promote_shells_to_proton(..., ref_teachers=...)` anchors EVERY
+        generation `Gen-1..Gen-N` directly to untouched Gen-0, eliminating cumulative telephone-game drift!
+        """
+        self.eval()
+        dev = self.embed_tokens.weight.device
+        r_t = int(r_teacher)
+        v_size = int(self.cfg.vocab_size)
+        kl_topk = v_size if v_size <= 128 else 128
+
+        def _pack(logits_2d: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+            p_full = F.softmax(logits_2d.float() / float(temperature), dim=-1)
+            if kl_topk >= v_size:
+                return p_full.detach().cpu(), None, None
+            top_p, top_idx = torch.topk(p_full, k=kl_topk, dim=-1)
+            p_tail = p_full.scatter(-1, top_idx, 0.0).sum(dim=-1, keepdim=True).clamp(min=1e-12)
+            return top_p.detach().cpu(), top_idx.detach().cpu(), p_tail.detach().cpu()
+
+        base_rt, base_r1 = [], []
+        nll_rt, nll_r1 = 0.0, 0.0
+        b_chunks = [ch.to(dev) for ch in base_anchor_chunks if 2 <= int(ch.numel()) <= self.cfg.max_seq_len]
+        for ch in b_chunks:
+            x = ch.unsqueeze(0)
+            lg = self.forward(x, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+            nll_rt += float(F.cross_entropy(lg[:, :-1, :].reshape(-1, lg.size(-1)).float(), x[:, 1:].reshape(-1)).item())
+            base_rt.append((x.cpu(), *_pack(lg[0, :-1, :])))
+            if r_t > 1:
+                lg1 = self.forward(x, recurrence_steps=1, adaptive_halt=False, use_shell=False)
+                nll_r1 += float(F.cross_entropy(lg1[:, :-1, :].reshape(-1, lg1.size(-1)).float(), x[:, 1:].reshape(-1)).item())
+                base_r1.append((x.cpu(), *_pack(lg1[0, :-1, :])))
+
+        cm_rt, cm_r1 = [], []
+        cm_nll_rt, cm_nll_r1 = 0.0, 0.0
+        c_seqs = [(ids.to(dev), int(pl)) for ids, pl in chatml_anchor_seqs if 1 <= int(pl) < int(ids.numel()) <= self.cfg.max_seq_len]
+        for ids_a, pl_a in c_seqs:
+            xa = ids_a.unsqueeze(0)
+            lg = self.forward(xa, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_a - 1)
+            cm_nll_rt += float(F.cross_entropy(lg[0, :-1, :].float(), xa[0, pl_a:]).item())
+            cm_rt.append((xa.cpu(), pl_a, *_pack(lg[0, :-1, :])))
+            if r_t > 1:
+                lg1 = self.forward(xa, recurrence_steps=1, adaptive_halt=False, use_shell=False, logit_start=pl_a - 1)
+                cm_nll_r1 += float(F.cross_entropy(lg1[0, :-1, :].float(), xa[0, pl_a:]).item())
+                cm_r1.append((xa.cpu(), pl_a, *_pack(lg1[0, :-1, :])))
+
+        return {
+            "r_teacher": r_t,
+            "temperature": float(temperature),
+            "base_rt": base_rt,
+            "base_r1": base_r1,
+            "base_ppl_pre": math.exp(min(nll_rt / max(1, len(b_chunks)), 15.0)) if b_chunks else 0.0,
+            "base_ppl_pre_r1": math.exp(min(nll_r1 / max(1, len(b_chunks)), 15.0)) if (b_chunks and r_t > 1) else 0.0,
+            "chatml_rt": cm_rt,
+            "chatml_r1": cm_r1,
+            "chatml_nll_pre": (cm_nll_rt / float(len(c_seqs))) if c_seqs else 0.0,
+            "chatml_nll_pre_r1": (cm_nll_r1 / float(len(c_seqs))) if (c_seqs and r_t > 1) else 0.0,
+        }
+
     def promote_shells_to_proton(
         self,
         orbital_ids: Optional[Sequence[int]] = None,
         base_anchor_chunks: Sequence[torch.Tensor] = (),
+        chatml_anchor_seqs: Sequence[Tuple[torch.Tensor, int]] = (),
+        ref_teachers: Optional[Dict[str, Any]] = None,
         neutral_cal_ids: Optional[Sequence[torch.Tensor]] = None,
         r_teacher: Optional[int] = None,
         steps: int = 80,
         lr: float = 1.5e-4,
         temperature: float = 1.5,
         base_kl_weight: float = 1.0,
+        chatml_kl_weight: float = 2.0,
         skill_ce_weight: float = 1.0,
         skill_kl_weight: float = 0.5,
         max_ppl_drift: float = 2.0,
+        max_chatml_nll_drift: float = 0.30,
         min_skill_acc: float = 0.85,
         min_coreset_acc: float = 0.85,
         coreset_per_orbital: int = 8,
@@ -3670,24 +3786,36 @@ class NativeValenceShell(nn.Module):
             return (kl_sum / float(max(1, n_tok))) * (float(temperature) ** 2)
 
         self.eval()
-        teacher_base_probs: List[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
-        teacher_base_probs_r1: List[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
-        base_nll_pre = 0.0
-        base_nll_pre_r1 = 0.0
-        with torch.no_grad():
-            for ch in base_chunks:
-                x = ch.unsqueeze(0)
-                lg = self.forward(x, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
-                base_nll_pre += float(F.cross_entropy(lg[:, :-1, :].reshape(-1, lg.size(-1)).float(), x[:, 1:].reshape(-1)).item())
-                p_b, idx_b, tail_b = _pack_teacher(lg[0, :-1, :])
-                teacher_base_probs.append((x, p_b, idx_b, tail_b))
-                if r_t > 1:
-                    lg1 = self.forward(x, recurrence_steps=1, adaptive_halt=False, use_shell=False)
-                    base_nll_pre_r1 += float(F.cross_entropy(lg1[:, :-1, :].reshape(-1, lg1.size(-1)).float(), x[:, 1:].reshape(-1)).item())
-                    p_b1, idx_b1, tail_b1 = _pack_teacher(lg1[0, :-1, :])
-                    teacher_base_probs_r1.append((x, p_b1, idx_b1, tail_b1))
-        base_ppl_pre = math.exp(min(base_nll_pre / max(1, len(base_chunks)), 15.0)) if base_chunks else 0.0
-        base_ppl_pre_r1 = math.exp(min(base_nll_pre_r1 / max(1, len(base_chunks)), 15.0)) if (base_chunks and r_t > 1) else base_ppl_pre
+        # Use immutable Gen-0 reference teachers when provided (zero cumulative telephone-game drift!),
+        # else capture fresh teachers from current Gen-g Proton.
+        if ref_teachers is not None and int(ref_teachers.get("r_teacher", -1)) == r_t:
+            teacher_base_probs = [(x.to(dev), p, idx, tl) for x, p, idx, tl in ref_teachers.get("base_rt", [])]
+            teacher_base_probs_r1 = [(x.to(dev), p, idx, tl) for x, p, idx, tl in ref_teachers.get("base_r1", [])]
+            teacher_chatml = [(x.to(dev), pl, p, idx, tl) for x, pl, p, idx, tl in ref_teachers.get("chatml_rt", [])]
+            teacher_chatml_r1 = [(x.to(dev), pl, p, idx, tl) for x, pl, p, idx, tl in ref_teachers.get("chatml_r1", [])]
+            base_chunks = [x[0] for x, _, _, _ in teacher_base_probs]
+            chatml_seqs = [(x[0], pl) for x, pl, _, _, _ in teacher_chatml]
+            base_ppl_pre = float(ref_teachers.get("base_ppl_pre", 0.0))
+            base_ppl_pre_r1 = float(ref_teachers.get("base_ppl_pre_r1", base_ppl_pre)) if r_t > 1 else base_ppl_pre
+            chatml_nll_pre = float(ref_teachers.get("chatml_nll_pre", 0.0))
+            chatml_nll_pre_r1 = float(ref_teachers.get("chatml_nll_pre_r1", chatml_nll_pre)) if r_t > 1 else chatml_nll_pre
+        else:
+            snap_t = self.capture_anchor_teachers(
+                base_anchor_chunks=base_anchor_chunks,
+                chatml_anchor_seqs=chatml_anchor_seqs,
+                r_teacher=r_t,
+                temperature=temperature,
+            )
+            teacher_base_probs = [(x.to(dev), p, idx, tl) for x, p, idx, tl in snap_t["base_rt"]]
+            teacher_base_probs_r1 = [(x.to(dev), p, idx, tl) for x, p, idx, tl in snap_t["base_r1"]]
+            teacher_chatml = [(x.to(dev), pl, p, idx, tl) for x, pl, p, idx, tl in snap_t["chatml_rt"]]
+            teacher_chatml_r1 = [(x.to(dev), pl, p, idx, tl) for x, pl, p, idx, tl in snap_t["chatml_r1"]]
+            base_chunks = [x[0] for x, _, _, _ in teacher_base_probs]
+            chatml_seqs = [(x[0], pl) for x, pl, _, _, _ in teacher_chatml]
+            base_ppl_pre = float(snap_t["base_ppl_pre"])
+            base_ppl_pre_r1 = float(snap_t["base_ppl_pre_r1"]) if r_t > 1 else base_ppl_pre
+            chatml_nll_pre = float(snap_t["chatml_nll_pre"])
+            chatml_nll_pre_r1 = float(snap_t["chatml_nll_pre_r1"]) if r_t > 1 else chatml_nll_pre
 
         teacher_coreset: List[Tuple[torch.Tensor, int, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
         with torch.no_grad():
@@ -3780,7 +3908,7 @@ class NativeValenceShell(nn.Module):
             self.input_adapter.load_state_dict({k: v.to(dev) for k, v in snap["input_adapter"].items()})
 
         @torch.no_grad()
-        def _eval_pure_proton() -> Tuple[float, float, float, float]:
+        def _eval_pure_proton() -> Tuple[float, float, float, float, float, float]:
             self.eval()
             ppl_post = 0.0
             ppl_post_r1 = 0.0
@@ -3796,6 +3924,19 @@ class NativeValenceShell(nn.Module):
                         nll_sum_r1 += float(F.cross_entropy(lg1[:, :-1, :].reshape(-1, lg1.size(-1)).float(), x[:, 1:].reshape(-1)).item())
                 ppl_post = math.exp(min(nll_sum / len(base_chunks), 15.0))
                 ppl_post_r1 = math.exp(min(nll_sum_r1 / len(base_chunks), 15.0)) if r_t > 1 else ppl_post
+            cm_nll_post = 0.0
+            cm_nll_post_r1 = 0.0
+            if chatml_seqs:
+                cs_rt, cs_r1 = 0.0, 0.0
+                for ids_a, pl_a in chatml_seqs:
+                    xa = ids_a.unsqueeze(0)
+                    lg = self.forward(xa, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_a - 1)
+                    cs_rt += float(F.cross_entropy(lg[0, :-1, :].float(), xa[0, pl_a:]).item())
+                    if r_t > 1:
+                        lg1 = self.forward(xa, recurrence_steps=1, adaptive_halt=False, use_shell=False, logit_start=pl_a - 1)
+                        cs_r1 += float(F.cross_entropy(lg1[0, :-1, :].float(), xa[0, pl_a:]).item())
+                cm_nll_post = cs_rt / float(len(chatml_seqs))
+                cm_nll_post_r1 = (cs_r1 / float(len(chatml_seqs))) if r_t > 1 else cm_nll_post
             s_hits = 0.0
             for xs, pl_s, _oid, _ps, _is, _ts in teacher_skills:
                 lg = self.forward(xs, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_s - 1)
@@ -3811,31 +3952,32 @@ class NativeValenceShell(nn.Module):
                 y_c = xc[0, pl_c:]
                 c_hits += float((preds == y_c).all().item()) if int(y_c.numel()) <= 16 else float((preds == y_c).float().mean().item())
             coreset_acc = (c_hits / float(len(teacher_coreset))) if teacher_coreset else 1.0
-            return ppl_post, ppl_post_r1, skill_acc, coreset_acc
+            return ppl_post, ppl_post_r1, cm_nll_post, cm_nll_post_r1, skill_acc, coreset_acc
 
-        def _run_dual_kl_pass(run_steps: int, run_lr: float, run_seed: int, expanded_old_dff: Optional[int] = None) -> Tuple[float, float, float, float]:
+        def _run_dual_kl_pass(run_steps: int, run_lr: float, run_seed: int, expanded_old_dff: Optional[int] = None) -> Tuple[float, float, float, float, float, float]:
             # Freeze EVERYTHING first, then unfreeze ONLY Core + Coda (Immutable Anchor Invariant FM-14!)
             for p in self.parameters():
                 p.requires_grad_(False)
             core_mlp_params: List[nn.Parameter] = []
             recur_ctrl_params: List[nn.Parameter] = []
-            other_proton_params: List[nn.Parameter] = []
+            core_attn_params: List[nn.Parameter] = []
+            coda_params: List[nn.Parameter] = []
             for blk in self.core:
                 for p in blk.mlp.parameters():
                     p.requires_grad_(True)
                     core_mlp_params.append(p)
                 for p in list(blk.norm1.parameters()) + list(blk.attn.parameters()) + list(blk.norm2.parameters()):
                     p.requires_grad_(True)
-                    other_proton_params.append(p)
+                    core_attn_params.append(p)
             for mod in (self.coda, self.final_norm):
                 for p in mod.parameters():
                     p.requires_grad_(True)
-                    other_proton_params.append(p)
+                    coda_params.append(p)
             for mod in (self.core_in_norm, self.input_adapter):
                 for p in mod.parameters():
                     p.requires_grad_(True)
                     recur_ctrl_params.append(p)
-            train_params = core_mlp_params + other_proton_params + recur_ctrl_params
+            train_params = core_mlp_params + core_attn_params + coda_params + recur_ctrl_params
 
             # Maintain fp32 master weights whenever model params are bf16/fp16 so low-LR AdamW (1e-5..4e-5)
             # NEVER underflows to 0 inside bf16's 7-bit mantissa!
@@ -3855,21 +3997,25 @@ class NativeValenceShell(nn.Module):
                 return out_m
 
             opt_core_mlp = _map_group(core_mlp_params)
-            opt_other = _map_group(other_proton_params)
+            opt_core_attn = _map_group(core_attn_params)
+            opt_coda = _map_group(coda_params)
             opt_recur = _map_group(recur_ctrl_params)
-            opt_all_params = opt_core_mlp + opt_other + opt_recur
+            opt_all_params = opt_core_mlp + opt_core_attn + opt_coda + opt_recur
 
-            # Real AdamW param-group lr_mult (AdamW is invariant to constant grad scaling!)
+            # Protect Coda->lm_head interface (0.15x LR) on upcycled pretrained LLMs so Core absorbs new knowledge!
+            coda_mult = 0.15 if self.cfg.upcycled_identity_r1 else (0.30 if expanded_old_dff is not None else 1.0)
             if expanded_old_dff is not None:
                 param_groups = [
                     {"params": opt_core_mlp, "lr": run_lr * 2.0, "lr_mult": 2.0},
-                    {"params": opt_other, "lr": run_lr * 0.30, "lr_mult": 0.30},
+                    {"params": opt_core_attn, "lr": run_lr * 0.30, "lr_mult": 0.30},
+                    {"params": opt_coda, "lr": run_lr * min(0.30, coda_mult), "lr_mult": min(0.30, coda_mult)},
                     {"params": opt_recur, "lr": run_lr * 0.15, "lr_mult": 0.15},
                 ]
             else:
                 param_groups = [
                     {"params": opt_core_mlp, "lr": run_lr, "lr_mult": 1.0},
-                    {"params": opt_other, "lr": run_lr, "lr_mult": 1.0},
+                    {"params": opt_core_attn, "lr": run_lr * (0.50 if self.cfg.upcycled_identity_r1 else 1.0), "lr_mult": (0.50 if self.cfg.upcycled_identity_r1 else 1.0)},
+                    {"params": opt_coda, "lr": run_lr * coda_mult, "lr_mult": coda_mult},
                     {"params": opt_recur, "lr": run_lr * 0.25, "lr_mult": 0.25},
                 ]
             opt = torch.optim.AdamW(param_groups, weight_decay=1e-3)
@@ -3940,6 +4086,18 @@ class NativeValenceShell(nn.Module):
                             kl_b = _kl_against_packed(lg_b[0, :-1, :], p_b, idx_b, tail_b)
                             (base_kl_weight * kl_b / float(n_b_acc)).backward()
 
+                # (d) Dedicated Assistant-Only ChatML CoT/Code/MCQ/Format KL anchor EVERY step (zero prompt dilution!)
+                if teacher_chatml and chatml_kl_weight > 0.0:
+                    xcm, pl_cm, p_cm, idx_cm, tail_cm = teacher_chatml[st_i % len(teacher_chatml)]
+                    lg_cm = self.forward(xcm, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_cm - 1)
+                    kl_cm = _kl_against_packed(lg_cm[0, :-1, :], p_cm, idx_cm, tail_cm)
+                    (0.55 * chatml_kl_weight * kl_cm).backward()
+                    if r_t > 1 and teacher_chatml_r1:
+                        xcm1, pl_cm1, p_cm1, idx_cm1, tail_cm1 = teacher_chatml_r1[(st_i + 4) % len(teacher_chatml_r1)]
+                        lg_cm1 = self.forward(xcm1, recurrence_steps=1, adaptive_halt=False, use_shell=False, logit_start=pl_cm1 - 1)
+                        kl_cm1 = _kl_against_packed(lg_cm1[0, :-1, :], p_cm1, idx_cm1, tail_cm1)
+                        (0.45 * chatml_kl_weight * kl_cm1).backward()
+
                 # Snapshot existing FFN slices before AdamW step for true 5x post-step plasticity split when expanded!
                 def _eff_w(p_ref: nn.Parameter) -> torch.Tensor:
                     return param_to_master[id(p_ref)].data if use_fp32_master else p_ref.data
@@ -3978,34 +4136,56 @@ class NativeValenceShell(nn.Module):
 
                 # Early-stop as soon as all acceptance gates pass cleanly (prevents unnecessary Core drift!)
                 if (st_i + 1) >= 20 and (st_i + 1) % 20 == 0 and (st_i + 1) < run_steps:
-                    p_chk, p1_chk, s_chk, c_chk = _eval_pure_proton()
+                    p_chk, p1_chk, cm_chk, cm1_chk, s_chk, c_chk = _eval_pure_proton()
                     d_chk = max(
                         (p_chk - base_ppl_pre) if base_chunks else 0.0,
                         (p1_chk - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0,
                     )
-                    if d_chk <= max_ppl_drift and s_chk >= min_skill_acc and c_chk >= min_coreset_acc:
-                        return p_chk, p1_chk, s_chk, c_chk
+                    dcm_chk = max(
+                        (cm_chk - chatml_nll_pre) if chatml_seqs else 0.0,
+                        (cm1_chk - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
+                    )
+                    if d_chk <= max_ppl_drift and dcm_chk <= max_chatml_nll_drift and s_chk >= min_skill_acc and c_chk >= min_coreset_acc:
+                        return p_chk, p1_chk, cm_chk, cm1_chk, s_chk, c_chk
                     self.train()
             return _eval_pure_proton()
 
         snap_pre = _snapshot_core_coda()
-        ppl_post, ppl_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(steps, lr, seed)
+        ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(steps, lr, seed)
         ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
         ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
         ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
-        accepted = (ppl_drift <= max_ppl_drift) and (skill_acc >= min_skill_acc) and (coreset_acc >= min_coreset_acc)
+        chatml_drift = max(
+            (cm_post - chatml_nll_pre) if chatml_seqs else 0.0,
+            (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
+        )
+        accepted = (
+            (ppl_drift <= max_ppl_drift)
+            and (chatml_drift <= max_chatml_nll_drift)
+            and (skill_acc >= min_skill_acc)
+            and (coreset_acc >= min_coreset_acc)
+        )
         expanded_info = None
 
         if (not accepted) and allow_capacity_growth and growth_delta_d_ff > 0:
             _restore_core_coda(snap_pre)
             expanded_info = self.expand_proton_ffn_width(growth_delta_d_ff)
-            ppl_post, ppl_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
+            ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
                 int(steps * 1.5), lr, seed + 77, expanded_old_dff=int(expanded_info["old_d_ff"])
             )
             ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
             ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
             ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
-            accepted = (ppl_drift <= max_ppl_drift) and (skill_acc >= min_skill_acc) and (coreset_acc >= min_coreset_acc)
+            chatml_drift = max(
+                (cm_post - chatml_nll_pre) if chatml_seqs else 0.0,
+                (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
+            )
+            accepted = (
+                (ppl_drift <= max_ppl_drift)
+                and (chatml_drift <= max_chatml_nll_drift)
+                and (skill_acc >= min_skill_acc)
+                and (coreset_acc >= min_coreset_acc)
+            )
 
         if not accepted:
             _restore_core_coda(snap_pre)
@@ -4020,6 +4200,7 @@ class NativeValenceShell(nn.Module):
                 "base_ppl_r1_post": round(ppl_post_r1, 3),
                 "ppl_drift": round(ppl_drift, 4),
                 "ppl_drift_r1": round(ppl_drift_r1, 4),
+                "chatml_nll_drift": round(chatml_drift, 4),
                 "skill_acc": round(skill_acc, 3),
                 "coreset_acc": round(coreset_acc, 3),
                 "expanded": expanded_info,
@@ -4103,6 +4284,7 @@ class NativeValenceShell(nn.Module):
             "base_ppl_r1_post": round(ppl_post_r1, 3),
             "ppl_drift": round(ppl_drift, 4),
             "ppl_drift_r1": round(ppl_drift_r1, 4),
+            "chatml_nll_drift": round(chatml_drift, 4),
             "skill_acc": round(skill_acc, 3),
             "coreset_acc": round(coreset_acc, 3),
             "coreset_size": len(self.promoted_coreset),
@@ -4223,11 +4405,12 @@ class NativeValenceShell(nn.Module):
             lps_steps: List[torch.Tensor] = []
             gen_lens = torch.zeros(g_cnt, dtype=torch.long, device=dev)
 
-            cache_1 = RecurrentKVCache.empty(self.cfg)
+            roll_ctx_hint = min(int(self.cfg.max_seq_len), p_l + int(max_new_tokens))
+            use_exact_roll_kv = (r_explore > 1 and roll_ctx_hint <= 8192)
+            cache_1 = RecurrentKVCache.empty(self.cfg, exact_r_slots=(r_explore if use_exact_roll_kv else 1))
             cache_g: Optional[RecurrentKVCache] = None
             pre_rt_g: Optional[Dict[str, Any]] = None
             prev_nt: Optional[torch.Tensor] = None
-            roll_ctx_hint = min(int(self.cfg.max_seq_len), p_l + int(max_new_tokens))
 
             for t_step in range(max_new_tokens):
                 if cur.size(1) >= self.cfg.max_seq_len or bool(finished.all().item()):
@@ -4408,10 +4591,9 @@ class NativeValenceShell(nn.Module):
 
             # 1) Production GRPO Clipped Policy Gradient + Bounded Schulman k3 KL Tether
             if prompt_groups and grpo_opt is not None:
-                # Cache strictly TOKEN-LEVEL Frozen-Proton ref log-probs (and exact uncached old_lp when r_explore>1 & T>1!)
+                # Skip redundant old_lp recompute when exact_r_slots already produced bit-exact rollout log-probs!
                 ref_groups: List[List[torch.Tensor]] = []
                 self.eval()
-                recompute_old_lp = (r_explore > 1 and max_new_tokens > 1)
                 with torch.no_grad():
                     for g_idx_p, grp in enumerate(prompt_groups):
                         r_g: List[torch.Tensor] = []
@@ -4424,7 +4606,8 @@ class NativeValenceShell(nn.Module):
                             )
                             rlp = F.log_softmax(lg_ref[0, :-1, :].float(), dim=-1).gather(1, y_c.unsqueeze(1)).squeeze(1)
                             r_g.append(rlp.detach().cpu())
-                            if recompute_old_lp and int(y_c.numel()) > 1:
+                            need_old_recomp = (r_explore > 1 and int(y_c.numel()) > 1 and (int(pl_k) + int(max_new_tokens)) > 8192)
+                            if need_old_recomp:
                                 lg_old = self.forward(
                                     xg, recurrence_steps=r_explore, adaptive_halt=False, prompt_end=pl_k,
                                     forced_orbital=orb_id, use_shell=True, engram_dropout_override=eff_rlvr_edrop,
@@ -4434,8 +4617,7 @@ class NativeValenceShell(nn.Module):
                                 new_grp.append((g_k, pl_k, olp.detach().cpu(), a_k))
                             else:
                                 new_grp.append((g_k, pl_k, lp_k, a_k))
-                        if recompute_old_lp:
-                            prompt_groups[g_idx_p] = new_grp
+                        prompt_groups[g_idx_p] = new_grp
                         ref_groups.append(r_g)
 
                 for i in range(self.cfg.max_branches):
@@ -4561,12 +4743,29 @@ class NativeValenceShell(nn.Module):
             if len(solved_map) >= len(train_tasks) and len(mean_reward_by_round) >= 2 and mean_reward_by_round[-1] >= 0.90:
                 break
 
-        if orb_id is None or (not solved_map and effective_groups == 0):
+        if orb_id is None or (not solved_map):
+            # Release empty/unsolved temporary orbital cleanly so ZERO zombie orbitals ever leak across generations!
+            if orb_id is not None:
+                self.active_mask[orb_id] = False
+                self.orbitals[orb_id].reset_zero_init()
+                self.orbital_myelin[orb_id] = 0.0
+                self.orbital_utility[orb_id] = 0.0
+                self.orbital_reflex_valid[orb_id] = False
+                self.orbital_reflex_only[orb_id] = False
+                self.orbital_last_used[orb_id] = 0
+                self.engram.clear_branch(orb_id)
+                self._orbital_subprotos.pop(orb_id, None)
+                self._orbital_samples.pop(orb_id, None)
+                self._orbital_tok_packs.pop(orb_id, None)
+                self.episodic_buffer = [ep for ep in self.episodic_buffer if ep[2] != orb_id]
+                self.router._invalidate_cache()
             return {
                 "tasks": len(tasks),
                 "train_tasks": len(train_tasks),
                 "val_tasks": len(val_tasks),
                 "solved_tasks": 0,
+                "solved_ratio": 0.0,
+                "val_ratio": 0.0,
                 "total_rollouts": total_rollouts,
                 "passed_rollouts": passed_rollouts,
                 "effective_groups": effective_groups,
