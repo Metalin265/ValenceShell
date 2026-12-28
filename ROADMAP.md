@@ -50,15 +50,15 @@ Transition from external hooks on frozen LLMs to a **co-trained, self-growing Na
   6. Procedural verifiable RLVR (`engram_dropout=1.0`, System-2 preserved).
 
 ### Step 3B — Workspace Reclamation & Generational Self-Growth (`Gen-0 -> Gen-1 -> Gen-2`, Next)
-Built directly on the proven `54M` (or `150M`) Native Proton **before** scaling to `1.5B`, keeping the design strictly minimal (no unnecessary biological complexity):
-1. **Pure-Proton Basal `R=1` Reflex Distillation (Freeing Core System-2 Workspace):**
-   - Distill mastered System-2 (`R=4`) orbitals directly onto the **pure Frozen Proton `R=1` state** (`alpha=0` in Core) rather than as a residual on top of `orbitals[i]`'s `r=0` output. Once verified at mastery, **zero and release the heavy Core `down/up` workspace**, retaining only a compact low-rank `R=1` reflex.
-2. **Generational Shell → Proton Promotion & Capacity Growth (Recycling Shell Slots to 0%):**
-   - When Shell capacity fills after verifiable sandbox / RLVR mastery, run an offline **Generational Promotion** cycle:
-     - Absorb/crystallize mastered Shell skills into the Proton (via exact rank-preserving residual merge or zero-initialized Proton capacity expansion — width/layer growth),
-     - Verify `0%` regression on base language PPL + promoted skills directly at `alpha_0 = 1.0`,
-     - Recycle mastered Shell slots back to **empty (`0%` occupied)**,
-     - Send the stronger **`Gen-1` Proton** into a harder **`Gen-2`** verifiable sandbox (composing Gen-1 + Gen-2 skills) to prove step-by-step generational capability climbing.
+Built directly on the proven `54M` (or `150M`) Native Proton **before** scaling to `1.5B`, keeping the design strictly minimal (no unnecessary biological complexity) and resolving the pre-3B architectural invariants documented in [`native/FAILURE_MODES_AND_INVARIANTS.md`](native/FAILURE_MODES_AND_INVARIANTS.md) (`FM-01`–`FM-06`, `FM-13`–`FM-16`):
+1. **Reversible Reflexes & Safe Demyelination (`FM-01`–`FM-03`):**
+   - Add high-entropy System-2 bailout on `myelin_reflex_R1` + `demyelinate_orbital()` (zeroing stale `reflex_down/up`, dropping `myelin=0.0`, replacing contradicted `episodic_buffer` entries by prompt prefix, and clearing stale Engram slots).
+2. **Pure-Proton Basal `R=1` Reflex Distillation (Freeing Core System-2 Workspace, `FM-15`):**
+   - Distill mastered System-2 (`R=4`) orbitals directly onto the **pure Frozen Proton `R=1` state** (`alpha=0` in Core) rather than as a residual on top of `orbitals[i]`'s `r=0` output. Gate Core `down/up` workspace reclamation strictly on **held-out unseen validation parity** (`acc_unseen_R1 >= acc_unseen_R4 - 0.02`, never training CE alone).
+3. **Generational Shell → Proton Promotion & Capacity Growth (`FM-14`, `FM-16`):**
+   - Keep `embed_tokens + prelude + route_proj + lm_head + vacuum_*` **permanently frozen** across generations (zero coordinate drift!).
+   - Promote mastered Shell skills into fixed-size `Core`/`Coda` via **Dual-KL Distillation** (`Teacher = Gen-g + mastered Shells`, anchored on base corpus + tiny per-skill coreset), expanding width (zero-init `down_proj`) only if fixed-capacity promotion fails the acceptance gate (`ΔPPL <= eps`, `skill_acc >= thresh`).
+   - Re-calibrate `immune_gate` at generational boundaries, recycle mastered Shell slots back to **empty (`0%` occupied)**, and send the stronger **`Gen-1` Proton** into a harder **`Gen-2`** verifiable sandbox.
 
 ### Step 3C — `1.5B` Core-Only Recurrent Upcycling & Real-World Sandbox (Post-3B)
 - Once Step 3B proves clean multi-generation growth on `54M–150M`, scale via **`1.5B` Core-Only Recurrent Upcycling** (preferred over jumping prematurely to `3B` so multiple sandbox + promotion generations fit comfortably within a 20h/month A100 budget) and evaluate on real isolated coding/math sandboxes + public LLM benchmarks (MMLU, GSM8K, HumanEval).
