@@ -576,6 +576,82 @@ def test_6_yarn_128k_and_chunked_prefill() -> None:
     print("  Verified non-latent Coda past_kv & untied lm_head reload/freeze cleanly!")
 
 
+def test_7_unthrottled_rlvr_and_orbital_balanced_promotion() -> None:
+    print("\n=== 7. Unthrottled RLVR (tasks_per_round + max_val_tasks) & Orbital-Balanced High-Volume Promotion ===")
+    random.seed(123)
+    torch.manual_seed(123)
+    cfg = NativeValenceConfig(
+        vocab_size=VOCAB_SIZE, d_model=128, n_heads=4, n_kv_heads=2, d_ff=384,
+        n_prelude=1, n_core=1, n_coda=1, max_seq_len=128, max_recurrence=4,
+        default_train_recurrence=2, max_branches=4, branch_rank=24, top_k=1, d_route=64,
+        engram_heads=8, engram_bits=6, engram_d_val=32, upcycled_identity_r1=True,
+    )
+    m = NativeValenceShell(cfg)
+    rng = random.Random(321)
+    base_chunks = [make_graph_sample(rng, n_nodes=6, hops=2)[0] for _ in range(4)]
+    warm_p = list(m.core.parameters()) + list(m.coda.parameters()) + list(m.final_norm.parameters())
+    w_opt = torch.optim.AdamW(warm_p, lr=5e-3)
+    m.train()
+    for wst in range(25):
+        xw = base_chunks[wst % len(base_chunks)].unsqueeze(0)
+        w_opt.zero_grad(set_to_none=True)
+        lg_w = m(xw, recurrence_steps=2, adaptive_halt=False, use_shell=False)
+        F.cross_entropy(lg_w[0, :-1], xw[0, 1:]).backward()
+        w_opt.step()
+    m.eval()
+    m.freeze_proton()
+    m.calibrate_vacuum([ch[:16] for ch in base_chunks])
+
+    # (a) RLVR with 20 tasks, val_fraction=0.20, max_val_tasks=2, tasks_per_round=6 -> val split must be capped at 2!
+    rlvr_tasks = []
+    for k in range(20):
+        pt = torch.tensor([2, 3 + (k % 10), 15 + (k % 8), 25 + (k // 4), 4], dtype=torch.long)
+        def _always_pass(c_ids: torch.Tensor):
+            return (True, 1.0, 1) if c_ids.numel() >= 1 else (False, 0.0, 1)
+        rlvr_tasks.append((pt, _always_pass))
+    res_rl = m.learn_from_verifier_rlvr(
+        rlvr_tasks, max_new_tokens=2, r_explore=2, n_rollouts=2, n_rounds=3,
+        temperature=0.8, lr=2e-3, engram_dropout=1.0, skill_mode=True,
+        distill_to_r1=False, sft_anchor_steps=0, val_fraction=0.20, max_val_tasks=2, tasks_per_round=6,
+    )
+    orb_big = int(res_rl["orbital"])
+    big_eps_cnt = sum(1 for _, _, bid in m.episodic_buffer if bid == orb_big)
+    print(f"  RLVR mini-epoch: total={res_rl['tasks']} (train={res_rl['train_tasks']}, val={res_rl['val_tasks']}) | solved={res_rl['solved_tasks']} | recorded_eps={big_eps_cnt}")
+    assert res_rl["train_tasks"] == 18 and res_rl["val_tasks"] == 2 and big_eps_cnt >= 12
+
+    # (b) Add a tiny 2-fact orbital alongside the larger RLVR orbital (push >16 eps into orb_big to exceed old 12 cap!)
+    # Top up orb_big to 24 distinct episodes and create orb_small with 2 facts -> verify BOTH survive orbital-balanced promotion!
+    extra_eps = []
+    for k in range(24):
+        seq_e = torch.tensor([5, 6 + (k % 12), 20 + (k // 2), 30 + (k % 7), 8, 9], dtype=torch.long)
+        extra_eps.append((seq_e, 4))
+    m._record_episodes_dedup(extra_eps, orb_big, max_per_orbital=512)
+    da_small, _ = make_continual_domain_data("DA", entity_offset=0, answer_offset=0, n_facts=2)
+    r_sm = m.learn_domain_batch(da_small, steps=50, recurrence_steps=2, lr=1e-2, batch_size=2)
+    orb_sm = int(r_sm["orbital"])
+    assert orb_sm != orb_big
+    assert sum(1 for _, _, bid in m.episodic_buffer if bid == orb_big) > 24
+
+    chatml_anchors = [(base_chunks[0], 6), (base_chunks[1], 6)]
+    ref_t = m.capture_anchor_teachers(base_anchor_chunks=base_chunks, chatml_anchor_seqs=chatml_anchors, r_teacher=2, temperature=1.5)
+    prom = m.promote_shells_to_proton(
+        orbital_ids=[orb_big, orb_sm], base_anchor_chunks=base_chunks,
+        chatml_anchor_seqs=chatml_anchors, ref_teachers=ref_t, neutral_cal_ids=None,
+        r_teacher=2, steps=60, lr=2e-3, base_kl_weight=0.5, chatml_kl_weight=0.5,
+        max_ppl_drift=5.0, max_chatml_nll_drift=2.0, min_skill_acc=0.80,
+        coreset_per_orbital=8, max_eps_per_orbital=256,
+        allow_capacity_growth=True, growth_schedule=(64,), always_expand_on_promote=True, recycle_shells=True,
+    )
+    # Verify the tiny 2-fact orbital was NOT starved by the 36+ episode RLVR orbital!
+    sm_hits = 0
+    with torch.no_grad():
+        for seq_s, pl_s in da_small:
+            lg_s = m(seq_s.unsqueeze(0), recurrence_steps=2, adaptive_halt=False, use_shell=False, logit_start=pl_s - 1)
+            sm_hits += int((lg_s[0, :-1].argmax(dim=-1) == seq_s[pl_s:]).all().item())
+    print(f"  Orbital-balanced promo (>24 big eps + 2 small eps): promoted={prom['promoted']} | skill={prom['skill_acc']} | small_orb_hits={sm_hits}/2 | coreset_len={len(m.promoted_coreset)}")
+    assert prom["promoted"] and sm_hits == 2 and len(m.promoted_coreset) >= 10
+
+
 def main() -> None:
     t0 = time.perf_counter()
     test_1_qwen3_upcycling_parity()
@@ -584,6 +660,7 @@ def main() -> None:
     test_4_subject_vec_hygiene_and_sybil()
     test_5_bf16_promotion_and_coreset_revision()
     test_6_yarn_128k_and_chunked_prefill()
+    test_7_unthrottled_rlvr_and_orbital_balanced_promotion()
     print(f"\n=== ALL_PRE3C_HARDENING_AND_QWEN3_PARITY_CHECKS_PASSED! ({time.perf_counter()-t0:.1f}s) ===")
 
 
