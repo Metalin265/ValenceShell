@@ -436,6 +436,21 @@ def test_5_bf16_promotion_and_coreset_revision() -> None:
     print(f"  Gen-1->Gen-2 bf16 revision promo: promoted={p2['promoted']} | skill={p2['skill_acc']} | coreset={p2['coreset_acc']} | pred={pred_rev} (exp={new_ans_tok}) | cs_matches={len(matching_cs)}")
     assert p2["promoted"] and pred_rev == new_ans_tok and len(matching_cs) == 1 and int(matching_cs[0][pl0].item()) == new_ans_tok
 
+    # Verify adaptive multi-stage growth_schedule + graceful shell fallback when gate is impossibly strict!
+    db_fb, _ = make_continual_domain_data("DB", entity_offset=4, answer_offset=2, n_facts=2)
+    r_fb = m.learn_domain_batch(db_fb, steps=35, recurrence_steps=2, lr=1e-2, batch_size=2)
+    old_dff_fb = int(m.cfg.core_d_ff or m.cfg.d_ff)
+    p_fb = m.promote_shells_to_proton(
+        orbital_ids=[int(r_fb["orbital"])], base_anchor_chunks=base_chunks,
+        chatml_anchor_seqs=chatml_anchors, ref_teachers=ref_teachers, neutral_cal_ids=None,
+        r_teacher=2, steps=10, lr=1e-3, max_ppl_drift=-1.0,  # impossible gate forces both growth stages + safe fallback!
+        allow_capacity_growth=True, growth_schedule=(32, 64), recycle_shells=True,
+    )
+    print(f"  Multi-stage growth_schedule fallback: promoted={p_fb['promoted']} | attempts={len(p_fb['growth_attempts'])} | shells_preserved={p_fb.get('shells_preserved_fallback')} | d_ff_restored={int(m.cfg.core_d_ff or m.cfg.d_ff)==old_dff_fb}")
+    assert (not p_fb["promoted"]) and p_fb["rolled_back"] and p_fb.get("shells_preserved_fallback")
+    assert len(p_fb["growth_attempts"]) == 2 and p_fb["growth_attempts"][0]["delta_d_ff"] == 32 and p_fb["growth_attempts"][1]["delta_d_ff"] == 64
+    assert int(m.cfg.core_d_ff or m.cfg.d_ff) == old_dff_fb and bool(m.active_mask[int(r_fb["orbital"])].item())
+
 
 def test_6_yarn_128k_and_chunked_prefill() -> None:
     print("\n=== 6. Official HF Qwen3 YaRN 128K Bit-Exact Parity + Dynamic YaRN + Chunked Prefill ===")

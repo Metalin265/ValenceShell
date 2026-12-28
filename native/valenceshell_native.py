@@ -3693,6 +3693,7 @@ class NativeValenceShell(nn.Module):
         coreset_per_orbital: int = 8,
         allow_capacity_growth: bool = True,
         growth_delta_d_ff: int = 256,
+        growth_schedule: Optional[Sequence[int]] = None,
         recycle_shells: bool = True,
         seed: int = 42,
     ) -> Dict[str, Any]:
@@ -4166,26 +4167,47 @@ class NativeValenceShell(nn.Module):
             and (coreset_acc >= min_coreset_acc)
         )
         expanded_info = None
+        growth_attempts: List[Dict[str, Any]] = []
+        eff_schedule = (
+            [int(d) for d in growth_schedule if int(d) > 0]
+            if growth_schedule is not None
+            else ([int(growth_delta_d_ff)] if int(growth_delta_d_ff) > 0 else [])
+        )
 
-        if (not accepted) and allow_capacity_growth and growth_delta_d_ff > 0:
-            _restore_core_coda(snap_pre)
-            expanded_info = self.expand_proton_ffn_width(growth_delta_d_ff)
-            ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
-                int(steps * 1.5), lr, seed + 77, expanded_old_dff=int(expanded_info["old_d_ff"])
-            )
-            ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
-            ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
-            ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
-            chatml_drift = max(
-                (cm_post - chatml_nll_pre) if chatml_seqs else 0.0,
-                (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
-            )
-            accepted = (
-                (ppl_drift <= max_ppl_drift)
-                and (chatml_drift <= max_chatml_nll_drift)
-                and (skill_acc >= min_skill_acc)
-                and (coreset_acc >= min_coreset_acc)
-            )
+        if (not accepted) and allow_capacity_growth and eff_schedule:
+            for g_stage, delta_dff in enumerate(eff_schedule):
+                _restore_core_coda(snap_pre)
+                expanded_info = self.expand_proton_ffn_width(delta_dff)
+                ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
+                    int(steps * (1.5 + 0.25 * g_stage)), lr, seed + 77 + g_stage * 31, expanded_old_dff=int(expanded_info["old_d_ff"])
+                )
+                ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
+                ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
+                ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
+                chatml_drift = max(
+                    (cm_post - chatml_nll_pre) if chatml_seqs else 0.0,
+                    (cm_post_r1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
+                )
+                accepted = (
+                    (ppl_drift <= max_ppl_drift)
+                    and (chatml_drift <= max_chatml_nll_drift)
+                    and (skill_acc >= min_skill_acc)
+                    and (coreset_acc >= min_coreset_acc)
+                )
+                growth_attempts.append(
+                    {
+                        "stage": g_stage + 1,
+                        "delta_d_ff": delta_dff,
+                        "added_params": expanded_info["added_proton_params"],
+                        "accepted": accepted,
+                        "ppl_drift": round(ppl_drift, 4),
+                        "chatml_nll_drift": round(chatml_drift, 4),
+                        "skill_acc": round(skill_acc, 3),
+                        "coreset_acc": round(coreset_acc, 3),
+                    }
+                )
+                if accepted:
+                    break
 
         if not accepted:
             _restore_core_coda(snap_pre)
@@ -4193,6 +4215,7 @@ class NativeValenceShell(nn.Module):
             return {
                 "promoted": False,
                 "rolled_back": True,
+                "shells_preserved_fallback": True,
                 "generation": int(self.generation.item()),
                 "base_ppl_pre": round(base_ppl_pre, 3),
                 "base_ppl_post": round(ppl_post, 3),
@@ -4204,6 +4227,7 @@ class NativeValenceShell(nn.Module):
                 "skill_acc": round(skill_acc, 3),
                 "coreset_acc": round(coreset_acc, 3),
                 "expanded": expanded_info,
+                "growth_attempts": growth_attempts,
             }
 
         # Promotion ACCEPTED -> freeze Gen-(g+1) Proton, save/replace coreset, recycle Shells, recalibrate immune_gate!
@@ -4289,6 +4313,7 @@ class NativeValenceShell(nn.Module):
             "coreset_acc": round(coreset_acc, 3),
             "coreset_size": len(self.promoted_coreset),
             "expanded": expanded_info,
+            "growth_attempts": growth_attempts,
             "immune_recalibrated": immune_recalibrated,
         }
 
