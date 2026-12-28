@@ -740,6 +740,21 @@ class NativeValenceShell(nn.Module):
         h_normed = self.final_norm(h)
         logits = self.lm_head(h_normed).float()
 
+        # Compute Prelude vacuum-salience token weights so semantic anchor stages (s2, h_normed)
+        # ignore shared question/boilerplate templates ("What/Where/Who ... ?") while focusing on entities (FM-12)!
+        w_sal: Optional[torch.Tensor] = None
+        if bool(self.vacuum_calibrated.item()) and seq_len >= 2:
+            e_n_tok = F.normalize(e[0].float(), dim=-1, eps=1e-6)
+            r_n_tok = F.normalize(emb_raw[0].float(), dim=-1, eps=1e-6)
+            tok_f = F.normalize(0.55 * r_n_tok + 0.45 * e_n_tok, dim=-1, eps=1e-6)
+            cent_f = tok_f - self.vacuum_mean.to(x.device).float().unsqueeze(0)
+            vb_f = self.vacuum_basis.to(x.device).float()
+            perp_f = cent_f - torch.matmul(torch.matmul(cent_f, vb_f), vb_f.transpose(0, 1))
+            sal_f = perp_f.norm(dim=-1).clamp(min=1e-4)
+            exc_f = F.relu(sal_f - float(self.vacuum_salience_thresh.item()))
+            wn_f = exc_f * exc_f + 0.02 * (sal_f * sal_f)
+            w_sal = wn_f / wn_f.sum().clamp(min=1e-6)  # (T,)
+
         stages = [emb_raw, e, s1, s2, h_normed]
         layer_means: Dict[int, torch.Tensor] = {}
         layer_lasts: Dict[int, torch.Tensor] = {}
@@ -748,7 +763,11 @@ class NativeValenceShell(nn.Module):
         for idx, st in enumerate(stages):
             proj = self.route_proj(st[0].to(w_rp)).float()  # (T, d_route)
             mu_s = self.immune_stage_means[idx].to(x.device).float() if use_center else 0.0
-            layer_means[idx] = proj.mean(dim=0) - mu_s
+            if w_sal is not None and idx >= 3:
+                pooled_s = (proj * w_sal.unsqueeze(-1)).sum(dim=0)
+            else:
+                pooled_s = proj.mean(dim=0)
+            layer_means[idx] = pooled_s - mu_s
             layer_lasts[idx] = proj[-1] - mu_s
 
         # 6-float token-level predictive dynamics: [mean_nll, std_nll, max_nll, mean_ent, std_ent, adj_repeat]
@@ -776,7 +795,7 @@ class NativeValenceShell(nn.Module):
             suf_mean = float(suf_ents.mean().item())
             suf_std = float(suf_ents.std(unbiased=False).item())
             flatness = 1.0 - min(0.75, suf_std / max(suf_mean, 0.50))
-            adj_rep = max(0.0, raw_rep * (1.0 - uniq_ratio) * flatness - 0.36)
+            adj_rep = max(0.0, raw_rep * (1.0 - uniq_ratio) * flatness - 0.28)
             pred_stats = torch.tensor(
                 [
                     float(nlls.mean().item()),
@@ -2520,49 +2539,59 @@ class NativeValenceShell(nn.Module):
         ]
 
         # 1. Precompute ALL frozen teacher distributions BEFORE touching any Proton weight!
-        # Memory-safe Top-K teacher distillation (exact full-vocab when V <= 128; top-128 at V=50K-152K -> ~400x less VRAM!)
+        # Exact Residual-Tail Top-K KL (KL(teacher||teacher) == 0.000000; ~400x less VRAM at V=50K-152K!)
         v_size = int(self.cfg.vocab_size)
         kl_topk = v_size if v_size <= 128 else 128
 
-        def _pack_teacher(logits_2d: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-            """Returns `(probs_cpu, topk_idx_cpu_or_None)` for memory-safe KL distillation."""
+        def _pack_teacher(logits_2d: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+            """Returns `(top_probs_cpu, topk_idx_cpu, tail_prob_cpu)` preserving exact probability mass."""
             scaled = logits_2d.float() / float(temperature)
+            p_full = F.softmax(scaled, dim=-1)
             if kl_topk >= v_size:
-                return F.softmax(scaled, dim=-1).detach().cpu(), None
-            top_vals, top_idx = torch.topk(scaled, k=kl_topk, dim=-1)
-            return F.softmax(top_vals, dim=-1).detach().cpu(), top_idx.detach().cpu()
+                return p_full.detach().cpu(), None, None
+            top_p, top_idx = torch.topk(p_full, k=kl_topk, dim=-1)
+            p_tail = (1.0 - top_p.sum(dim=-1, keepdim=True)).clamp(min=1e-7)
+            return top_p.detach().cpu(), top_idx.detach().cpu(), p_tail.detach().cpu()
 
-        def _kl_against_packed(student_2d: torch.Tensor, p_cpu: torch.Tensor, idx_cpu: Optional[torch.Tensor]) -> torch.Tensor:
-            # Always compute full-vocab log_softmax BEFORE gathering top-K indices so out-of-top-K mass leakage is penalized!
-            log_p_full = F.log_softmax(student_2d.float() / float(temperature), dim=-1)
+        def _kl_against_packed(
+            student_2d: torch.Tensor,
+            p_cpu: torch.Tensor,
+            idx_cpu: Optional[torch.Tensor],
+            tail_cpu: Optional[torch.Tensor],
+        ) -> torch.Tensor:
+            log_q_full = F.log_softmax(student_2d.float() / float(temperature), dim=-1)
             p_t = p_cpu.to(dev)
-            if idx_cpu is None:
-                log_p_s = log_p_full
-            else:
-                log_p_s = log_p_full.gather(-1, idx_cpu.to(dev))
-            return F.kl_div(log_p_s, p_t, reduction="batchmean") * (float(temperature) ** 2)
+            if idx_cpu is None or tail_cpu is None:
+                return F.kl_div(log_q_full, p_t, reduction="batchmean") * (float(temperature) ** 2)
+            log_q_top = log_q_full.gather(-1, idx_cpu.to(dev))
+            p_tail = tail_cpu.to(dev)
+            q_top_sum = log_q_top.exp().sum(dim=-1, keepdim=True).clamp(max=1.0 - 1e-7)
+            log_q_tail = torch.log(1.0 - q_top_sum)
+            kl_top = (p_t * (torch.log(p_t.clamp(min=1e-12)) - log_q_top)).sum(dim=-1)
+            kl_tail = (p_tail * (torch.log(p_tail) - log_q_tail)).sum(dim=-1)
+            return (kl_top + kl_tail).mean() * (float(temperature) ** 2)
 
         self.eval()
-        teacher_base_probs: List[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
+        teacher_base_probs: List[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
         base_nll_pre = 0.0
         with torch.no_grad():
             for ch in base_chunks:
                 x = ch.unsqueeze(0)
                 lg = self.forward(x, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
                 base_nll_pre += float(F.cross_entropy(lg[:, :-1, :].reshape(-1, lg.size(-1)).float(), x[:, 1:].reshape(-1)).item())
-                p_b, idx_b = _pack_teacher(lg[0, :-1, :])
-                teacher_base_probs.append((x, p_b, idx_b))
+                p_b, idx_b, tail_b = _pack_teacher(lg[0, :-1, :])
+                teacher_base_probs.append((x, p_b, idx_b, tail_b))
         base_ppl_pre = math.exp(min(base_nll_pre / max(1, len(base_chunks)), 15.0)) if base_chunks else 0.0
 
-        teacher_coreset: List[Tuple[torch.Tensor, int, torch.Tensor, Optional[torch.Tensor]]] = []
+        teacher_coreset: List[Tuple[torch.Tensor, int, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
         with torch.no_grad():
             for ids_c, pl_c in coreset_eps:
                 xc = ids_c.unsqueeze(0)
                 lg = self.forward(xc, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
-                p_c, idx_c = _pack_teacher(lg[0, pl_c - 1 : -1, :])
-                teacher_coreset.append((xc, pl_c, p_c, idx_c))
+                p_c, idx_c, tail_c = _pack_teacher(lg[0, pl_c - 1 : -1, :])
+                teacher_coreset.append((xc, pl_c, p_c, idx_c, tail_c))
 
-        teacher_skills: List[Tuple[torch.Tensor, int, int, torch.Tensor, Optional[torch.Tensor]]] = []
+        teacher_skills: List[Tuple[torch.Tensor, int, int, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
         with torch.no_grad():
             for ids_s, pl_s, oid_s in promoted_eps:
                 xs = ids_s.unsqueeze(0)
@@ -2578,8 +2607,8 @@ class NativeValenceShell(nn.Module):
                     engram_dropout_override=0.0,
                     use_reflex_override=use_r1,
                 )
-                p_s, idx_s = _pack_teacher(lg[0, pl_s - 1 : -1, :])
-                teacher_skills.append((xs, pl_s, oid_s, p_s, idx_s))
+                p_s, idx_s, tail_s = _pack_teacher(lg[0, pl_s - 1 : -1, :])
+                teacher_skills.append((xs, pl_s, oid_s, p_s, idx_s, tail_s))
 
         # Helper to snapshot/restore Core + Coda + final_norm + input_adapter + step_embed ONLY
         def _trainable_proton_modules() -> List[nn.Module]:
@@ -2626,20 +2655,20 @@ class NativeValenceShell(nn.Module):
                     nll_sum += float(F.cross_entropy(lg[:, :-1, :].reshape(-1, lg.size(-1)).float(), x[:, 1:].reshape(-1)).item())
                 ppl_post = math.exp(min(nll_sum / len(base_chunks), 15.0))
             s_hits = 0
-            for xs, pl_s, _oid, _ps, _is in teacher_skills:
+            for xs, pl_s, _oid, _ps, _is, _ts in teacher_skills:
                 lg = self.forward(xs, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
                 preds = lg[0, pl_s - 1 : -1].argmax(dim=-1)
                 s_hits += int(bool((preds == xs[0, pl_s:]).all().item()))
             skill_acc = s_hits / float(max(1, len(teacher_skills)))
             c_hits = 0
-            for xc, pl_c, _pc, _ic in teacher_coreset:
+            for xc, pl_c, _pc, _ic, _tc in teacher_coreset:
                 lg = self.forward(xc, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
                 preds = lg[0, pl_c - 1 : -1].argmax(dim=-1)
                 c_hits += int(bool((preds == xc[0, pl_c:]).all().item()))
             coreset_acc = (c_hits / float(len(teacher_coreset))) if teacher_coreset else 1.0
             return ppl_post, skill_acc, coreset_acc
 
-        def _run_dual_kl_pass(run_steps: int, run_lr: float, run_seed: int) -> Tuple[float, float, float]:
+        def _run_dual_kl_pass(run_steps: int, run_lr: float, run_seed: int, expanded_old_dff: Optional[int] = None) -> Tuple[float, float, float]:
             # Freeze EVERYTHING first, then unfreeze ONLY Core + Coda (Immutable Anchor Invariant FM-14!)
             for p in self.parameters():
                 p.requires_grad_(False)
@@ -2665,12 +2694,12 @@ class NativeValenceShell(nn.Module):
                 if st_i % max(1, (len(s_order) + 3) // 4) == 0:
                     rng.shuffle(s_order)
                 mb_s = [teacher_skills[s_order[(st_i * 4 + j) % len(s_order)]] for j in range(min(4, len(s_order)))]
-                for xs, pl_s, _oid, p_t, idx_t in mb_s:
+                for xs, pl_s, _oid, p_t, idx_t, tail_t in mb_s:
                     lg = self.forward(xs, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
                     ans_lg = lg[0, pl_s - 1 : -1, :].float()
                     y_ans = xs[0, pl_s:]
                     ce = F.cross_entropy(ans_lg, y_ans)
-                    kl = _kl_against_packed(ans_lg, p_t, idx_t)
+                    kl = _kl_against_packed(ans_lg, p_t, idx_t, tail_t)
                     ((skill_ce_weight * ce + skill_kl_weight * kl) / float(len(mb_s))).backward()
 
                 # (b) Prior-gen coreset anchor (prevents Gen-1 forgetting during Gen-2 promotion!)
@@ -2678,23 +2707,46 @@ class NativeValenceShell(nn.Module):
                     if st_i % max(1, (len(c_order) + 3) // 4) == 0:
                         rng.shuffle(c_order)
                     mb_c = [teacher_coreset[c_order[(st_i * 4 + j) % len(c_order)]] for j in range(min(4, len(c_order)))]
-                    for xc, pl_c, p_c, idx_c in mb_c:
+                    for xc, pl_c, p_c, idx_c, tail_c in mb_c:
                         lg = self.forward(xc, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
                         ans_lg = lg[0, pl_c - 1 : -1, :].float()
                         y_ans = xc[0, pl_c:]
                         ce_c = F.cross_entropy(ans_lg, y_ans)
-                        kl_c = _kl_against_packed(ans_lg, p_c, idx_c)
+                        kl_c = _kl_against_packed(ans_lg, p_c, idx_c, tail_c)
                         ((skill_ce_weight * ce_c + skill_kl_weight * kl_c) / float(len(mb_c))).backward()
 
-                # (c) Base language anchor (keeps base PPL drift <= max_ppl_drift!)
+                # (c) Base language anchor (exact zero-at-init residual-tail KL + mild CE keeps base PPL rock-solid!)
                 if teacher_base_probs and base_kl_weight > 0.0:
-                    xb, p_b, idx_b = teacher_base_probs[st_i % len(teacher_base_probs)]
+                    xb, p_b, idx_b, tail_b = teacher_base_probs[st_i % len(teacher_base_probs)]
                     lg_b = self.forward(xb, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
-                    kl_b = _kl_against_packed(lg_b[0, :-1, :], p_b, idx_b)
-                    (base_kl_weight * kl_b).backward()
+                    kl_b = _kl_against_packed(lg_b[0, :-1, :], p_b, idx_b, tail_b)
+                    ce_b = F.cross_entropy(lg_b[0, :-1, :].float(), xb[0, 1:])
+                    (base_kl_weight * kl_b + 0.05 * ce_b).backward()
+
+                # When width was expanded, damp existing Core FFN gradients so new zero-init neurons absorb new waves!
+                if expanded_old_dff is not None:
+                    with torch.no_grad():
+                        for blk in self.core:
+                            if blk.mlp.gate_proj.weight.grad is not None:
+                                blk.mlp.gate_proj.weight.grad[:expanded_old_dff].mul_(0.25)
+                                blk.mlp.gate_proj.weight.grad[expanded_old_dff:].mul_(2.0)
+                            if blk.mlp.up_proj.weight.grad is not None:
+                                blk.mlp.up_proj.weight.grad[:expanded_old_dff].mul_(0.25)
+                                blk.mlp.up_proj.weight.grad[expanded_old_dff:].mul_(2.0)
+                            if blk.mlp.down_proj.weight.grad is not None:
+                                blk.mlp.down_proj.weight.grad[:, :expanded_old_dff].mul_(0.25)
+                                blk.mlp.down_proj.weight.grad[:, expanded_old_dff:].mul_(2.0)
 
                 torch.nn.utils.clip_grad_norm_(train_params, 1.0)
                 opt.step()
+
+                # Early-stop as soon as all acceptance gates pass cleanly (prevents unnecessary Core drift!)
+                if (st_i + 1) >= 20 and (st_i + 1) % 20 == 0 and (st_i + 1) < run_steps:
+                    p_chk, s_chk, c_chk = _eval_pure_proton()
+                    d_chk = (p_chk - base_ppl_pre) if base_chunks else 0.0
+                    if d_chk <= max_ppl_drift and s_chk >= min_skill_acc and c_chk >= min_coreset_acc:
+                        return p_chk, s_chk, c_chk
+                    self.train()
             return _eval_pure_proton()
 
         snap_pre = _snapshot_core_coda()
@@ -2706,7 +2758,9 @@ class NativeValenceShell(nn.Module):
         if (not accepted) and allow_capacity_growth and growth_delta_d_ff > 0:
             _restore_core_coda(snap_pre)
             expanded_info = self.expand_proton_ffn_width(growth_delta_d_ff)
-            ppl_post, skill_acc, coreset_acc = _run_dual_kl_pass(int(steps * 1.25), lr, seed + 77)
+            ppl_post, skill_acc, coreset_acc = _run_dual_kl_pass(
+                int(steps * 1.25), lr, seed + 77, expanded_old_dff=int(expanded_info["old_d_ff"])
+            )
             ppl_drift = (ppl_post - base_ppl_pre) if base_chunks else 0.0
             accepted = (ppl_drift <= max_ppl_drift) and (skill_acc >= min_skill_acc) and (coreset_acc >= min_coreset_acc)
 
@@ -2822,7 +2876,7 @@ class NativeValenceShell(nn.Module):
         beta_kl: float = 0.04,
         clip_eps: float = 0.20,
         ppo_epochs: int = 2,
-        target_kl: float = 0.50,
+        target_kl: float = 2.50,
         entropy_coef: float = 0.005,
         sft_anchor_steps: Optional[int] = None,
         val_fraction: float = 0.20,
