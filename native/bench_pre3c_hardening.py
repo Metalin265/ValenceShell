@@ -451,6 +451,17 @@ def test_5_bf16_promotion_and_coreset_revision() -> None:
     assert len(p_fb["growth_attempts"]) == 2 and p_fb["growth_attempts"][0]["delta_d_ff"] == 32 and p_fb["growth_attempts"][1]["delta_d_ff"] == 64
     assert int(m.cfg.core_d_ff or m.cfg.d_ff) == old_dff_fb and bool(m.active_mask[int(r_fb["orbital"])].item())
 
+    # Verify Round-1 B2 fix: hitting max_core_d_ff with always_expand_on_promote=True falls back cleanly to fixed-capacity promotion!
+    p_cap = m.promote_shells_to_proton(
+        orbital_ids=[int(r_fb["orbital"])], base_anchor_chunks=base_chunks,
+        chatml_anchor_seqs=chatml_anchors, ref_teachers=ref_teachers, neutral_cal_ids=None,
+        r_teacher=2, steps=60, lr=1e-3, max_ppl_drift=3.0, max_chatml_nll_drift=1.5,
+        min_skill_acc=0.99, min_coreset_acc=0.99, allow_capacity_growth=True,
+        growth_schedule=(64, 128), always_expand_on_promote=True, max_core_d_ff=old_dff_fb, recycle_shells=True,
+    )
+    print(f"  Ceiling fixed-cap fallback (always_expand at max_core_d_ff): promoted={p_cap['promoted']} | skill={p_cap['skill_acc']} | d_ff={int(m.cfg.core_d_ff or m.cfg.d_ff)}")
+    assert p_cap["promoted"] and p_cap["expanded"] is None and int(m.cfg.core_d_ff or m.cfg.d_ff) == old_dff_fb
+
 
 def test_6_yarn_128k_and_chunked_prefill() -> None:
     print("\n=== 6. Official HF Qwen3 YaRN 128K Bit-Exact Parity + Dynamic YaRN + Chunked Prefill ===")

@@ -922,8 +922,14 @@ class NativeValenceShell(nn.Module):
         src_dev = hf_model.model.embed_tokens.weight.device
         src_dtype = hf_model.model.embed_tokens.weight.dtype
         native = cls(cfg).to(device=src_dev, dtype=src_dtype)
-        # Keep lightweight orbitals in fp32 (~34 MB total at 1.7B) for underflow-free online Shell & GRPO updates!
+        # Keep lightweight Shell/Routing/Vacuum subsystems in fp32 (~35 MB total at 1.7B) for underflow-free
+        # online Shell, Engram, GRPO & orthonormal vacuum math!
         native.orbitals.to(device=src_dev, dtype=torch.float32)
+        native.engram.to(device=src_dev, dtype=torch.float32)
+        native.engram_to_model.to(device=src_dev, dtype=torch.float32)
+        native.router.to(device=src_dev, dtype=torch.float32)
+        native.vacuum_mean = native.vacuum_mean.to(device=src_dev, dtype=torch.float32)
+        native.vacuum_basis = native.vacuum_basis.to(device=src_dev, dtype=torch.float32)
 
         # Copy embeddings (tied to lm_head unless HF config explicitly untied them) + final_norm
         native.embed_tokens.weight.copy_(hf_model.model.embed_tokens.weight)
@@ -4177,7 +4183,14 @@ class NativeValenceShell(nn.Module):
             else ([int(growth_delta_d_ff)] if int(growth_delta_d_ff) > 0 else [])
         )
 
-        if always_expand_on_promote and allow_capacity_growth and eff_schedule:
+        orig_dff_base = int(snap_pre["core_d_ff"])
+        can_expand = bool(
+            allow_capacity_growth
+            and eff_schedule
+            and (max_core_d_ff is None or orig_dff_base < int(max_core_d_ff))
+        )
+
+        if always_expand_on_promote and can_expand:
             # Guaranteed generational capacity growth: skip fixed-capacity squeeze, allocate fresh zero-init FFN
             # neurons directly (5x plasticity on new slice vs 0.4x protected step on prior generations!).
             accepted = False
@@ -4200,14 +4213,17 @@ class NativeValenceShell(nn.Module):
                 and (coreset_acc >= min_coreset_acc)
             )
 
-        if (not accepted) and allow_capacity_growth and eff_schedule:
-            orig_dff_base = int(snap_pre["core_d_ff"])
+        if (not accepted) and can_expand:
+            seen_deltas: set[int] = set()
             for g_stage, delta_dff in enumerate(eff_schedule):
                 if max_core_d_ff is not None and (orig_dff_base + delta_dff) > int(max_core_d_ff):
                     eff_delta = max(0, int(max_core_d_ff) - orig_dff_base)
                     if eff_delta <= 0:
                         break
                     delta_dff = eff_delta
+                if delta_dff in seen_deltas:
+                    continue
+                seen_deltas.add(delta_dff)
                 _restore_core_coda(snap_pre)
                 if g_stage > 0:
                     gc.collect()
