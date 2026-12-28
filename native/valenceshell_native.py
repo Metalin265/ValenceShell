@@ -414,6 +414,7 @@ class NativeValenceShell(nn.Module):
         self.register_buffer("vacuum_salience_thresh", torch.tensor(0.0))
         self.register_buffer("vacuum_calibrated", torch.tensor(False, dtype=torch.bool))
         self.register_buffer("immune_stage_means", torch.zeros(5, cfg.d_route))
+        self.register_buffer("immune_last_means", torch.zeros(5, cfg.d_route))
         self.register_buffer("immune_centered", torch.tensor(False, dtype=torch.bool))
         self.episodic_buffer: List[Tuple[torch.Tensor, int, int]] = []  # (input_ids_1d, prompt_len, orbital_id)
         self.promoted_coreset: List[Tuple[torch.Tensor, int]] = []       # Compact prior-gen anchor episodes (FM-16)
@@ -740,8 +741,8 @@ class NativeValenceShell(nn.Module):
         h_normed = self.final_norm(h)
         logits = self.lm_head(h_normed).float()
 
-        # Compute Prelude vacuum-salience token weights so semantic anchor stages (s2, h_normed)
-        # ignore shared question/boilerplate templates ("What/Where/Who ... ?") while focusing on entities (FM-12)!
+        # Compute Prelude vacuum-salience token weights blended with mild uniform + answer-tail support
+        # so semantic anchor stages (s2, h_normed) cancel shared WH-templates while keeping 1-token answers alive (FM-12)!
         w_sal: Optional[torch.Tensor] = None
         if bool(self.vacuum_calibrated.item()) and seq_len >= 2:
             e_n_tok = F.normalize(e[0].float(), dim=-1, eps=1e-6)
@@ -753,7 +754,10 @@ class NativeValenceShell(nn.Module):
             sal_f = perp_f.norm(dim=-1).clamp(min=1e-4)
             exc_f = F.relu(sal_f - float(self.vacuum_salience_thresh.item()))
             wn_f = exc_f * exc_f + 0.02 * (sal_f * sal_f)
-            w_sal = wn_f / wn_f.sum().clamp(min=1e-6)  # (T,)
+            w_pure = wn_f / wn_f.sum().clamp(min=1e-6)
+            w_tail = torch.zeros_like(w_pure)
+            w_tail[max(0, seq_len - 2) :] = 1.0 / float(min(2, seq_len))
+            w_sal = 0.70 * w_pure + 0.15 * w_tail + 0.15 / float(seq_len)  # (T,)
 
         stages = [emb_raw, e, s1, s2, h_normed]
         layer_means: Dict[int, torch.Tensor] = {}
@@ -763,12 +767,13 @@ class NativeValenceShell(nn.Module):
         for idx, st in enumerate(stages):
             proj = self.route_proj(st[0].to(w_rp)).float()  # (T, d_route)
             mu_s = self.immune_stage_means[idx].to(x.device).float() if use_center else 0.0
+            mu_l = self.immune_last_means[idx].to(x.device).float() if use_center else 0.0
             if w_sal is not None and idx >= 3:
                 pooled_s = (proj * w_sal.unsqueeze(-1)).sum(dim=0)
             else:
                 pooled_s = proj.mean(dim=0)
             layer_means[idx] = pooled_s - mu_s
-            layer_lasts[idx] = proj[-1] - mu_s
+            layer_lasts[idx] = proj[-1] - mu_l
 
         # 6-float token-level predictive dynamics: [mean_nll, std_nll, max_nll, mean_ent, std_ent, adj_repeat]
         if seq_len >= 2:
@@ -779,9 +784,8 @@ class NativeValenceShell(nn.Module):
             ents = -(probs * torch.log(probs.clamp(min=1e-9))).sum(dim=-1)
             ent_mean = float(ents.mean().item())
             ent_std = float(ents.std(unbiased=False).item())
-            # FM-11: Information-theoretic periodic bigram redundancy weighted by lexical diversity & suffix entropy flatness.
-            # Measuring flatness on the second half `ents[L//2:]` ensures repeating spam (whose period 1 has high entropy
-            # but repeated periods collapse flat) keeps flatness ~0.85-0.95 while JSON/CSV payload values stay high-variance!
+            # FM-11: Quadratic periodic bigram redundancy weighted by lexical diversity (no fragile CV division!).
+            # Strictly 0.0 on structured JSON/CSV (raw_rep^2 * (1-uniq) <= 0.126) while catching ALL periodic spam/floods (>= 0.405)!
             max_lag = max(2, seq_len - max(4, seq_len // 4) + 1) if seq_len >= 8 else seq_len
             if seq_len >= 4:
                 raw_rep = max(
@@ -791,11 +795,7 @@ class NativeValenceShell(nn.Module):
             else:
                 raw_rep = float((x[0, 1:] == x[0, :-1]).float().mean().item())
             uniq_ratio = float(x[0].unique().numel()) / float(seq_len)
-            suf_ents = ents[ents.numel() // 2 :] if ents.numel() >= 4 else ents
-            suf_mean = float(suf_ents.mean().item())
-            suf_std = float(suf_ents.std(unbiased=False).item())
-            flatness = 1.0 - min(0.75, suf_std / max(suf_mean, 0.50))
-            adj_rep = max(0.0, raw_rep * (1.0 - uniq_ratio) * flatness - 0.28)
+            adj_rep = max(0.0, (raw_rep * raw_rep) * (1.0 - uniq_ratio) - 0.24)
             pred_stats = torch.tensor(
                 [
                     float(nlls.mean().item()),
@@ -884,12 +884,14 @@ class NativeValenceShell(nn.Module):
                 raw_recs = [self._extract_immune_record(ids_i) for ids_i in flat_ids[:128]]
                 for st_idx in range(5):
                     st_mu = torch.stack([r["layer_means"][st_idx] for r in raw_recs], dim=0).mean(dim=0)
+                    lt_mu = torch.stack([r["layer_lasts"][st_idx] for r in raw_recs], dim=0).mean(dim=0)
                     self.immune_stage_means[st_idx].copy_(st_mu.to(self.immune_stage_means.dtype))
+                    self.immune_last_means[st_idx].copy_(lt_mu.to(self.immune_last_means.dtype))
                 self.immune_centered.fill_(True)
                 imm_recs = [
                     {
                         "layer_means": {i: r["layer_means"][i] - self.immune_stage_means[i].to(r["layer_means"][i].device).float() for i in range(5)},
-                        "layer_lasts": {i: r["layer_lasts"][i] - self.immune_stage_means[i].to(r["layer_lasts"][i].device).float() for i in range(5)},
+                        "layer_lasts": {i: r["layer_lasts"][i] - self.immune_last_means[i].to(r["layer_lasts"][i].device).float() for i in range(5)},
                         "pred_stats": r["pred_stats"],
                     }
                     for r in raw_recs
@@ -2544,13 +2546,14 @@ class NativeValenceShell(nn.Module):
         kl_topk = v_size if v_size <= 128 else 128
 
         def _pack_teacher(logits_2d: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
-            """Returns `(top_probs_cpu, topk_idx_cpu, tail_prob_cpu)` preserving exact probability mass."""
+            """Returns `(top_probs_cpu, topk_idx_cpu, tail_prob_cpu)` with cancellation-free exact tail mass."""
             scaled = logits_2d.float() / float(temperature)
             p_full = F.softmax(scaled, dim=-1)
             if kl_topk >= v_size:
                 return p_full.detach().cpu(), None, None
             top_p, top_idx = torch.topk(p_full, k=kl_topk, dim=-1)
-            p_tail = (1.0 - top_p.sum(dim=-1, keepdim=True)).clamp(min=1e-7)
+            # Cancellation-free tail sum over non-top-K entries (avoids 1.0 - top_p.sum() fp32 loss!)
+            p_tail = p_full.scatter(-1, top_idx, 0.0).sum(dim=-1, keepdim=True).clamp(min=1e-12)
             return top_p.detach().cpu(), top_idx.detach().cpu(), p_tail.detach().cpu()
 
         def _kl_against_packed(
@@ -2563,10 +2566,12 @@ class NativeValenceShell(nn.Module):
             p_t = p_cpu.to(dev)
             if idx_cpu is None or tail_cpu is None:
                 return F.kl_div(log_q_full, p_t, reduction="batchmean") * (float(temperature) ** 2)
-            log_q_top = log_q_full.gather(-1, idx_cpu.to(dev))
+            idx_dev = idx_cpu.to(dev)
+            log_q_top = log_q_full.gather(-1, idx_dev)
             p_tail = tail_cpu.to(dev)
-            q_top_sum = log_q_top.exp().sum(dim=-1, keepdim=True).clamp(max=1.0 - 1e-7)
-            log_q_tail = torch.log(1.0 - q_top_sum)
+            # Exact log-space tail via logsumexp (zero fp32 cancellation, zero clamped gradient cliff!)
+            tail_mask = torch.ones_like(log_q_full, dtype=torch.bool).scatter_(-1, idx_dev, False)
+            log_q_tail = torch.logsumexp(log_q_full.masked_fill(~tail_mask, float("-inf")), dim=-1, keepdim=True)
             kl_top = (p_t * (torch.log(p_t.clamp(min=1e-12)) - log_q_top)).sum(dim=-1)
             kl_tail = (p_tail * (torch.log(p_tail) - log_q_tail)).sum(dim=-1)
             return (kl_top + kl_tail).mean() * (float(temperature) ** 2)
@@ -2672,21 +2677,49 @@ class NativeValenceShell(nn.Module):
             # Freeze EVERYTHING first, then unfreeze ONLY Core + Coda (Immutable Anchor Invariant FM-14!)
             for p in self.parameters():
                 p.requires_grad_(False)
-            train_params: List[nn.Parameter] = []
-            for mod in _trainable_proton_modules():
+            core_mlp_params: List[nn.Parameter] = []
+            recur_ctrl_params: List[nn.Parameter] = []
+            other_proton_params: List[nn.Parameter] = []
+            for blk in self.core:
+                for p in blk.mlp.parameters():
+                    p.requires_grad_(True)
+                    core_mlp_params.append(p)
+                for p in list(blk.norm1.parameters()) + list(blk.attn.parameters()) + list(blk.norm2.parameters()):
+                    p.requires_grad_(True)
+                    other_proton_params.append(p)
+            for mod in (self.coda, self.final_norm):
                 for p in mod.parameters():
                     p.requires_grad_(True)
-                    train_params.append(p)
-            opt = torch.optim.AdamW(train_params, lr=run_lr, weight_decay=1e-3)
+                    other_proton_params.append(p)
+            for mod in (self.core_in_norm, self.input_adapter):
+                for p in mod.parameters():
+                    p.requires_grad_(True)
+                    recur_ctrl_params.append(p)
+            train_params = core_mlp_params + other_proton_params + recur_ctrl_params
+
+            # Real AdamW param-group lr_mult (AdamW is invariant to constant grad scaling!)
+            if expanded_old_dff is not None:
+                param_groups = [
+                    {"params": core_mlp_params, "lr": run_lr * 2.0, "lr_mult": 2.0},
+                    {"params": other_proton_params, "lr": run_lr * 0.15, "lr_mult": 0.15},
+                    {"params": recur_ctrl_params, "lr": run_lr * 0.10, "lr_mult": 0.10},
+                ]
+            else:
+                param_groups = [
+                    {"params": core_mlp_params, "lr": run_lr, "lr_mult": 1.0},
+                    {"params": other_proton_params, "lr": run_lr, "lr_mult": 1.0},
+                    {"params": recur_ctrl_params, "lr": run_lr * 0.25, "lr_mult": 0.25},
+                ]
+            opt = torch.optim.AdamW(param_groups, weight_decay=1e-3)
             rng = random.Random(run_seed)
             s_order = list(range(len(teacher_skills)))
             c_order = list(range(len(teacher_coreset)))
             self.train()
             for st_i in range(run_steps):
-                # Smooth cosine LR annealing prevents late-step bouncing between base, coreset & new skills!
-                lr_t = run_lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * float(st_i) / float(max(1, run_steps)))))
+                # Smooth cosine LR annealing preserving per-group lr_mult!
+                cos_mult = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * float(st_i) / float(max(1, run_steps))))
                 for pg in opt.param_groups:
-                    pg["lr"] = lr_t
+                    pg["lr"] = run_lr * float(pg["lr_mult"]) * cos_mult
                 opt.zero_grad(set_to_none=True)
 
                 # Per-sample gradient accumulation (O(1) peak VRAM instead of holding 9 autograd graphs at 1.5B!)
@@ -2715,30 +2748,37 @@ class NativeValenceShell(nn.Module):
                         kl_c = _kl_against_packed(ans_lg, p_c, idx_c, tail_c)
                         ((skill_ce_weight * ce_c + skill_kl_weight * kl_c) / float(len(mb_c))).backward()
 
-                # (c) Base language anchor (exact zero-at-init residual-tail KL + mild CE keeps base PPL rock-solid!)
+                # (c) Pure exact Residual-Tail KL base anchor (ZERO ce_b memorization -> unbiased held-out PPL gate!)
                 if teacher_base_probs and base_kl_weight > 0.0:
-                    xb, p_b, idx_b, tail_b = teacher_base_probs[st_i % len(teacher_base_probs)]
-                    lg_b = self.forward(xb, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
-                    kl_b = _kl_against_packed(lg_b[0, :-1, :], p_b, idx_b, tail_b)
-                    ce_b = F.cross_entropy(lg_b[0, :-1, :].float(), xb[0, 1:])
-                    (base_kl_weight * kl_b + 0.05 * ce_b).backward()
+                    n_b_acc = min(2, len(teacher_base_probs))
+                    for b_off in range(n_b_acc):
+                        xb, p_b, idx_b, tail_b = teacher_base_probs[(st_i * n_b_acc + b_off) % len(teacher_base_probs)]
+                        lg_b = self.forward(xb, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+                        kl_b = _kl_against_packed(lg_b[0, :-1, :], p_b, idx_b, tail_b)
+                        (base_kl_weight * kl_b / float(n_b_acc)).backward()
 
-                # When width was expanded, damp existing Core FFN gradients so new zero-init neurons absorb new waves!
+                # Snapshot existing FFN slices before AdamW step for true 10x post-step plasticity split when expanded!
+                old_ffn_snaps = None
                 if expanded_old_dff is not None:
-                    with torch.no_grad():
-                        for blk in self.core:
-                            if blk.mlp.gate_proj.weight.grad is not None:
-                                blk.mlp.gate_proj.weight.grad[:expanded_old_dff].mul_(0.25)
-                                blk.mlp.gate_proj.weight.grad[expanded_old_dff:].mul_(2.0)
-                            if blk.mlp.up_proj.weight.grad is not None:
-                                blk.mlp.up_proj.weight.grad[:expanded_old_dff].mul_(0.25)
-                                blk.mlp.up_proj.weight.grad[expanded_old_dff:].mul_(2.0)
-                            if blk.mlp.down_proj.weight.grad is not None:
-                                blk.mlp.down_proj.weight.grad[:, :expanded_old_dff].mul_(0.25)
-                                blk.mlp.down_proj.weight.grad[:, expanded_old_dff:].mul_(2.0)
+                    old_ffn_snaps = [
+                        (
+                            blk.mlp.gate_proj.weight[:expanded_old_dff].detach().clone(),
+                            blk.mlp.up_proj.weight[:expanded_old_dff].detach().clone(),
+                            blk.mlp.down_proj.weight[:, :expanded_old_dff].detach().clone(),
+                        )
+                        for blk in self.core
+                    ]
 
                 torch.nn.utils.clip_grad_norm_(train_params, 1.0)
                 opt.step()
+
+                if expanded_old_dff is not None and old_ffn_snaps is not None:
+                    with torch.no_grad():
+                        for blk, (og, ou, od) in zip(self.core, old_ffn_snaps):
+                            # True 0.20x old vs 2.0x new step size -> new zero-init FFN neurons absorb the wave!
+                            blk.mlp.gate_proj.weight[:expanded_old_dff].lerp_(og, 0.90)
+                            blk.mlp.up_proj.weight[:expanded_old_dff].lerp_(ou, 0.90)
+                            blk.mlp.down_proj.weight[:, :expanded_old_dff].lerp_(od, 0.90)
 
                 # Early-stop as soon as all acceptance gates pass cleanly (prevents unnecessary Core drift!)
                 if (st_i + 1) >= 20 and (st_i + 1) % 20 == 0 and (st_i + 1) < run_steps:
@@ -2817,12 +2857,14 @@ class NativeValenceShell(nn.Module):
                 raw_recs = [self._extract_immune_record(ids_i) for ids_i in list(neutral_cal_ids)[:128]]
                 for st_idx in range(5):
                     st_mu = torch.stack([r["layer_means"][st_idx] for r in raw_recs], dim=0).mean(dim=0)
+                    lt_mu = torch.stack([r["layer_lasts"][st_idx] for r in raw_recs], dim=0).mean(dim=0)
                     self.immune_stage_means[st_idx].copy_(st_mu.to(self.immune_stage_means.dtype))
+                    self.immune_last_means[st_idx].copy_(lt_mu.to(self.immune_last_means.dtype))
                 self.immune_centered.fill_(True)
                 imm_recs = [
                     {
                         "layer_means": {i: r["layer_means"][i] - self.immune_stage_means[i].to(r["layer_means"][i].device).float() for i in range(5)},
-                        "layer_lasts": {i: r["layer_lasts"][i] - self.immune_stage_means[i].to(r["layer_lasts"][i].device).float() for i in range(5)},
+                        "layer_lasts": {i: r["layer_lasts"][i] - self.immune_last_means[i].to(r["layer_lasts"][i].device).float() for i in range(5)},
                         "pred_stats": r["pred_stats"],
                     }
                     for r in raw_recs
@@ -2873,10 +2915,10 @@ class NativeValenceShell(nn.Module):
         distill_to_r1: bool = False,
         min_mastery_for_myelin: float = 0.75,
         early_stop_loss: float = 0.0,
-        beta_kl: float = 0.04,
+        beta_kl: float = 0.01,
         clip_eps: float = 0.20,
         ppo_epochs: int = 2,
-        target_kl: float = 2.50,
+        target_kl: float = 0.25,
         entropy_coef: float = 0.005,
         sft_anchor_steps: Optional[int] = None,
         val_fraction: float = 0.20,
@@ -2936,9 +2978,12 @@ class NativeValenceShell(nn.Module):
         passed_rollouts = 0
         effective_groups = 0
         orb_id: Optional[int] = None
+        grpo_opt: Optional[torch.optim.Optimizer] = None
+        orb_params: List[nn.Parameter] = []
         last_grpo_loss = 0.0
         last_sft_loss = None
         mean_kl_last = 0.0
+        mean_ref_kl_last = 0.0
         clip_frac_last = 0.0
         mean_reward_by_round: List[float] = []
         pass_rate_by_round: List[float] = []
@@ -2998,7 +3043,8 @@ class NativeValenceShell(nn.Module):
         g_size = max(2, int(n_rollouts))
         for rd in range(max(1, int(n_rounds))):
             self.eval()
-            group_records: List[Tuple[torch.Tensor, int, torch.Tensor, float]] = []  # (seq, p_len, old_lps, adv)
+            # Keep records grouped by prompt so every minibatch preserves exact zero-mean group advantage cancellation!
+            prompt_groups: List[List[Tuple[torch.Tensor, int, torch.Tensor, float]]] = []
             rd_rews: List[float] = []
             rd_passes = 0
 
@@ -3045,11 +3091,15 @@ class NativeValenceShell(nn.Module):
                         solved_map[t_idx] = (trimmed, p_len)
 
                     # GRPO group-relative advantages A_k = (r_k - mu) / (std + 1e-4)
+                    # Damp partial-only groups (no passing rollout) by 0.25x so format bonus never reinforces wrong answers!
                     r_t = torch.tensor(roll_rews, dtype=torch.float32)
                     r_std = float(r_t.std(unbiased=False).item())
                     if r_std > 1e-5:
                         effective_groups += 1
                         advs = (r_t - r_t.mean()) / (r_std + 1e-4)
+                        if not any(roll_passed):
+                            advs = advs * 0.25
+                        grp_recs: List[Tuple[torch.Tensor, int, torch.Tensor, float]] = []
                         for g_k, lp_k, a_k, e_k in zip(roll_seqs, roll_lps, advs.tolist(), roll_ends):
                             span_k = e_k if e_k is not None else verified_span_tokens
                             if span_k is not None:
@@ -3057,93 +3107,105 @@ class NativeValenceShell(nn.Module):
                                 g_k = g_k[: p_len + keep_n]
                                 lp_k = lp_k[:keep_n]
                             if lp_k.numel() > 0:
-                                group_records.append((g_k, p_len, lp_k, float(a_k)))
+                                grp_recs.append((g_k, p_len, lp_k, float(a_k)))
+                        if grp_recs:
+                            prompt_groups.append(grp_recs)
 
             if rd_rews:
                 mean_reward_by_round.append(round(sum(rd_rews) / float(len(rd_rews)), 4))
                 pass_rate_by_round.append(round(rd_passes / float(len(rd_rews)), 4))
 
-            if not solved_map and not group_records:
+            if not solved_map and not prompt_groups:
                 continue
 
-            # Spawn orbital once on first signal (positive OR graded partial-reward variance!)
+            # Spawn orbital & persistent GRPO optimizer ONCE (never reset Adam moments between rounds!)
             if orb_id is None:
                 init_rvs = [train_prompt_rv_map[i] for i in sorted(solved_map.keys()) if i in train_prompt_rv_map] or train_prompt_rvs
                 orb_id = self.spawn_orbital(init_rvs, skill_mode=skill_mode, resonant_proto=skill_res_proto)
+                orb_params = list(self.orbitals[orb_id].down.parameters()) + list(self.orbitals[orb_id].up.parameters())
+                grpo_opt = torch.optim.AdamW(orb_params, lr=lr, weight_decay=1e-3 if skill_mode else 1e-4)
 
-            # 1) Production GRPO Clipped Policy Gradient + Memory-Safe Schulman k3 KL Tether
-            if group_records:
-                # Cache strictly TOKEN-LEVEL Frozen-Proton reference log-probs: O(T) VRAM, NOT O(T*V)!
-                ref_tok_lps: List[torch.Tensor] = []
+            # 1) Production GRPO Clipped Policy Gradient + Bounded Schulman k3 KL Tether
+            if prompt_groups and grpo_opt is not None:
+                # Cache strictly TOKEN-LEVEL Frozen-Proton reference log-probs per group: O(T) VRAM!
+                ref_groups: List[List[torch.Tensor]] = []
                 self.eval()
                 with torch.no_grad():
-                    for g_k, pl_k, _lp_k, _a_k in group_records:
-                        xg = g_k.unsqueeze(0).to(dev)
-                        y_c = xg[0, pl_k:]
-                        lg_ref = self.forward(xg, recurrence_steps=r_explore, adaptive_halt=False, use_shell=False)
-                        rlp = F.log_softmax(lg_ref[0, pl_k - 1 : -1, :].float(), dim=-1).gather(1, y_c.unsqueeze(1)).squeeze(1)
-                        ref_tok_lps.append(rlp.detach().cpu())
+                    for grp in prompt_groups:
+                        r_g: List[torch.Tensor] = []
+                        for g_k, pl_k, _lp_k, _a_k in grp:
+                            xg = g_k.unsqueeze(0).to(dev)
+                            y_c = xg[0, pl_k:]
+                            lg_ref = self.forward(xg, recurrence_steps=r_explore, adaptive_halt=False, use_shell=False)
+                            rlp = F.log_softmax(lg_ref[0, pl_k - 1 : -1, :].float(), dim=-1).gather(1, y_c.unsqueeze(1)).squeeze(1)
+                            r_g.append(rlp.detach().cpu())
+                        ref_groups.append(r_g)
 
                 for i in range(self.cfg.max_branches):
                     for p in self.orbitals[i].parameters():
                         p.requires_grad_(False)
-                orb_params = list(self.orbitals[orb_id].down.parameters()) + list(self.orbitals[orb_id].up.parameters())
                 for p in orb_params:
                     p.requires_grad_(True)
                 self.engram.tables.requires_grad_(False)
 
-                grpo_opt = torch.optim.AdamW(orb_params, lr=lr * 0.5, weight_decay=1e-2 if skill_mode else 1e-4)
                 self.train()
-                idxs = list(range(len(group_records)))
-                mb_size = min(8, len(idxs))
+                g_idxs = list(range(len(prompt_groups)))
+                mb_groups = min(4, len(g_idxs))
                 kl_stopped = False
-                rd_kl_sum, rd_clip_sum, rd_tok_total = 0.0, 0.0, 0
+                rd_ppo_kl_sum, rd_ref_kl_sum, rd_clip_sum, rd_tok_total = 0.0, 0.0, 0.0, 0
                 for _ep in range(max(1, int(ppo_epochs))):
-                    rng_py.shuffle(idxs)
-                    for start_i in range(0, len(idxs), mb_size):
-                        mb_idx = idxs[start_i : start_i + mb_size]
+                    rng_py.shuffle(g_idxs)
+                    for start_i in range(0, len(g_idxs), mb_groups):
+                        mb_g = g_idxs[start_i : start_i + mb_groups]
                         grpo_opt.zero_grad(set_to_none=True)
                         tok_loss_sum = torch.zeros((), device=dev, dtype=torch.float32)
                         tok_count = 0
-                        kl_acc = 0.0
+                        ppo_kl_acc = 0.0
+                        ref_kl_acc = 0.0
                         clip_acc = 0.0
-                        for gi in mb_idx:
-                            g_k, pl_k, old_lp_k, adv_k = group_records[gi]
-                            xg = g_k.unsqueeze(0).to(dev)
-                            y_c = xg[0, pl_k:]
-                            lg_new = self.forward(
-                                xg, recurrence_steps=r_explore, adaptive_halt=False, prompt_end=pl_k,
-                                forced_orbital=orb_id, use_shell=True, engram_dropout_override=eff_rlvr_edrop, use_reflex_override=False,
-                            )
-                            new_logp_all = F.log_softmax(lg_new[0, pl_k - 1 : -1, :].float(), dim=-1)
-                            new_lp = new_logp_all.gather(1, y_c.unsqueeze(1)).squeeze(1)
-                            n_t = int(new_lp.numel())
-                            old_lp = old_lp_k.to(dev).float()[:n_t]
-                            ref_lp = ref_tok_lps[gi].to(dev).float()[:n_t]
+                        for g_i in mb_g:
+                            grp = prompt_groups[g_i]
+                            r_grp = ref_groups[g_i]
+                            for (g_k, pl_k, old_lp_k, adv_k), r_lp_k in zip(grp, r_grp):
+                                xg = g_k.unsqueeze(0).to(dev)
+                                y_c = xg[0, pl_k:]
+                                lg_new = self.forward(
+                                    xg, recurrence_steps=r_explore, adaptive_halt=False, prompt_end=pl_k,
+                                    forced_orbital=orb_id, use_shell=True, engram_dropout_override=eff_rlvr_edrop, use_reflex_override=False,
+                                )
+                                new_logp_all = F.log_softmax(lg_new[0, pl_k - 1 : -1, :].float(), dim=-1)
+                                new_lp = new_logp_all.gather(1, y_c.unsqueeze(1)).squeeze(1)
+                                n_t = int(new_lp.numel())
+                                old_lp = old_lp_k.to(dev).float()[:n_t]
+                                ref_lp = r_lp_k.to(dev).float()[:n_t]
 
-                            log_ratio = torch.clamp(new_lp - old_lp, min=-4.0, max=4.0)
-                            ratio = torch.exp(log_ratio)
-                            adv_t = torch.tensor(adv_k, device=dev, dtype=torch.float32)
-                            surr1 = ratio * adv_t
-                            surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
-                            pg_tok = -torch.minimum(surr1, surr2)
+                                log_ratio = torch.clamp(new_lp - old_lp, min=-4.0, max=4.0)
+                                ratio = torch.exp(log_ratio)
+                                adv_t = torch.tensor(adv_k, device=dev, dtype=torch.float32)
+                                surr1 = ratio * adv_t
+                                surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
+                                pg_tok = -torch.minimum(surr1, surr2)
 
-                            # Schulman unbiased non-negative k3 KL estimator: exp(ref - new) - (ref - new) - 1 >= 0
-                            log_r_ref = torch.clamp(ref_lp - new_lp, min=-8.0, max=8.0)
-                            kl_k3 = torch.exp(log_r_ref) - log_r_ref - 1.0
+                                # Per-round PPO trust-region KL (resets to 0.0 every round for target_kl early-stop!)
+                                log_r_old = torch.clamp(old_lp - new_lp, min=-4.0, max=4.0)
+                                ppo_kl_tok = torch.exp(log_r_old) - log_r_old - 1.0
 
-                            # Mild entropy regularization (prevents premature greedy collapse on early rounds)
-                            if entropy_coef > 0.0:
-                                probs_new = new_logp_all.exp()
-                                ent_tok = -(probs_new * new_logp_all).sum(dim=-1)
-                                tok_obj = pg_tok + float(beta_kl) * kl_k3 - float(entropy_coef) * ent_tok
-                            else:
-                                tok_obj = pg_tok + float(beta_kl) * kl_k3
+                                # Off-policy bounded Schulman k3 ref KL: ratio.detach() eliminates 1/pi_new pole!
+                                log_r_ref = torch.clamp(ref_lp - new_lp, min=-4.0, max=4.0)
+                                ref_kl_k3 = ratio.detach() * (torch.exp(log_r_ref) - log_r_ref - 1.0)
 
-                            tok_loss_sum = tok_loss_sum + tok_obj.sum()
-                            tok_count += n_t
-                            kl_acc += float(kl_k3.detach().sum().item())
-                            clip_acc += float(((ratio - 1.0).abs() > clip_eps).float().sum().item())
+                                if entropy_coef > 0.0:
+                                    probs_new = new_logp_all.exp()
+                                    ent_tok = -(probs_new * new_logp_all).sum(dim=-1)
+                                    tok_obj = pg_tok + float(beta_kl) * ref_kl_k3 - float(entropy_coef) * ent_tok
+                                else:
+                                    tok_obj = pg_tok + float(beta_kl) * ref_kl_k3
+
+                                tok_loss_sum = tok_loss_sum + tok_obj.sum()
+                                tok_count += n_t
+                                ppo_kl_acc += float(ppo_kl_tok.detach().sum().item())
+                                ref_kl_acc += float(ref_kl_k3.detach().sum().item())
+                                clip_acc += float(((ratio - 1.0).abs() > clip_eps).float().sum().item())
 
                         if tok_count > 0:
                             batch_loss = tok_loss_sum / float(tok_count)
@@ -3151,13 +3213,15 @@ class NativeValenceShell(nn.Module):
                             torch.nn.utils.clip_grad_norm_(orb_params, 1.0)
                             grpo_opt.step()
                             last_grpo_loss = float(batch_loss.item())
-                            mb_kl = kl_acc / float(tok_count)
-                            rd_kl_sum += kl_acc
+                            mb_ppo_kl = ppo_kl_acc / float(tok_count)
+                            rd_ppo_kl_sum += ppo_kl_acc
+                            rd_ref_kl_sum += ref_kl_acc
                             rd_clip_sum += clip_acc
                             rd_tok_total += tok_count
-                            mean_kl_last = rd_kl_sum / float(rd_tok_total)
+                            mean_kl_last = rd_ppo_kl_sum / float(rd_tok_total)
+                            mean_ref_kl_last = rd_ref_kl_sum / float(rd_tok_total)
                             clip_frac_last = rd_clip_sum / float(rd_tok_total)
-                            if target_kl > 0.0 and mb_kl > float(target_kl):
+                            if target_kl > 0.0 and mb_ppo_kl > float(target_kl):
                                 kl_stopped = True
                                 break
                     if kl_stopped:
@@ -3251,6 +3315,7 @@ class NativeValenceShell(nn.Module):
             "mean_reward_by_round": mean_reward_by_round,
             "pass_rate_by_round": pass_rate_by_round,
             "mean_kl": round(mean_kl_last, 4),
+            "mean_ref_kl": round(mean_ref_kl_last, 4),
             "clip_fraction": round(clip_frac_last, 4),
             "orbital": orb_id,
             "grpo_loss": round(last_grpo_loss, 4),

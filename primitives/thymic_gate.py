@@ -1291,12 +1291,14 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
     def _get_conflict_threshold(self) -> float:
         if self._eff_conflict_thresh is not None:
             return self._eff_conflict_thresh
-        # O(1) fast path for auto_calibrate_thresholds=True (eliminates wasted O(N^2) A @ A.T bomb, FM-13!)
+        # O(1) fast path for auto_calibrate_thresholds=True (eliminates O(N^2) bomb, FM-13!)
+        # When >= 8 anchors exist, floor threshold against neutral calibration with a safe [0.64, 0.74] envelope
+        # so short-QA anchor similarity never collapses clean_novel acceptance!
         if self.auto_calibrate_thresholds:
             if self._cal_subject_floor is not None:
-                self.subject_match_floor = self._cal_subject_floor
-            base_cal = self._cal_conflict_thresh if self._cal_conflict_thresh is not None else 0.62
-            self._eff_conflict_thresh = min(0.70, max(0.62, base_cal))
+                self.subject_match_floor = max(0.56, self._cal_subject_floor)
+            base_cal = self._cal_conflict_thresh if self._cal_conflict_thresh is not None else 0.65
+            self._eff_conflict_thresh = min(0.74, max(0.64, base_cal))
             return self._eff_conflict_thresh
         n = len(self._anchors_18)
         if n < 8:
