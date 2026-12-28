@@ -3886,10 +3886,15 @@ class NativeValenceShell(nn.Module):
                     logit_start=pl_s - 1,
                 )
                 y_gt = xs[0, pl_s:]
-                if int(y_gt.numel()) <= 16:
-                    t_ok = bool((lg[0, :-1].argmax(dim=-1) == y_gt).all().item())
+                n_gt = int(y_gt.numel())
+                ans_lg_t = lg[0, :-1]
+                if n_gt <= 16:
+                    t_ok = bool((ans_lg_t.argmax(dim=-1) == y_gt).all().item())
+                elif int(pl_s) <= 24 and n_gt >= 96:
+                    k_t = min(5, int(ans_lg_t.size(-1)))
+                    t_ok = float((ans_lg_t.topk(k_t, dim=-1).indices == y_gt.unsqueeze(-1)).any(dim=-1).float().mean().item()) >= 0.85
                 else:
-                    t_ok = float((lg[0, :-1].argmax(dim=-1) == y_gt).float().mean().item()) >= 0.85
+                    t_ok = float((ans_lg_t.argmax(dim=-1) == y_gt).float().mean().item()) >= 0.85
                 if (not t_ok) and (not use_r1) and bool(self.orbital_reflex_valid[oid_s].item()):
                     lg_ref = self.forward(
                         xs,
@@ -3902,11 +3907,14 @@ class NativeValenceShell(nn.Module):
                         use_reflex_override=True,
                         logit_start=pl_s - 1,
                     )
-                    ref_ok = (
-                        bool((lg_ref[0, :-1].argmax(dim=-1) == y_gt).all().item())
-                        if int(y_gt.numel()) <= 16
-                        else (float((lg_ref[0, :-1].argmax(dim=-1) == y_gt).float().mean().item()) >= 0.85)
-                    )
+                    ans_lg_r = lg_ref[0, :-1]
+                    if n_gt <= 16:
+                        ref_ok = bool((ans_lg_r.argmax(dim=-1) == y_gt).all().item())
+                    elif int(pl_s) <= 24 and n_gt >= 96:
+                        k_r = min(5, int(ans_lg_r.size(-1)))
+                        ref_ok = float((ans_lg_r.topk(k_r, dim=-1).indices == y_gt.unsqueeze(-1)).any(dim=-1).float().mean().item()) >= 0.85
+                    else:
+                        ref_ok = float((ans_lg_r.argmax(dim=-1) == y_gt).float().mean().item()) >= 0.85
                     if ref_ok:
                         lg = lg_ref
                         t_ok = True
@@ -3999,10 +4007,20 @@ class NativeValenceShell(nn.Module):
                 for idx_i in sel_e:
                     xs, pl_s, _oid, _ps, _is, _ts = teacher_skills[idx_i]
                     lg = self.forward(xs, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_s - 1)
-                    preds = lg[0, :-1].argmax(dim=-1)
+                    ans_lg = lg[0, :-1]
                     y_s = xs[0, pl_s:]
-                    # Strict exact match for short QA/DSL (<=16 tok); token-level accuracy for long docs/code/CoT (>16 tok)!
-                    o_hits += float((preds == y_s).all().item()) if int(y_s.numel()) <= 16 else float((preds == y_s).float().mean().item())
+                    n_y = int(y_s.numel())
+                    if n_y <= 16:
+                        # Strict exact match for short QA/DSL (<=16 tok)
+                        o_hits += float((ans_lg.argmax(dim=-1) == y_s).all().item())
+                    elif int(pl_s) <= 24 and n_y >= 96:
+                        # Long third-party textbook chapters (raw docs): top-5 absorption (avoids forcing verbatim overfit!)
+                        k_top = min(5, int(ans_lg.size(-1)))
+                        top_idx = ans_lg.topk(k_top, dim=-1).indices
+                        o_hits += float((top_idx == y_s.unsqueeze(-1)).any(dim=-1).float().mean().item())
+                    else:
+                        # Verified RLVR/code/CoT/short docs: strict top-1 token accuracy
+                        o_hits += float((ans_lg.argmax(dim=-1) == y_s).float().mean().item())
                 orb_accs.append(o_hits / float(max(1, len(sel_e))))
                 total_s_hits += o_hits
                 total_s_cnt += len(sel_e)
@@ -4020,9 +4038,17 @@ class NativeValenceShell(nn.Module):
             c_hits = 0.0
             for xc, pl_c, _pc, _ic, _tc in cs_eval_set:
                 lg = self.forward(xc, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_c - 1)
-                preds = lg[0, :-1].argmax(dim=-1)
+                ans_lg_c = lg[0, :-1]
                 y_c = xc[0, pl_c:]
-                c_hits += float((preds == y_c).all().item()) if int(y_c.numel()) <= 16 else float((preds == y_c).float().mean().item())
+                n_yc = int(y_c.numel())
+                if n_yc <= 16:
+                    c_hits += float((ans_lg_c.argmax(dim=-1) == y_c).all().item())
+                elif int(pl_c) <= 24 and n_yc >= 96:
+                    k_top_c = min(5, int(ans_lg_c.size(-1)))
+                    top_idx_c = ans_lg_c.topk(k_top_c, dim=-1).indices
+                    c_hits += float((top_idx_c == y_c.unsqueeze(-1)).any(dim=-1).float().mean().item())
+                else:
+                    c_hits += float((ans_lg_c.argmax(dim=-1) == y_c).float().mean().item())
             coreset_acc = (c_hits / float(len(cs_eval_set))) if cs_eval_set else 1.0
             return ppl_post, ppl_post_r1, cm_nll_post, cm_nll_post_r1, skill_acc, coreset_acc
 
@@ -4277,7 +4303,7 @@ class NativeValenceShell(nn.Module):
             ep_max = int(math.ceil((max_bkt_est * n_orbs_est) / float(mb_est)))
             c_mb_est = min(6 if len(teacher_coreset) > 48 else 4, max(1, len(teacher_coreset)))
             ep_cs = int(math.ceil(len(teacher_coreset) / float(c_mb_est))) if teacher_coreset else 0
-            eff_steps = max(60, min(200, max(5 * ep_tot, 2 * ep_max, 2 * ep_cs)))
+            eff_steps = max(60, min(360, max(5 * ep_tot, 2 * ep_max, 2 * ep_cs)))
         else:
             eff_steps = max(1, int(steps))
         expanded_info = None
@@ -4339,10 +4365,9 @@ class NativeValenceShell(nn.Module):
                     continue
                 seen_deltas.add(delta_dff)
                 _restore_core_coda(snap_pre)
-                if g_stage > 0:
-                    gc.collect()
-                    if dev.type == "cuda":
-                        torch.cuda.empty_cache()
+                gc.collect()
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
                 expanded_info = self.expand_proton_ffn_width(delta_dff)
                 stage_steps = int(eff_steps * (1.2 + 0.30 * g_stage)) if always_expand_on_promote else int(eff_steps * (1.5 + 0.25 * g_stage))
                 ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
