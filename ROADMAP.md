@@ -20,7 +20,7 @@ To prevent scope drift and keep every claim grounded in persisted artifacts, thi
 | **Mid-Generation Dynamic Re-Routing (Lifting `T=1` Lock)** | **Solved (`native/`)** | Query-agnostic 2-scale local window + Nyquist `stride=4` + `shell_start` Turn-1 isolation hits **`5/5 (100%)`** multi-domain stream alignment on A100 (`T=1`-Locked `0.0%` vs Dynamic switch). |
 | **Adaptive Latent Resonance (Zero-CoT Depth Scaling + System-2→1 Sleep)** | **Solved (`53.9M` A100 v3)** | Verified on `53.9M` from-scratch A100 (`results_native_50m_a100_v3.json`): **100.0% zero-CoT staircase** across `Ptr6` (`1h/2h/3-4h`) & `Mod13` (`1op/2op/3op`), exact adaptive halting (`avg R = 2.0 / 3.0 / 4.0`), **`-4.43` FineWeb-Edu PPL** (`59.24 -> 54.81`), and `R=4 -> R=1` `myelin_reflex_R1` (`100.0%` acc, `4×` compute cut). |
 | **System-2→1 Workspace Reclamation, Pure GRPO RLVR & Generational Growth** | **Solved (`53.9M` A100)** | Verified in [`native/results_native_50m_step3b_generational.json`](native/results_native_50m_step3b_generational.json): reversible `demyelinate_orbital` (`100%` revised / `0%` stale) + `FM-03` bailout (`R=1 -> R=3`), `49,200` Core params reclaimed (`FM-15`), `3/3` junk + `2/2` JSON/CSV + 3-shot shift (`0.40->0.64->0.75`), **`Gen-0 → Gen-1 → Gen-2`** (`8/8` domains `100.0%` + `Ptr6/Mod13 100.0%` in pure Proton with `0` shells & `0.000000` `FM-14` drift), and **Pure GRPO** (`sft_anchor_steps=0`: `68.4%` val / `11/20` unseen / `+0.0000` PPL drift). *Caveat:* `clean_novel = 0/4` on short WH-Q&A vs. `L=96` FineWeb calibration (Pre-3C). |
-| **Recurrent KV-Cache, State Halting & Multi-Modal Code/JSON Hardening** | **Next Gate (Pre-3C)** | Mandatory before `1.5B` open-ended/coding benchmarks: single-slot Core KV-cache (`FM-17`), `O(d)` latent-state convergence halting (`FM-18`), and multi-modal prose+code+JSON vacuum / hygiene / long-prompt routing (`FM-07`–`FM-12`). |
+| **Recurrent KV-Cache, State Halting, 128K YaRN & Multi-Modal Hardening** | **Solved (`native/`)** | Verified in [`native/bench_pre3c_hardening.py`](native/bench_pre3c_hardening.py) (**7/7 PASS**): bit-exact `from_hf_qwen3` (`0.00e+00`), exact-`R` KV-cache (`4.77e-07` @ `R=3`), `O(d)` latent halting (`FM-18`), official HF `128K` Dynamic YaRN (`0.00e+00`) + chunked prefill, streaming `O(d²)` vacuum (`2.53e-07`), `FM-11..13` Sybil-proof hygiene (`4/4` clean novel, `2/2` JSON/CSV, `3/3` junk, 3-shot shift), scale-invariant geometry/VRAM/relative-PPL adaptation (`max_ppl_rel_drift=0.08`, μP LR, `tasks_per_round="auto"`, `steps="auto"`, `coreset_per_orbital="auto"`). |
 
 ---
 
@@ -58,32 +58,40 @@ Verified on our `53.9M` **Gen-0 Proton** (`native_50m_proton_v3_latest.pt`, pers
 4. **Pure Production GRPO RLVR (`sft_anchor_steps=0`, `FM-19`):** `7,392` rollouts with `0` gold labels & `0` SFT steps on recycled Gen-2 Orbital 0 lifted `pass_rate: 22.0% -> 38.2%`, `val_ratio = 68.4% (13/19)`, strictly unseen `7/20 -> 11/20` (`61.5%` pooled unseen), `20/20` routed, `+0.0000` PPL drift.
 5. **Hygiene (`FM-11/12/13`):** `3/3` junk blocked, `2/2` JSON/CSV spared, 1-shot lie blocked, textbook 3-shot shift (`0.400 -> 0.637 -> 0.750`). *(Short-Q&A `clean_novel = 0/4` vs. `L=96` FineWeb calibration logged for Pre-3C length-matched anchor LOO.)*
 
-### Step 3C — Systems Hardening & `Qwen3-1.7B` Core-Only Recurrent Upcycling (Next)
-Executed strictly in two sub-stages so `1.7B` open-ended coding/math benchmarks run fast and cleanly without tripping on prose-only assumptions:
-1. **Pre-1.7B Systems & Multi-Modal Hardening Gates (Mandatory before `Qwen3-1.7B` runs):**
-   - **Recurrent KV-Cache & Latent Halting (`FM-17`, `FM-18`):** Implement final-state single-slot (`1×` VRAM) Core KV sharing + append-only causal shell switching + `O(d)` latent-state convergence halting (`||s_r - s_{r-1}|| / ||s_r|| < delta_tol`, removing the `ent < 0.25` open-ended lock and `(R-1)` wasted Coda passes).
-   - **Code/JSON/Long-Context Routing & Hygiene (`FM-07`–`FM-12`):** Multi-modal prose+code+JSON+SQL vacuum via streaming `O(d²)` covariance `eigh` (`k <= 128`), suffix-entropy-weighted `adj_rep`, `M=1` incremental online token-pack resonance, strided long-prompt (`100–500` tok) routing + 2-step OOD exit, and optional lightweight **Text-JEPA** masked-span side-router if dense code/tool/multimodal routing needs it.
-2. **`Qwen/Qwen3-1.7B` Core-Only Recurrent Upcycling & 3-Generation Compositional Sandbox Curriculum:**
-   - **Foundation Backbone:** **`Qwen/Qwen3-1.7B`** (Apache 2.0, ungated, `28L`, `d=2048`, `d_ff=6144`, `GQA 16/8`, pure dense SwiGLU/RMSNorm/RoPE — exact 1-to-1 fit with `NativeValenceShell` Core blocks; optional `Qwen/Qwen3-0.6B` fast smoke-test). Fits cleanly within a ~20h/month A100-80GB budget (~3.4 GB bf16 weights).
-   - **Fixed `Gen-0 → Gen-1 → Gen-2 → Gen-3` Sandbox Progression (100% deterministic Python verifiers, zero LLM-as-a-judge):**
-     1. **`Gen-0` (Upcycled Proton Baseline):** Freeze `embed + prelude + route_proj + multi-modal vacuum`; record reference **FineWeb-Edu PPL**, **MMLU-subset**, **GSM8K**, and **HumanEval**.
-     2. **`Gen-0 → Gen-1` (Sandbox 1 — Custom Symbolic DSL `ValenceDSL` + Wave-1 Domains):** Pure GRPO on a novel deterministic symbolic state-machine / rule language never seen in pretraining (graded rewards `0.2 / 0.5 / 1.0`) + 4 factual specialist domains -> Dual-KL promote into **Gen-1 Proton**, recycle Shell to `0%`.
-     3. **`Gen-1 → Gen-2` (Sandbox 2 — Isolated Python Unit-Test Coding + Wave-2 Domains):** Pure GRPO with isolated `subprocess` Python unit-test verifier (syntax `0.2` / partial pass `0.5` / full+edge pass `1.0`) + 4 technical domains + JSON/CSV/shift hygiene stress test -> promote into **Gen-2 Proton** (with automatic zero-init `core_d_ff` expansion if needed), recycle Shell to `0%`.
-     4. **`Gen-2 → Gen-3` (Sandbox 3 — Compositional `ValenceDSL + Python` Synthesis & Live Revision):** Compositional tasks requiring **native Gen-1 `ValenceDSL`** rules combined with **native Gen-2 Python** synthesis + live neuroplastic revision (`demyelinate_orbital` + 3-shot shift) -> promote into **Gen-3 Proton**, recycle Shell to `0%`.
-   - **Head-to-Head Baselines:** Compare across all 3 waves against **Seq-LoRA**, **O-LoRA**, and **RAG + OOD Router** on retention, public suite preservation (MMLU/GSM8K/HumanEval), and compositional Sandbox-3 transfer.
+### Step 3C — Systems Hardening & `Qwen3-1.7B` 10-Generation Pure Real-World Self-Growth (Code Complete — Ready for A100-80GB)
+1. **Pre-1.7B Systems, 128K YaRN & Scale-Invariant Adaptation (Complete — Verified `7/7` in `bench_pre3c_hardening.py`):**
+   - Exact-`R` `RecurrentKVCache` (`FM-17`), `O(d)` latent-state convergence halting (`FM-18`), official HF `128K` Dynamic YaRN + 4096-tok chunked prefill, streaming `O(d²)` vacuum + `M=1` merge + `FM-09` strided scan + `FM-11..13` Sybil-proof hygiene.
+   - Zero model-size cherry-picking: `from_hf_qwen3()` auto-derives layer split & `branch_rank = d_model // 16`; `GROWTH_SCHEDULE`, OOM-safe `MAX_CORE_DFF`, μP width-scaled `PROMOTE_LR`, scale-invariant relative PPL gate (`max_ppl_rel_drift = 0.08`), `tasks_per_round="auto"`, `steps="auto"`, `coreset_per_orbital="auto"`, and `max_eps_per_orbital=None`.
+2. **`Qwen/Qwen3-1.7B` 10-Generation Pedagogically Scaffolded Pure Real-World Curriculum ([`native/colab_a100_step3c_qwen3_1_7b.ipynb`](native/colab_a100_step3c_qwen3_1_7b.ipynb)):**
+   - **~2,680 pure real-world tasks** across 10 generations (**0% fictional data promoted into Proton weights**; all `FM-11..13` Hygiene, `demyelinate_orbital()` Live Revision, and All-6-Primitives audits run in cleanly wiped isolated shells!), evaluated on **27 strictly held-out axes** at every generation:
+     - **Deep-First Default Milestone (`TARGET_GEN = 4`, `1.75B → ~2.15B`, ~2.5–3.5 hr on A100-80GB):**
+       - **Gen-1 (Math & Logic — 296):** `GSM8K-Train` (256) + `Boolean Logic` (40)
+       - **Gen-2 (Core Code — 374):** FULL `MBPP-Train` (374)
+       - **Gen-3 (Natural Sciences — 467):** `ARC-Challenge-Train` (240) + `SciQ-Train` (160) + `SciCode` (60) + 7 STEM reference docs
+       - **Gen-4 (Constraints, Epistemic Calibration, Agentic Tools & Isolated Audits — 157):** `IFEval` (60) + 50/50 `Epistemic Calibration` (60) + `SQLite/JSON Tools` (24) + Real STEM+Python `Compositional` (12) + Isolated Wiped Audits
+     - **Seamless Fast-Resume Continuation (`TARGET_GEN = 10`, `~2.15B → ~2.75B`, ~6.5–8 hr total):**
+       - **Gen-5 (SWE Debugging & Algo — 246):** `HumanEvalFix` (120) + pre-2024 `LeetCode-Train` (120) + Multi-Skill (6)
+       - **Gen-6 (ML & Finance — 139):** `TAT-QA-Train` (120) + ML/Finance/Stdin Algo code (16) + Docs
+       - **Gen-7 (2D Spatial & Planning — 167):** Programmatic `2D Grid` (80) + `Blocks-World Planning` (80) + Grid Code (5) + Docs
+       - **Gen-8 (Law & Causality — 267):** `CaseHOLD-Train` (160) + `SuperGLUE COPA-Train` (100) + Defeasible/Game Code (5) + Docs
+       - **Gen-9 (Medicine, Psych/ToM & Multilingual — 379):** `MedQA-USMLE-Train` (160) + `SocialIQA-Train` (120) + disjoint-language `Belebele` (80) + DSM/Clinical/Lang (15) + Docs
+       - **Gen-10 (Pragmatics, Irony, Creative & Visual UI — 179):** `Sarcasm-Train` (120) + `Pragmatics` (16) + `Creative Anti-Slop` (24) + `Visual SVG/HTML` (16) + Docs
 
 ### Step 3D — ValenceShell v2 / Native Paper & Release Freeze Gate
 Freeze scope and publish the **ValenceShell v2 (Native)** technical report & open-source release once all three empirical pillars are complete with persisted artifacts:
 1. **53.9M From-Scratch 6-Axis Proof** *(Complete — Step 3A)*,
 2. **Multi-Generation Self-Growth (`Gen-0 -> Gen-1 -> Gen-2`) + Reversible Demyelination + Production GRPO RLVR** *(Complete — Step 3B)*,
-3. **`Qwen3-1.7B` Core-Only Recurrent Upcycling across 3 Compositional Sandbox Generations on MMLU / GSM8K / HumanEval vs. Modern Continual Baselines** *(Step 3C)*.
+3. **`Qwen3-1.7B` 10-Generation Real-World Self-Growth across 27 Held-Out Axes (A100-80GB)** *(Step 3C — Running Next)*.
 
 ---
 
-## Appendix — Deferred Systems & Ecosystem Engineering (Post-Publication)
+## Appendix — ValenceShell v3 Roadmap & Deferred Production Scaling (Post-Step-3D)
 
-Valuable deployment capabilities intentionally deferred from the scientific critical path until after Step 3D:
-- **Full Multimodal (Vision/Audio) Text-JEPA Side-Router** (Balestriero & LeCun, 2026) extending modality-agnostic routing beyond text/code/JSON into image and audio streams.
+High-value scaling and deployment upgrades intentionally deferred until v2's dense 10-generation empirical results are persisted (avoiding premature complexity and confounding variables during Step 3C):
+- **Sparse MoE Proton Expansion (50+ Generation Lifelong Scaling):** Convert generational `+100M` FFN expansions into sparse Proton experts (with aux load-balancing & zero-init gating) so a model growing to `7B–15B+` total knowledge over 30–50+ generations retains `~2B` active-parameter inference speed and VRAM.
+- **Multi-Shell Compositional Routing (`top_k > 1`):** Enable pre-sleep live blending of multiple active Valence Shells with cross-orbital interference regularization for zero-sleep real-time assistants (not needed in generational sleep cycles where composition happens cleanly inside the Proton).
+- **Optional Subjective Reward / VLM Judge Layer:** Pair deterministic GRPO verifiers with an optional VLM/preference judge strictly for aesthetics-heavy and subjective axes (e.g., visual frontend craft, literary voice) where unit tests only check structural validity.
+- **Cryptographic / Trust-Weighted Source Provenance for Cytokine Hygiene:** Layer external source reputation / cryptographic attestation above `TwoSignalCytokineGate` to defend against coordinated multi-source (`3+` distinct `source_id`) disinformation campaigns.
+- **Low-VRAM / Edge Sleep Consolidation & Multimodal Prelude Extension:** Memory-efficient (quantized / LoRA-factored) sleep promotion for consumer GPUs plus **Full Multimodal (Vision/Audio) Text-JEPA Side-Router** (Balestriero & LeCun, 2026) and extensible modality adapters without breaking `FM-14` text coordinate invariance.
 - **Portable Shells via Procrustes Conjugation (*Plato's Key* Migration):** Cross-backbone warm-start (`h_B ≈ mu_B + s * R @ (h_A - mu_A)` with rectangular semi-orthogonal / pseudoinverse $R^+$ when $d_A \neq d_B$, `W_down_B = (1/s) W_down_A R^+`, mean-shift bias compensation `b_B = b_A + W_down_A mu_A - W_down_B mu_B`, and `W_up_B = s R W_up_A`).
-- **Asynchronous Multi-Tenant KV-Cache Serving** (versioned S-LoRA / Punica-style batched shell inference decoupled from background `sleep_consolidate`).
-- **`10^4+` Domain HNSW/NVMe Offloading & Provenance-Tagged GDPR Unlearning.**
+- **Asynchronous Multi-Tenant KV-Cache Serving** (versioned S-LoRA / Punica-style batched shell inference decoupled from background `sleep_consolidate`) & **`10^4+` Domain HNSW/NVMe Offloading with Provenance-Tagged GDPR Unlearning.**
