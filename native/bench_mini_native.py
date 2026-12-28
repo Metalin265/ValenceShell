@@ -304,9 +304,9 @@ def main() -> None:
     db_train, db_swaps = make_continual_domain_data("DB", entity_offset=4, answer_offset=2, n_facts=4)
     dc_train, dc_swaps = make_continual_domain_data("DC", entity_offset=8, answer_offset=4, n_facts=4)
 
-    res_a = model.learn_domain_batch(da_train, steps=70, recurrence_steps=4, lr=6e-3, batch_size=4)
-    res_b = model.learn_domain_batch(db_train, steps=70, recurrence_steps=4, lr=6e-3, batch_size=4)
-    res_c = model.learn_domain_batch(dc_train, steps=70, recurrence_steps=4, lr=6e-3, batch_size=4)
+    res_a = model.learn_domain_batch(da_train, steps=70, recurrence_steps=4, lr=6e-3, batch_size=4, strict_subprotos=True)
+    res_b = model.learn_domain_batch(db_train, steps=70, recurrence_steps=4, lr=6e-3, batch_size=4, strict_subprotos=True)
+    res_c = model.learn_domain_batch(dc_train, steps=70, recurrence_steps=4, lr=6e-3, batch_size=4, strict_subprotos=True)
     print(f"  Trained DA -> {res_a} | DB -> {res_b} | DC -> {res_c} | active_orbitals={int(model.active_mask.sum().item())}", flush=True)
 
     ev_a_pre = eval_domain_sequences(model, da_train, recurrence_steps=4, adaptive_halt=True)

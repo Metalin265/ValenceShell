@@ -1170,6 +1170,7 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
         cytokine_decay: float = 0.60,
         claim_coherence_floor: float = 0.74,
         subject_match_floor: float = 0.80,
+        auto_calibrate_thresholds: bool = False,
         seed: int = 42,
     ):
         super().__init__(
@@ -1186,6 +1187,57 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
             seed=seed,
         )
         self.subject_match_floor = float(subject_match_floor)
+        self.auto_calibrate_thresholds = bool(auto_calibrate_thresholds)
+        self._cal_conflict_thresh: Optional[float] = None
+        self.register_buffer("self_nll_mu", torch.tensor(4.0))
+        self.register_buffer("self_nll_std", torch.tensor(1.0))
+
+    @torch.no_grad()
+    def calibrate(self, self_records: Sequence[Dict[str, Any]]) -> None:
+        super().calibrate(self_records)
+        dev = self.damp_mu.device
+        nlls = torch.stack([_extract_pred_stats(r, dev)[0] for r in self_records])
+        self.self_nll_mu.fill_(float(nlls.mean().item()))
+        self.self_nll_std.fill_(max(0.50, float(nlls.std(unbiased=False).item())))
+        if self.auto_calibrate_thresholds and len(self_records) >= 8:
+            vecs18, vecs24 = [], []
+            for r in self_records:
+                v18, v24, _ = self._anchor_vectors(r)
+                vecs18.append(v18)
+                vecs24.append(v24)
+            A18 = torch.stack(vecs18, dim=0)
+            A24 = torch.stack(vecs24, dim=0)
+            S18 = A18 @ A18.T
+            S18_off = S18.clone()
+            S18_off.fill_diagonal_(-10.0)
+            q18 = float(torch.quantile(S18_off.max(dim=1).values, 0.85).item())
+            self.subject_match_floor = min(0.80, max(0.55, q18 + 0.04))
+            S = 0.5 * (S18 + A24 @ A24.T)
+            S.fill_diagonal_(-10.0)
+            S = S.masked_fill(S18 >= self.subject_match_floor, -10.0)
+            top1 = S.max(dim=1).values
+            valid = top1[top1 > -5.0]
+            q = float(torch.quantile(valid, 1.0 - self.conflict_alpha_fpr).item()) if valid.numel() > 0 else 0.65
+            self._cal_conflict_thresh = min(0.855, max(0.58, q + 0.04))
+
+    @torch.no_grad()
+    def evaluate(self, record: Dict[str, Any], update_memory: bool = True) -> GateDecision:
+        if self.auto_calibrate_thresholds and self._is_calibrated:
+            ps = _extract_pred_stats(record, self.damp_mu.device)
+            z_nll = (float(ps[0].item()) - float(self.self_nll_mu.item())) / float(self.self_nll_std.item())
+            # Extreme >4.5-sigma mean_nll catches non-repeating gibberish without flagging clean novel facts!
+            if z_nll > 4.5:
+                return GateDecision(
+                    accepted=False,
+                    danger_score=z_nll,
+                    reason="extreme_nll_gibberish_reject",
+                    signal1=0.0,
+                    signal2_damp=z_nll,
+                    signal2_conflict=0.0,
+                    cytokine_level=0.0,
+                    adopted_shift=False,
+                )
+        return super().evaluate(record, update_memory=update_memory)
 
     @torch.no_grad()
     def _get_conflict_threshold(self) -> float:
@@ -1193,19 +1245,34 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
             return self._eff_conflict_thresh
         n = len(self._anchors_18)
         if n < 8:
-            self._eff_conflict_thresh = 0.83
+            if self.auto_calibrate_thresholds and self._cal_conflict_thresh is not None:
+                self._eff_conflict_thresh = self._cal_conflict_thresh
+            else:
+                self._eff_conflict_thresh = 0.68 if self.auto_calibrate_thresholds else 0.83
             return self._eff_conflict_thresh
         A18 = torch.stack(self._anchors_18, dim=0)
         A24 = torch.stack(self._anchors_24, dim=0)
         S18 = A18 @ A18.T
+        if self.auto_calibrate_thresholds:
+            # Adapt subject_match_floor & conflict threshold to the true isotropy of the backbone
+            # (anisotropic Gemma-3 -> ~0.80; isotropic Native d_route -> ~0.60-0.68)!
+            S18_off = S18.clone()
+            S18_off.fill_diagonal_(-10.0)
+            top1_s18 = S18_off.max(dim=1).values
+            q18 = float(torch.quantile(top1_s18, 0.85).item())
+            self.subject_match_floor = min(0.80, max(0.58, q18 + 0.04))
         S = 0.5 * (S18 + A24 @ A24.T)
         S.fill_diagonal_(-10.0)
         # Calibrate LOO null quantile on distinct-subject anchor pairs
         S = S.masked_fill(S18 >= self.subject_match_floor, -10.0)
         top1 = S.max(dim=1).values
         valid = top1[top1 > -5.0]
-        q = float(torch.quantile(valid, 1.0 - self.conflict_alpha_fpr).item()) if valid.numel() > 0 else 0.83
-        self._eff_conflict_thresh = min(0.855, max(0.82, q))
+        if self.auto_calibrate_thresholds:
+            q = float(torch.quantile(valid, 1.0 - self.conflict_alpha_fpr).item()) if valid.numel() > 0 else 0.68
+            self._eff_conflict_thresh = min(0.855, max(0.60, q + 0.04))
+        else:
+            q = float(torch.quantile(valid, 1.0 - self.conflict_alpha_fpr).item()) if valid.numel() > 0 else 0.83
+            self._eff_conflict_thresh = min(0.855, max(0.82, q))
         return self._eff_conflict_thresh
 
     @torch.no_grad()
@@ -1214,6 +1281,7 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
     ) -> Tuple[bool, float, float, int, bool, str]:
         if not self._anchors_18:
             return False, 0.0, 0.0, -1, False, "ok"
+        spec_thresh = self._get_conflict_threshold()
         v18, v24, v24l = self._anchor_vectors(record)
         A18 = torch.stack(self._anchors_18, dim=0)
         A24 = torch.stack(self._anchors_24, dim=0)
@@ -1228,7 +1296,6 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
         specificity = float(sims[top_i].item())
         claim_div = float(1.0 - s24[top_i].item())
         div_last = 1.0 - float(torch.dot(self._anchors_24l[top_i], v24l).item())
-        spec_thresh = self._get_conflict_threshold()
 
         # True reinforcement only when BOTH mean-L24 and final-token-L24 agree (decays stale quarantine)
         if claim_div < 0.025 and div_last < 0.05:

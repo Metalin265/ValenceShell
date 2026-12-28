@@ -386,6 +386,7 @@ class NativeValenceShell(nn.Module):
             cytokine_decay=0.60,
             claim_coherence_floor=0.74,
             subject_match_floor=0.80,
+            auto_calibrate_thresholds=True,
         )
         self.zone_refiner = ZoneRefiningConsolidator(num_passes=2, anneal_steps=25, anneal_lr=6e-3)
 
@@ -743,7 +744,10 @@ class NativeValenceShell(nn.Module):
             nlls = F.cross_entropy(sh_l, sh_y, reduction="none")
             probs = F.softmax(sh_l, dim=-1)
             ents = -(probs * torch.log(probs.clamp(min=1e-9))).sum(dim=-1)
-            adj_rep = float((x[0, 1:] == x[0, :-1]).float().mean().item())
+            adj_rep = max(
+                float((x[0, k:] == x[0, :-k]).float().mean().item())
+                for k in range(1, min(5, seq_len))
+            )
             pred_stats = torch.tensor(
                 [
                     float(nlls.mean().item()),
@@ -1097,8 +1101,10 @@ class NativeValenceShell(nn.Module):
                     d_rel = float(((s.float() - s_prev.float()).norm(dim=-1) / (s.float().norm(dim=-1) + 1e-6)).mean().item())
                     deltas_trace.append(round(d_rel, 4))
 
-            # System-2 Predictive Fixed-Point Convergence + Low-Entropy Early Halting
+            # System-2 Predictive Fixed-Point Convergence Halting
             # Uses last_token_only=True so lm_head projects ONLY 1 position instead of all seq_len tokens!
+            # Always checks two consecutive steps (prev_probs is not None) so multi-hop step-aligned
+            # queries never prematurely exit at R=1 when hop-1 is locally confident!
             if adaptive_halt and not self.training and not myelin_reflex and steps_taken < eff_budget:
                 with torch.no_grad():
                     probe_logits = self._run_coda(s, cos, sin, last_token_only=True)[:, -1, :].float()
@@ -1135,15 +1141,21 @@ class NativeValenceShell(nn.Module):
         self,
         input_ids: torch.Tensor,
         recurrence_steps: int = 6,
+        answer_positions: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
-        """Return Coda logits at every recurrence step r = 1..R (zero CoT tokens; dense iterative supervision)."""
-        _, seq_len = input_ids.shape
+        """Return Coda logits at every recurrence step r = 1..R (zero CoT tokens; dense iterative supervision).
+
+        When `answer_positions` (shape `(B,)`) is provided, projects ONLY `h[b, answer_positions[b]]`
+        through `final_norm + lm_head`, returning `(B, V)` per step (saving ~97% lm_head FLOPs!).
+        """
+        bsz, seq_len = input_ids.shape
         r_steps = max(1, min(int(recurrence_steps), self.cfg.max_recurrence))
         cos, sin = self._get_rope(seq_len, input_ids.device, self.embed_tokens.weight.dtype)
         e = self.embed_tokens(input_ids)
         for blk in self.prelude:
             e = blk(e, cos, sin)
         e_n = self.prelude_norm(e)
+        b_idx = torch.arange(bsz, device=input_ids.device) if answer_positions is not None else None
         s: Optional[torch.Tensor] = None
         step_logits: List[torch.Tensor] = []
         for r in range(r_steps):
@@ -1152,11 +1164,92 @@ class NativeValenceShell(nn.Module):
             s = u
             for blk in self.core:
                 s = blk(s, cos, sin)
-            step_logits.append(self._run_coda(s, cos, sin))
+            if answer_positions is not None and b_idx is not None:
+                h = s
+                for blk in self.coda:
+                    h = blk(h, cos, sin)
+                h_sel = h[b_idx, answer_positions, :]
+                step_logits.append(self.lm_head(self.final_norm(h_sel)))
+            else:
+                step_logits.append(self._run_coda(s, cos, sin))
         return step_logits
 
+    def _extract_prompt_route_and_tokens(
+        self,
+        ids: torch.Tensor,
+        prompt_end: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single Prelude pass returning `(route_vec, u_tok, w_sal)` for Cross-Prompt Resonant Core extraction."""
+        dev = self.embed_tokens.weight.device
+        x = (ids.unsqueeze(0) if ids.ndim == 1 else ids[:1]).to(dev)
+        if x.size(1) > self.cfg.max_seq_len:
+            x = x[:, : self.cfg.max_seq_len]
+        hi = x.size(1) if prompt_end is None else min(int(prompt_end), x.size(1))
+        hi = max(1, hi)
+        cos, sin = self._get_rope(x.size(1), dev, self.embed_tokens.weight.dtype)
+        emb_raw = self.embed_tokens(x)
+        e = emb_raw
+        for blk in self.prelude:
+            e = blk(e, cos, sin)
+        rv = self._compute_route_vec(e, emb_raw=emb_raw, prompt_end=hi)[0].float()
+        e_sub = e[0, :hi, :].float()
+        r_sub = emb_raw[0, :hi, :].float()
+        tok_feat = F.normalize(0.55 * F.normalize(r_sub, dim=-1, eps=1e-6) + 0.45 * F.normalize(e_sub, dim=-1, eps=1e-6), dim=-1, eps=1e-6)
+        if bool(self.vacuum_calibrated.item()):
+            centered = tok_feat - self.vacuum_mean.to(dev).float().unsqueeze(0)
+            basis = self.vacuum_basis.to(dev).float()
+            perp = centered - torch.matmul(torch.matmul(centered, basis), basis.transpose(0, 1))
+            sal = perp.norm(dim=-1).clamp(min=1e-4)
+            thresh = float(self.vacuum_salience_thresh.item())
+            excess = F.relu(sal - thresh)
+            w_sal = excess * excess + 0.02 * (sal * sal)
+            u_tok = F.normalize(self.route_proj(perp.to(self.route_proj.weight.dtype)).float(), dim=-1, eps=1e-6)
+        else:
+            w_sal = torch.ones(hi, device=dev, dtype=torch.float32)
+            u_tok = F.normalize(self.route_proj(tok_feat.to(self.route_proj.weight.dtype)).float(), dim=-1, eps=1e-6)
+        return rv, u_tok, w_sal
+
+    @torch.no_grad()
+    def _compute_resonant_prototype(
+        self,
+        token_packs: Sequence[Tuple[torch.Tensor, torch.Tensor]],
+    ) -> Optional[torch.Tensor]:
+        """Extract pure vector-space Cross-Prompt Resonant Core (shared entity/skill, zero regex).
+
+        Across M >= 2 domain prompts, each token's resonance score is its mean max cosine similarity
+        to tokens in the OTHER M-1 prompts. Shared entity/skill motifs resonate (~0.9-1.0) while
+        single-question predicates cancel out (~0.1), cleanly separating paraphrases from entity swaps!
+        """
+        m_cnt = len(token_packs)
+        if m_cnt < 2:
+            return None
+        dev = self.embed_tokens.weight.device
+        weighted_vecs: List[torch.Tensor] = []
+        max_resonances: List[float] = []
+        for i in range(m_cnt):
+            ui, wi = token_packs[i]
+            ui = ui.to(dev).float()
+            wi = wi.to(dev).float()
+            res = torch.zeros(ui.size(0), device=dev, dtype=torch.float32)
+            for j in range(m_cnt):
+                if j == i:
+                    continue
+                uj = token_packs[j][0].to(dev).float()
+                res = res + F.relu((ui @ uj.transpose(0, 1)).max(dim=-1).values)
+            res = res / float(m_cnt - 1)
+            max_resonances.append(float(res.max().item()))
+            w_res = (res.pow(4)) * wi
+            w_sum = float(w_res.sum().item())
+            if w_sum > 1e-8:
+                weighted_vecs.append((ui * w_res.unsqueeze(-1)).sum(dim=0) / w_sum)
+        if len(weighted_vecs) < 2:
+            return None
+        if (sum(max_resonances) / float(len(max_resonances))) < 0.45:
+            return None
+        return F.normalize(torch.stack(weighted_vecs, dim=0).mean(dim=0), dim=-1, eps=1e-6)
+
     # --------------------------------------------------------------------------
-    # Multi-Prototype Sub-Key Calibration (Fixes 32B 1-Sphere Template-Swap Gap!)
+    # Multi-Prototype Sub-Key Calibration (Resonant Entity-Invariant + Swap-Strict!)
     # --------------------------------------------------------------------------
     @torch.no_grad()
     def _add_multi_prototypes(
@@ -1164,43 +1257,84 @@ class NativeValenceShell(nn.Module):
         orbital_idx: int,
         vecs: List[torch.Tensor],
         skill_mode: bool = False,
+        strict_subprotos: bool = False,
+        resonant_proto: Optional[torch.Tensor] = None,
     ) -> None:
-        """Store data-calibrated Yukawa balls (tight per-entity balls OR unified skill ball)."""
+        """Store vacuum-calibrated Yukawa balls supporting BOTH paraphrases and swap blocking.
+
+        - Default (`strict_subprotos=False`, `M >= 2`, `resonant_proto` coherent): builds a single
+          Cross-Prompt Resonant Core ball that reinforces the shared entity/skill and cancels
+          orthogonal single-question predicates, opening a wide margin between paraphrases and swaps.
+        - `strict_subprotos=True`: keeps tight per-fact balls (`cos >= 0.88`) when 1 orbital explicitly
+          packs multiple distinct entities under a shared tag.
+        - `skill_mode=True`: forms 1 unified domain ball covering unseen inputs of a procedural skill.
+        """
         if not vecs:
             return
         dev = self.embed_tokens.weight.device
         existing = list(self._orbital_subprotos.get(orbital_idx, []))
         pts = [F.normalize(v.detach().to(dev).float(), dim=-1, eps=1e-6) for v in vecs]
 
-        if skill_mode:
-            clusters: List[List[torch.Tensor]] = [pts]
-        else:
-            # Cluster tightly shared entity/paraphrase variants (cos >= 0.88) while keeping distinct entities separate
-            clusters = []
-            for pt in pts:
-                placed = False
-                for cl in clusters:
-                    cent = F.normalize(torch.stack(cl, dim=0).mean(dim=0), dim=-1, eps=1e-6)
-                    if float(torch.dot(pt, cent).item()) >= 0.88:
-                        cl.append(pt)
-                        placed = True
-                        break
-                if not placed:
-                    clusters.append([pt])
-
-        protos_list = [F.normalize(torch.stack(cl, dim=0).mean(dim=0), dim=-1, eps=1e-6) for cl in clusters]
-        # Gather external prototypes from other active orbitals + existing sub-prototypes for cross-orbital r_sep
-        external_protos: List[torch.Tensor] = []
-        for other_id, sp_list in self._orbital_subprotos.items():
-            if other_id != orbital_idx and bool(self.active_mask[other_id].item()):
-                external_protos.extend(v.to(dev).float() for v, _, _ in sp_list)
-
-        new_subprotos: List[Tuple[torch.Tensor, float, float]] = list(existing)
         q_vac = (
             F.normalize(self._vacuum_vecs.to(dev).float(), dim=-1, eps=1e-6)
             if (self._vacuum_vecs is not None and self._vacuum_vecs.numel() > 0)
             else None
         )
+
+        used_resonant = False
+        if resonant_proto is not None and not strict_subprotos and len(pts) >= 2:
+            rp = F.normalize(resonant_proto.detach().to(dev).float(), dim=-1, eps=1e-6)
+            st_all = torch.stack(pts, dim=0)
+            r_tr_max = float(torch.sqrt(torch.clamp(2.0 * (1.0 - torch.matmul(st_all, rp)), min=0.0) + 1e-12).max().item())
+            if q_vac is not None:
+                r_vac_rp = float(torch.quantile(torch.sqrt(torch.clamp(2.0 * (1.0 - torch.matmul(q_vac, rp)), min=0.0) + 1e-12), q=0.05).item())
+            else:
+                r_vac_rp = 1.25
+            if r_tr_max < 0.88 * r_vac_rp:
+                clusters: List[List[torch.Tensor]] = [pts]
+                protos_list: List[torch.Tensor] = [rp]
+                used_resonant = True
+
+        if not used_resonant:
+            if skill_mode:
+                clusters = [pts]
+            else:
+                if strict_subprotos:
+                    cluster_cos = 0.995
+                elif q_vac is not None and q_vac.size(0) >= 4:
+                    sim_v = q_vac @ q_vac.transpose(0, 1)
+                    mask_v = ~torch.eye(q_vac.size(0), dtype=torch.bool, device=dev)
+                    off_v = sim_v[mask_v]
+                    mu_v = float(off_v.mean().item())
+                    sd_v = float(off_v.std(unbiased=False).item())
+                    cluster_cos = min(0.70, max(0.22, mu_v + 3.0 * sd_v))
+                else:
+                    cluster_cos = 0.35
+
+                clusters = []
+                for pt in pts:
+                    placed = False
+                    for cl in clusters:
+                        cent = F.normalize(torch.stack(cl, dim=0).mean(dim=0), dim=-1, eps=1e-6)
+                        if float(torch.dot(pt, cent).item()) >= cluster_cos:
+                            cl.append(pt)
+                            placed = True
+                            break
+                    if not placed:
+                        clusters.append([pt])
+            protos_list = [F.normalize(torch.stack(cl, dim=0).mean(dim=0), dim=-1, eps=1e-6) for cl in clusters]
+
+        # External-only Pauli repulsion: NEVER erect Voronoi walls between sibling questions of the SAME orbital!
+        external_protos: List[torch.Tensor] = []
+        for other_id, sp_list in self._orbital_subprotos.items():
+            if other_id != orbital_idx and bool(self.active_mask[other_id].item()):
+                external_protos.extend(v.to(dev).float() for v, _, _ in sp_list)
+
+        gamma_0 = float(self.router.gamma_0.item())
+        tau_emit = max(float(self.router.tau_emit), 1e-4)
+        k_35 = tau_emit * math.log(1.0 + gamma_0 * (0.65 / 0.35))
+
+        new_subprotos: List[Tuple[torch.Tensor, float, float]] = list(existing)
         for c_idx, (cl, proto) in enumerate(zip(clusters, protos_list)):
             st = torch.stack(cl, dim=0)
             r_cl = torch.sqrt(torch.clamp(2.0 * (1.0 - torch.matmul(st, proto)), min=0.0) + 1e-12)
@@ -1211,39 +1345,47 @@ class NativeValenceShell(nn.Module):
                 r_vac_p05 = float(torch.quantile(r_v, q=0.05).item())
             else:
                 r_v = None
-                r_vac_p05 = 1.0
+                r_vac_p05 = 1.20
 
-            if skill_mode:
-                # Wider domain-level skill ball covering unseen inputs of the same skill family
-                r_cut = min(0.75 * r_vac_p05, max(0.32, r_max_cl + 0.14))
+            if used_resonant:
+                # Scale-invariant spread expansion (1.18x intrinsic radius), bounded strictly below vacuum & swaps
+                r_cut = min(0.84 * r_vac_p05, max(r_max_cl + 0.04, 1.18 * r_max_cl))
+            elif skill_mode:
+                r_cut = min(0.82 * r_vac_p05, max(r_max_cl + 0.05, 1.20 * r_max_cl))
+            elif strict_subprotos:
+                base_singleton = min(0.14, max(0.08, 0.20 * r_vac_p05))
+                r_cut = min(0.28, max(base_singleton, r_max_cl + 0.04))
+            elif len(cl) >= 2:
+                r_cut = min(0.75 * r_vac_p05, max(r_max_cl + 0.04, 1.15 * r_max_cl))
             else:
-                # Data-calibrated factual ball: covers paraphrase spread while blocking entity swaps!
-                base_singleton = min(0.38, max(0.18, 0.28 * r_vac_p05))
-                r_cut = min(0.48, max(base_singleton, r_max_cl + 0.08))
+                r_cut = min(0.55, max(0.22, 0.42 * r_vac_p05))
 
-            # Respect separation from ALL other prototypes (current + existing + other active orbitals)
-            peers = [op for j, op in enumerate(protos_list) if j != c_idx] + [
-                ev.to(dev).float() for ev, _, _ in existing if float(torch.dot(proto, ev.to(dev).float()).item()) < 0.96
-            ] + external_protos
+            # Separate strictly against OTHER active orbitals (or peers only under strict_subprotos)
+            peers = list(external_protos)
+            if strict_subprotos:
+                peers = peers + [op for j, op in enumerate(protos_list) if j != c_idx]
             if peers:
                 other_dists = [
                     float(torch.sqrt(torch.clamp(2.0 * (1.0 - torch.dot(proto, op)), min=0.0) + 1e-12).item())
                     for op in peers
                 ]
                 r_sep = min(other_dists)
-                # Never shrink below r_max_cl + 0.03 (guarantees zero self-silencing!)
-                r_cut = min(r_cut, max(r_max_cl + 0.03, 0.48 * r_sep))
+                sep_frac = 0.48 if strict_subprotos else 0.78
+                r_cut = min(r_cut, max(r_max_cl + 0.02, sep_frac * r_sep))
 
             sk_lam = max(0.24, r_cut)
             lam_t = torch.tensor(sk_lam, device=dev, dtype=torch.float32)
-            sk_phi = float(self.router.yukawa_energy(torch.tensor(r_cut, device=dev, dtype=torch.float32), lam_t).item())
+            # Compensate exact K_35 emission offset so r_cut is the exact alpha_0 == 0.35 boundary
+            e_cut = float(self.router.yukawa_energy(torch.tensor(r_cut, device=dev, dtype=torch.float32), lam_t).item())
+            sk_phi = max(0.01, e_cut - k_35)
             e_edge = float(self.router.yukawa_energy(torch.tensor(r_max_cl, device=dev, dtype=torch.float32), lam_t).item())
             if r_v is not None:
                 vac_hi = float(torch.quantile(self.router.yukawa_energy(r_v, lam_t), q=0.98).item()) + 0.02
                 sk_phi = max(sk_phi, min(vac_hi, 0.85 * e_edge))
             replaced = False
+            dedup_cos = 0.995 if strict_subprotos else 0.96
             for idx_e, (ev, _, _) in enumerate(new_subprotos):
-                if float(torch.dot(proto, ev.to(dev).float()).item()) >= 0.96:
+                if float(torch.dot(proto, ev.to(dev).float()).item()) >= dedup_cos:
                     new_subprotos[idx_e] = (proto, sk_lam, sk_phi)
                     replaced = True
                     break
@@ -1277,7 +1419,13 @@ class NativeValenceShell(nn.Module):
         self.router._invalidate_cache()
 
     @torch.no_grad()
-    def spawn_orbital(self, init_vecs: List[torch.Tensor], skill_mode: bool = False) -> int:
+    def spawn_orbital(
+        self,
+        init_vecs: List[torch.Tensor],
+        skill_mode: bool = False,
+        strict_subprotos: bool = False,
+        resonant_proto: Optional[torch.Tensor] = None,
+    ) -> int:
         free = torch.where(~self.active_mask)[0]
         if len(free) == 0:
             idx = int(self.orbital_utility.argmin().item())
@@ -1290,7 +1438,13 @@ class NativeValenceShell(nn.Module):
         self.engram.clear_branch(idx)
         self._orbital_subprotos[idx] = []
         self._orbital_samples[idx] = []
-        self._add_multi_prototypes(idx, init_vecs, skill_mode=skill_mode)
+        self._add_multi_prototypes(
+            idx,
+            init_vecs,
+            skill_mode=skill_mode,
+            strict_subprotos=strict_subprotos,
+            resonant_proto=resonant_proto,
+        )
         return idx
 
     def _record_episodes_dedup(self, sequences: Sequence[Tuple[torch.Tensor, int]], orb_id: int, max_per_orbital: int = 64) -> None:
@@ -1323,6 +1477,7 @@ class NativeValenceShell(nn.Module):
         forced_orbital: Optional[int] = None,
         engram_dropout: float = 0.20,
         skill_mode: bool = False,
+        strict_subprotos: bool = False,
         seed: int = 42,
     ) -> Dict[str, Any]:
         """Teach a new continual domain into a Native Orbital using R_deep latent resonance."""
@@ -1337,33 +1492,31 @@ class NativeValenceShell(nn.Module):
             raise ValueError("learn_domain_batch requires at least one sequence with 1 <= p_len < len <= max_seq_len.")
         dev = self.embed_tokens.weight.device
 
-        # 1. Extract native vector-space routing coordinates from Prelude (single no_grad pass)
+        # 1. Extract native vector-space routing coordinates & token packs from Prelude (single no_grad pass)
         self.eval()
         route_vecs: List[torch.Tensor] = []
+        tok_packs: List[Tuple[torch.Tensor, torch.Tensor]] = []
         with torch.no_grad():
             for ids, p_len in valid_seqs:
-                x = ids.unsqueeze(0).to(dev)
-                cos, sin = self._get_rope(x.size(1), dev, self.embed_tokens.weight.dtype)
-                emb_raw = self.embed_tokens(x)
-                e = emb_raw
-                for blk in self.prelude:
-                    e = blk(e, cos, sin)
-                route_vecs.append(self._compute_route_vec(e, emb_raw=emb_raw, prompt_end=p_len)[0])
+                rv, u_tok, w_sal = self._extract_prompt_route_and_tokens(ids, prompt_end=p_len)
+                route_vecs.append(rv)
+                tok_packs.append((u_tok, w_sal))
+            res_proto = None if strict_subprotos else self._compute_resonant_prototype(tok_packs)
 
         # 2. Mitosis check with is_training=True (eliminates 0.35..0.65 dead-zone Orbital-0 overwrite!)
         if forced_orbital is not None and 0 <= forced_orbital < self.cfg.max_branches and bool(self.active_mask[forced_orbital].item()):
             orb_id = forced_orbital
-            self._add_multi_prototypes(orb_id, route_vecs, skill_mode=skill_mode)
+            self._add_multi_prototypes(orb_id, route_vecs, skill_mode=skill_mode, strict_subprotos=strict_subprotos, resonant_proto=res_proto)
         elif not self.active_mask.any():
-            orb_id = self.spawn_orbital(route_vecs, skill_mode=skill_mode)
+            orb_id = self.spawn_orbital(route_vecs, skill_mode=skill_mode, strict_subprotos=strict_subprotos, resonant_proto=res_proto)
         else:
             rv_mat = torch.stack(route_vecs, dim=0)
             r_chk = self._route_native(rv_mat, is_training=True)
             if float(r_chk["alpha_0"].mean().item()) >= 0.35:
-                orb_id = self.spawn_orbital(route_vecs, skill_mode=skill_mode)
+                orb_id = self.spawn_orbital(route_vecs, skill_mode=skill_mode, strict_subprotos=strict_subprotos, resonant_proto=res_proto)
             else:
                 orb_id = int(r_chk["alpha"].mean(dim=0).argmax().item())
-                self._add_multi_prototypes(orb_id, route_vecs, skill_mode=skill_mode)
+                self._add_multi_prototypes(orb_id, route_vecs, skill_mode=skill_mode, strict_subprotos=strict_subprotos, resonant_proto=res_proto)
 
         # 3. Train strictly this orbital's down/up + Engram tables (zero WD on engram.tables; frozen engram_to_model!)
         for i in range(self.cfg.max_branches):
@@ -1547,13 +1700,38 @@ class NativeValenceShell(nn.Module):
     # Native Mid-Generation Dynamic Re-Routing (Lifting the T=1 Prompt Lock!)
     # --------------------------------------------------------------------------
     @torch.no_grad()
+    def _route_local_window(self, x_seq: torch.Tensor, end_pos: int, w_sz: int) -> Tuple[Dict[str, Any], int, int]:
+        """Query-agnostic 2-scale local Prelude routing over `{w_sz, 0.75*w_sz}` (zero boundary leakage!)."""
+        scales = [w_sz] if w_sz < 12 else [w_sz, max(6, int(0.75 * w_sz))]
+        best_rt = None
+        best_lo, best_hi = max(0, end_pos - w_sz), end_pos
+        best_score = -1e9
+        for sc in scales:
+            lo = max(0, end_pos - sc)
+            xw = x_seq[:, lo:end_pos]
+            cos_w, sin_w = self._get_rope(xw.size(1), x_seq.device, self.embed_tokens.weight.dtype)
+            emb_w = self.embed_tokens(xw)
+            ew = emb_w
+            for blk in self.prelude:
+                ew = blk(ew, cos_w, sin_w)
+            rv = self._compute_route_vec(ew, emb_raw=emb_w, prompt_end=xw.size(1), prompt_start=0)
+            rt = self._route_native(rv, is_training=False)
+            sc_m = float(rt["ood_margin"][0].item())
+            if best_rt is None or (rt["state"] == "shell_known" and (best_rt["state"] != "shell_known" or sc_m > best_score)):
+                best_rt = rt
+                best_lo, best_hi = lo, end_pos
+                best_score = sc_m
+        assert best_rt is not None
+        return best_rt, best_lo, best_hi
+
+    @torch.no_grad()
     def route_sequence_windows(
         self,
         input_ids: torch.Tensor,
         window_size: int = 16,
-        stride: int = 8,
+        stride: int = 4,
     ) -> List[Dict[str, Any]]:
-        """Sweep a multi-segment token stream with shift-invariant local-window Prelude re-routing."""
+        """Sweep a multi-segment token stream with Nyquist-safe shift-invariant local Prelude re-routing."""
         was_train = self.training
         self.eval()
         x = input_ids.unsqueeze(0) if input_ids.ndim == 1 else input_ids[:1]
@@ -1567,15 +1745,7 @@ class NativeValenceShell(nn.Module):
         trace: List[Dict[str, Any]] = []
         end_pos = min(w_sz, seq_len)
         while True:
-            start_pos = max(0, end_pos - w_sz)
-            xw = x[:, start_pos:end_pos]
-            cos_w, sin_w = self._get_rope(xw.size(1), x.device, self.embed_tokens.weight.dtype)
-            emb_w = self.embed_tokens(xw)
-            ew = emb_w
-            for blk in self.prelude:
-                ew = blk(ew, cos_w, sin_w)
-            rv = self._compute_route_vec(ew, emb_raw=emb_w, prompt_end=xw.size(1), prompt_start=0)
-            rt = self._route_native(rv, is_training=False)
+            rt, start_pos, _ = self._route_local_window(x, end_pos, w_sz)
             top_orb = int(rt["alpha"][0].argmax().item()) if rt["state"] == "shell_known" else -1
             trace.append(
                 {
@@ -1607,7 +1777,7 @@ class NativeValenceShell(nn.Module):
         eos_token_id: Optional[int] = None,
         use_shell: bool = True,
     ) -> Tuple[torch.Tensor, List[Dict[str, Any]]]:
-        """Autoregressive generation with live mid-generation dynamic orbital re-routing & hysteresis."""
+        """Autoregressive generation with 2-scale query-agnostic local window routing & hysteresis."""
         was_train = self.training
         self.eval()
         dev = self.embed_tokens.weight.device
@@ -1621,23 +1791,15 @@ class NativeValenceShell(nn.Module):
             if cur.size(1) >= self.cfg.max_seq_len:
                 break
             if step == 0:
-                locked_end = cur.size(1)
-                locked_start = max(0, locked_end - w_sz)
-            elif reroute_every > 0 and step % reroute_every == 0:
-                # Hysteresis check: switch mid-generation ONLY if the new trailing window cleanly
-                # matches a known orbital (prevents dropping mid-answer to proton_fallback!)
-                cand_end = cur.size(1)
-                cand_start = max(0, cand_end - w_sz)
-                xw = cur[:, cand_start:cand_end]
-                cos_w, sin_w = self._get_rope(xw.size(1), dev, self.embed_tokens.weight.dtype)
-                emb_w = self.embed_tokens(xw)
-                ew = emb_w
-                for blk in self.prelude:
-                    ew = blk(ew, cos_w, sin_w)
-                rv_c = self._compute_route_vec(ew, emb_raw=emb_w, prompt_end=xw.size(1), prompt_start=0)
-                rt_c = self._route_native(rv_c, is_training=False)
+                if use_shell and self.active_mask.any() and cur.size(1) > w_sz:
+                    _, locked_start, locked_end = self._route_local_window(cur, cur.size(1), w_sz)
+                else:
+                    locked_end = cur.size(1)
+                    locked_start = max(0, locked_end - w_sz)
+            elif reroute_every > 0 and step % reroute_every == 0 and use_shell and self.active_mask.any():
+                rt_c, cand_lo, cand_hi = self._route_local_window(cur, cur.size(1), w_sz)
                 if rt_c["state"] == "shell_known":
-                    locked_start, locked_end = cand_start, cand_end
+                    locked_start, locked_end = cand_lo, cand_hi
 
             logits, tel = self.forward(
                 cur,
@@ -1825,30 +1987,28 @@ class NativeValenceShell(nn.Module):
         dev = self.embed_tokens.weight.device
         self.eval()
 
-        # 1. Extract Prelude route vectors
+        # 1. Extract Prelude route vectors & token packs
         route_vecs: List[torch.Tensor] = []
+        tok_packs: List[Tuple[torch.Tensor, torch.Tensor]] = []
         for ids, p_len in valid_seqs:
-            x = ids.unsqueeze(0).to(dev)
-            cos, sin = self._get_rope(x.size(1), dev, self.embed_tokens.weight.dtype)
-            emb_raw = self.embed_tokens(x)
-            e = emb_raw
-            for blk in self.prelude:
-                e = blk(e, cos, sin)
-            route_vecs.append(self._compute_route_vec(e, emb_raw=emb_raw, prompt_end=p_len)[0])
+            rv, u_tok, w_sal = self._extract_prompt_route_and_tokens(ids, prompt_end=p_len)
+            route_vecs.append(rv)
+            tok_packs.append((u_tok, w_sal))
+        res_proto = self._compute_resonant_prototype(tok_packs)
 
         # 2. Mitosis check with is_training=True (eliminates 0.35..0.65 dead-zone Orbital-0 overwrite!)
         if forced_orbital is not None and 0 <= forced_orbital < self.cfg.max_branches and bool(self.active_mask[forced_orbital].item()):
             orb_id = forced_orbital
-            self._add_multi_prototypes(orb_id, route_vecs)
+            self._add_multi_prototypes(orb_id, route_vecs, resonant_proto=res_proto)
         elif not self.active_mask.any():
-            orb_id = self.spawn_orbital(route_vecs)
+            orb_id = self.spawn_orbital(route_vecs, resonant_proto=res_proto)
         else:
             r_chk = self._route_native(torch.stack(route_vecs, dim=0), is_training=True)
             if float(r_chk["alpha_0"].mean().item()) >= 0.35:
-                orb_id = self.spawn_orbital(route_vecs)
+                orb_id = self.spawn_orbital(route_vecs, resonant_proto=res_proto)
             else:
                 orb_id = int(r_chk["alpha"].mean(dim=0).argmax().item())
-                self._add_multi_prototypes(orb_id, route_vecs)
+                self._add_multi_prototypes(orb_id, route_vecs, resonant_proto=res_proto)
 
         # 3. Precompute frozen R=1 Coda basal states (including actual orbital core output if non-zero!)
         alpha_one = torch.zeros(1, self.cfg.max_branches, device=dev, dtype=torch.float32)
@@ -1947,93 +2107,145 @@ class NativeValenceShell(nn.Module):
         max_new_tokens: int = 8,
         r_explore: int = 4,
         n_rollouts: int = 6,
+        n_rounds: int = 3,
         temperature: float = 0.85,
         eos_token_id: Optional[int] = None,
+        verified_span_tokens: Optional[int] = None,
         train_steps: int = 60,
         lr: float = 5e-3,
         engram_dropout: float = 0.50,
         skill_mode: bool = True,
         distill_to_r1: bool = True,
+        min_mastery_for_myelin: float = 0.75,
         seed: int = 42,
     ) -> Dict[str, Any]:
-        """Explore via Latent Resonance sampling, filter via deterministic sandbox verifier,
-        and crystallize ONLY verified rollouts into a Native Orbital (+ optional R=1 distillation).
+        """Multi-round RLVR bootstrapping with verified-span truncation & mastery-gated myelination.
+
+        - Truncates verified rollouts to exact verified answer tokens (+ EOS) so unverified trailing
+          noise tokens are never learned.
+        - Runs up to `n_rounds` iterative explore -> crystallize rounds (exiting early on 100% solve).
+        - Anchors the `skill_mode` prototype ball on ALL task prompts so unseen queries route cleanly.
+        - Gates `R_explore -> R=1` myelination strictly on `solved_ratio >= min_mastery_for_myelin`
+          (preventing premature myelination from disabling System-2 when only a few tasks were solved!).
         """
         assert bool(self.proton_frozen.item()), "Call freeze_proton() before RLVR apprenticeship!"
         torch.manual_seed(seed)
-        verified_seqs: List[Tuple[torch.Tensor, int]] = []
-        solved_tasks = 0
+        dev = self.embed_tokens.weight.device
+        solved_map: Dict[int, Tuple[torch.Tensor, int]] = {}
         total_rollouts = 0
         passed_rollouts = 0
+        orb_id: Optional[int] = None
+        last_learn_loss = None
 
+        # Precompute route vectors & token packs across ALL task prompts to anchor skill_mode prototype cleanly
         self.eval()
-        for prompt_ids, verify_fn in tasks:
-            p_len = int(prompt_ids.numel())
-            if p_len < 1 or p_len >= self.cfg.max_seq_len:
-                continue
-            best_seq: Optional[torch.Tensor] = None
-            best_rew = -1e9
-            for k in range(n_rollouts):
-                total_rollouts += 1
-                temp_k = 0.0 if k == 0 else temperature
-                gen_ids, _ = self.generate_dynamic(
-                    prompt_ids,
-                    max_new_tokens=max_new_tokens,
-                    recurrence_steps=r_explore,
-                    adaptive_halt=False,
-                    reroute_window=p_len,
-                    reroute_every=0,
-                    temperature=temp_k,
-                    eos_token_id=eos_token_id,
-                    use_shell=True,
-                )
-                comp_ids = gen_ids[p_len:]
-                if comp_ids.numel() < 1:
-                    continue
-                passed, rew = verify_fn(comp_ids)
-                if passed:
-                    passed_rollouts += 1
-                    if rew > best_rew:
-                        best_rew = rew
-                        best_seq = gen_ids.detach().cpu()
-            if best_seq is not None:
-                solved_tasks += 1
-                verified_seqs.append((best_seq, p_len))
+        all_prompt_rvs: List[torch.Tensor] = []
+        all_prompt_toks: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        with torch.no_grad():
+            for p_ids, _ in tasks:
+                if 1 <= int(p_ids.numel()) < self.cfg.max_seq_len:
+                    rv, u_tok, w_sal = self._extract_prompt_route_and_tokens(p_ids, prompt_end=int(p_ids.numel()))
+                    all_prompt_rvs.append(rv)
+                    all_prompt_toks.append((u_tok, w_sal))
+            all_skill_res = self._compute_resonant_prototype(all_prompt_toks) if skill_mode else None
 
-        if not verified_seqs:
+        for rd in range(max(1, int(n_rounds))):
+            self.eval()
+            newly_solved = 0
+            for t_idx, (prompt_ids, verify_fn) in enumerate(tasks):
+                if t_idx in solved_map:
+                    continue
+                p_len = int(prompt_ids.numel())
+                if p_len < 1 or p_len >= self.cfg.max_seq_len:
+                    continue
+                best_seq: Optional[torch.Tensor] = None
+                best_rew = -1e9
+                for k in range(n_rollouts):
+                    total_rollouts += 1
+                    temp_k = 0.0 if k == 0 else temperature
+                    gen_ids, _ = self.generate_dynamic(
+                        prompt_ids,
+                        max_new_tokens=max_new_tokens,
+                        recurrence_steps=r_explore,
+                        adaptive_halt=False,
+                        reroute_window=p_len,
+                        reroute_every=0,
+                        temperature=temp_k,
+                        eos_token_id=eos_token_id,
+                        use_shell=True,
+                    )
+                    comp_ids = gen_ids[p_len:]
+                    if comp_ids.numel() < 1:
+                        continue
+                    passed, rew = verify_fn(comp_ids)
+                    if passed:
+                        passed_rollouts += 1
+                        if rew > best_rew:
+                            best_rew = rew
+                            # Trim strictly to verified answer span (+ EOS) — zero unverified trailing garbage!
+                            if verified_span_tokens is not None:
+                                kept_comp = comp_ids[: int(verified_span_tokens)].detach().cpu()
+                                if eos_token_id is not None and (kept_comp.numel() == 0 or int(kept_comp[-1].item()) != int(eos_token_id)):
+                                    kept_comp = torch.cat([kept_comp, torch.tensor([int(eos_token_id)], dtype=torch.long)])
+                                best_seq = torch.cat([prompt_ids.detach().cpu(), kept_comp], dim=0)
+                            else:
+                                best_seq = gen_ids.detach().cpu()
+                if best_seq is not None:
+                    solved_map[t_idx] = (best_seq, p_len)
+                    newly_solved += 1
+
+            if not solved_map:
+                continue
+            if newly_solved == 0 and orb_id is not None:
+                break
+
+            verified_seqs = list(solved_map.values())
+            learn_res = self.learn_domain_batch(
+                verified_seqs,
+                steps=train_steps if rd == 0 else max(25, train_steps // 2),
+                recurrence_steps=r_explore,
+                lr=lr,
+                batch_size=min(8, len(verified_seqs)),
+                forced_orbital=orb_id,
+                engram_dropout=engram_dropout,
+                skill_mode=skill_mode,
+                seed=seed + rd * 101,
+            )
+            orb_id = int(learn_res["orbital"])
+            last_learn_loss = learn_res["loss"]
+            if skill_mode and all_prompt_rvs:
+                self._add_multi_prototypes(orb_id, all_prompt_rvs, skill_mode=True, resonant_proto=all_skill_res)
+            if len(solved_map) >= len(tasks):
+                break
+
+        if not solved_map or orb_id is None:
             return {
                 "tasks": len(tasks),
                 "solved_tasks": 0,
                 "total_rollouts": total_rollouts,
                 "passed_rollouts": 0,
                 "orbital": None,
+                "myelinated": False,
             }
 
-        learn_res = self.learn_domain_batch(
-            verified_seqs,
-            steps=train_steps,
-            recurrence_steps=r_explore,
-            lr=lr,
-            batch_size=min(8, len(verified_seqs)),
-            engram_dropout=engram_dropout,
-            skill_mode=skill_mode,
-            seed=seed,
-        )
+        solved_ratio = float(len(solved_map)) / float(max(1, len(tasks)))
         distill_res = None
-        if distill_to_r1:
+        if distill_to_r1 and solved_ratio >= float(min_mastery_for_myelin):
             distill_res = self.sleep_distill_latent(
-                orbital_idx=int(learn_res["orbital"]),
+                orbital_idx=orb_id,
                 r_teacher=r_explore,
                 steps=80,
                 lr=lr,
             )
         return {
             "tasks": len(tasks),
-            "solved_tasks": solved_tasks,
+            "solved_tasks": len(solved_map),
+            "solved_ratio": round(solved_ratio, 3),
             "total_rollouts": total_rollouts,
             "passed_rollouts": passed_rollouts,
-            "orbital": int(learn_res["orbital"]),
-            "learn_loss": learn_res["loss"],
+            "orbital": orb_id,
+            "learn_loss": last_learn_loss,
+            "myelinated": bool(distill_res is not None and distill_res.get("post_myelin", 0.0) >= 0.75),
             "distill": distill_res,
         }
 
