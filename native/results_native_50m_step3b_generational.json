@@ -1,0 +1,218 @@
+{
+  "gen0_baseline": {
+    "fineweb_ppl": 58.41,
+    "ptr6_3_4hop_acc": 100.0,
+    "mod13_2op_acc": 100.0,
+    "d_ff": 1536,
+    "core_d_ff": 1536
+  },
+  "testA_demyelination": {
+    "wrong_myelinated": {
+      "acc_pct": 100.0,
+      "avg_R": 1.0,
+      "reason": "myelin_reflex_R1"
+    },
+    "demyelinate": {
+      "orbital": 0,
+      "demyelinated": true,
+      "evicted_episodes": 4,
+      "post_myelin": 0.0
+    },
+    "corrected": {
+      "acc_pct": 100.0,
+      "avg_R": 3.0,
+      "reason": "converged_R3"
+    },
+    "stale_wrong_acc": 0.0,
+    "fm03_bailout": {
+      "confident_R": 1,
+      "confident_reason": "myelin_reflex_R1",
+      "uncertain_R": 3,
+      "uncertain_reason": "converged_R3"
+    }
+  },
+  "testB_workspace_reclamation": {
+    "report": {
+      "orbital": 0,
+      "distilled": true,
+      "r1_ce_loss": 0.0072,
+      "r1_max_tok_ce": 0.0396,
+      "r1_kl_loss": 0.0565,
+      "post_myelin": 1.0,
+      "pure_proton_basal": true,
+      "workspace_reclaimed": true,
+      "reclaimed_core_params": 49200,
+      "val_r1_acc": 0.5,
+      "val_rt_acc": 0.5
+    },
+    "eval_adaptive": {
+      "acc_pct": 100.0,
+      "avg_R": 1.0,
+      "reason": "myelin_reflex_R1"
+    },
+    "eval_non_adaptive": {
+      "acc_pct": 100.0,
+      "avg_R": 1.0,
+      "reason": "myelin_reflex_R1"
+    },
+    "eval_paraphrase": {
+      "acc_pct": 50.0,
+      "avg_R": 1.0,
+      "reason": "myelin_reflex_R1"
+    }
+  },
+  "testC_hygiene": {
+    "junk_blocked": "3/3",
+    "clean_novel_accepted": "0/4",
+    "structured_accepted": "2/2",
+    "one_shot_lie_blocked": true,
+    "shift_trace": [
+      {
+        "accepted": false,
+        "adopted": false,
+        "reason": "synaptic_conflict_quarantine",
+        "cyto": 0.4
+      },
+      {
+        "accepted": false,
+        "adopted": false,
+        "reason": "synaptic_conflict_accumulating",
+        "cyto": 0.637
+      },
+      {
+        "accepted": true,
+        "adopted": true,
+        "reason": "paradigm_shift_adopted",
+        "cyto": 0.75
+      }
+    ]
+  },
+  "generational_growth": {
+    "gen1_promotion": {
+      "promoted": true,
+      "rolled_back": false,
+      "generation": 1,
+      "promoted_orbitals": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "recycled_orbitals": 4,
+      "active_orbitals_after": 0,
+      "base_ppl_pre": 50.295,
+      "base_ppl_post": 51.261,
+      "ppl_drift": 0.9654,
+      "skill_acc": 1.0,
+      "coreset_acc": 1.0,
+      "coreset_size": 16,
+      "expanded": null,
+      "immune_recalibrated": true
+    },
+    "gen1_pure_proton": {
+      "fineweb_ppl": 60.53,
+      "ptr6_3_4hop_acc": 100.0,
+      "mod13_2op_acc": 100.0,
+      "wave1_acc": {
+        "Aerospace_Zephyr": 100.0,
+        "Biotech_MycoSynth": 100.0,
+        "Maritime_Thalassa": 100.0,
+        "Fintech_Kestrel": 100.0
+      },
+      "core_d_ff": 1536
+    },
+    "gen2_promotion": {
+      "promoted": true,
+      "rolled_back": false,
+      "generation": 2,
+      "promoted_orbitals": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "recycled_orbitals": 4,
+      "active_orbitals_after": 0,
+      "base_ppl_pre": 51.261,
+      "base_ppl_post": 52.306,
+      "ppl_drift": 1.045,
+      "skill_acc": 1.0,
+      "coreset_acc": 1.0,
+      "coreset_size": 32,
+      "expanded": null,
+      "immune_recalibrated": true
+    },
+    "gen2_pure_proton": {
+      "fineweb_ppl": 62.14,
+      "ptr6_3_4hop_acc": 100.0,
+      "mod13_2op_acc": 100.0,
+      "wave1_acc": {
+        "Aerospace_Zephyr": 100.0,
+        "Biotech_MycoSynth": 100.0,
+        "Maritime_Thalassa": 100.0,
+        "Fintech_Kestrel": 100.0
+      },
+      "wave2_acc": {
+        "Fusion_Solara": 100.0,
+        "Quantum_Helion": 100.0,
+        "Robotics_Vektor": 100.0,
+        "Medicine_Aether": 100.0
+      },
+      "core_d_ff": 1536
+    },
+    "fm14_coordinate_drift": {
+      "embed": 0.0,
+      "prelude": 0.0,
+      "vacuum": 0.0
+    }
+  },
+  "grpo_lite_rlvr": {
+    "base_mod_equiv_unseen": "20/20",
+    "pre_unseen": "7/20",
+    "post_unseen_r4": "11/20",
+    "unseen_routed": "20/20",
+    "final_ppl": {
+      "ppl": 62.14,
+      "exact_a0_1_pct": 100.0
+    },
+    "detail": {
+      "tasks": 96,
+      "train_tasks": 77,
+      "val_tasks": 19,
+      "solved_tasks": 52,
+      "solved_ratio": 0.675,
+      "val_ratio": 0.684,
+      "total_rollouts": 7392,
+      "passed_rollouts": 2334,
+      "effective_groups": 181,
+      "mean_reward_by_round": [
+        0.2466,
+        0.2823,
+        0.3156,
+        0.3292,
+        0.4066,
+        0.4129,
+        0.3811,
+        0.4078
+      ],
+      "pass_rate_by_round": [
+        0.2197,
+        0.2489,
+        0.2803,
+        0.2944,
+        0.3755,
+        0.382,
+        0.3485,
+        0.3766
+      ],
+      "mean_kl": 0.5531,
+      "mean_ref_kl": 3.1004,
+      "clip_fraction": 0.3611,
+      "orbital": 0,
+      "grpo_loss": -0.0112,
+      "learn_loss": null,
+      "myelinated": false,
+      "distill": null
+    }
+  }
+}

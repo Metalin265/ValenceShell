@@ -1,6 +1,6 @@
 # Native ValenceShell (Phase 3 / Axis 9 — Adaptive Latent Resonance)
 
-> **Status:** **Step 3A (`53.9M` From-Scratch 6-Axis Proof on A100-80GB) COMPLETE** ([`results_native_50m_a100_v3.json`](results_native_50m_a100_v3.json)) & **Step 3B (Reversible Demyelination, Workspace Reclamation, Generational `Gen-0 → Gen-1 → Gen-2` Growth & Production GRPO RLVR) IMPLEMENTED + LOCALLY VERIFIED** ([`bench_step3b_generational.py`](bench_step3b_generational.py) `6/6 PASS`, [`colab_a100_step3b_generational.ipynb`](colab_a100_step3b_generational.ipynb) ready/running on A100). Next milestone: **Step 3C (Pre-3C `FM-17/18/07–10` Hardening + `Qwen3-1.7B` Core-Only Recurrent Upcycling across 3 Compositional Sandbox Generations)** — see [`../ROADMAP.md`](../ROADMAP.md) & [`FAILURE_MODES_AND_INVARIANTS.md`](FAILURE_MODES_AND_INVARIANTS.md).
+> **Status:** **Step 3A (`53.9M` From-Scratch 6-Axis Proof on A100-80GB) & Step 3B (A100-80GB Generational Self-Growth `Gen-0 → Gen-1 → Gen-2`, Reversible Demyelination, Workspace Reclamation & Pure GRPO RLVR) COMPLETE** ([`results_native_50m_a100_v3.json`](results_native_50m_a100_v3.json), [`results_native_50m_step3b_generational.json`](results_native_50m_step3b_generational.json)). Next milestone: **Step 3C (Pre-3C `FM-17/18/07–12` Hardening + `Qwen3-1.7B` Core-Only Recurrent Upcycling across 3 Compositional Sandbox Generations)** — see [`../ROADMAP.md`](../ROADMAP.md) & [`FAILURE_MODES_AND_INVARIANTS.md`](FAILURE_MODES_AND_INVARIANTS.md).
 
 **Native ValenceShell** replaces external PyTorch forward hooks on frozen LLMs with a **shell-native, recurrent-depth causal Transformer** (*Prelude → Adaptive Latent Resonance Core → Coda*) built from modern Llama/Gemma-grade blocks (`RMSNorm`, `RoPE`, `GQA`, `SwiGLU`, tied embeddings).
 
@@ -108,13 +108,18 @@ All three iterations trained from scratch via [`colab_tpu_v6e_native_valenceshel
 | **Axis 5 — `ZoneRefining` + `R=4->R=1` Sleep (`Aero`)** | `48->27` / **`100% @ R=1.0`** | `48->27` / **`100% @ R=1.0`** | **`48->21` (`ce 0.017`) / `100% @ R=1.0`** |
 | **Axis 6 — RLVR (`Base Ceiling` / `Unseen Routed` / `Post PPL Drift`)** | `—` / `10/12` / `+0.0000` | `—` / `12/12` / `+0.0000` | **`12/12`** / **`12/12 @ R=4.0`** / **`+0.0000`** |
 
-#### Step 3B Verification (`bench_step3b_generational.py`, CPU, `70.6s` — `6/6 PASS`) & Remaining Pre-3C Scope
-Run locally via `python native/bench_step3b_generational.py` (or on A100 via [`colab_a100_step3b_generational.ipynb`](colab_a100_step3b_generational.ipynb) resuming from `native_50m_proton_v3_latest.pt`):
-1. **Run v3 Hygiene & RLVR Caveats Addressed in Step 3B:**
-   - `_extract_immune_record` now subtracts neutral stage means (`FM-12`) and uses suffix-entropy-weighted periodic bigram redundancy (`FM-11`), passing `4/4` clean novel + `2/2` JSON/CSV while rejecting `3/3` repeating spam/junk and 1-shot lies.
-   - `learn_from_verifier_rlvr` is upgraded to **Production GRPO** (batched rollouts, positive+negative advantages, `O(T)` Schulman `k3` KL tether, `ppo_epochs`, `%20` val gate): verified locally with `sft_anchor_steps=0` (`5/5` solved, `mean_reward: 0.347 → 0.397`, `pass_rate: 18.75% → 23.75%`, `learn_loss=None`).
-   - `Gen-0 → Gen-1 → Gen-2` verified locally: `Gen-1` (`ppl_drift=+0.0688`, `0` shells), `Gen-2` auto-expanded `core_d_ff: 448 → 512` (`ppl_drift=+0.1185`, `Wave1 + Wave2 = 100.0%` in pure Proton with `0` active shells, `FM-14` drift `0.000000`, strict checkpoint reload `max_diff = 0.00e+00`).
-2. **Remaining Pre-3C Systems Gates (Before `Qwen3-1.7B` Upcycling — [`FAILURE_MODES_AND_INVARIANTS.md`](FAILURE_MODES_AND_INVARIANTS.md)):**
-   - Single-slot Core KV-cache (`FM-17`), `O(d)` latent-state convergence halting (`FM-18`), and multi-modal code/JSON/long-prompt vacuum & routing (`FM-07`–`FM-10`).
+#### Step 3B Verified A100-80GB Results (`results_native_50m_step3b_generational.json`, `53.9M` Real English)
+Resumed straight from the Gen-0 Proton checkpoint (`native_50m_proton_v3_latest.pt`) via [`colab_a100_step3b_generational.ipynb`](colab_a100_step3b_generational.ipynb) (strict disjoint FineWeb-Edu PPL split: `12` anchor chunks vs. `12` held-out eval chunks):
+
+| Step 3B Pillar | Verified A100-80GB Result (`53.9M` Real English) |
+| :--- | :--- |
+| **Test A — Reversible Demyelination (`FM-01/02/04`) + Bailout (`FM-03`)** | Wrong habit `100.0% @ R=1.0 (myelin_reflex_R1)` $\to$ `demyelinate_orbital(0)` (`4` eps evicted, `myelin=0.0`) $\to$ Corrected **`100.0% @ R=3.0`**, stale wrong **`0.0%`**; Bailout: confident `R=1 (myelin_reflex_R1)` vs. uncertain **`R=3 (converged_R3)`** |
+| **Test B — Pure-Proton `R=1` Workspace Reclamation (`FM-15`/`FM-05`)** | **`49,200` Core params freed** (`workspace_reclaimed=True`, held-out paraphrase parity `0.5 == 0.5`); post-reclaim: **`100.0% @ R=1.0`** (`adaptive=True` AND `adaptive=False`, zero silent amnesia!), paraphrase `50.0% @ R=1.0` |
+| **Test C — Hygiene (`FM-11/12/13`)** | **`3/3` junk blocked**, **`2/2` JSON/CSV spared**, 1-shot lie blocked, **textbook 3-shot shift** (`0.400 → 0.637 → 0.750 paradigm_shift_adopted`). *Honest caveat:* `clean_novel_accepted = 0/4` on trained 54M because `L=96` FineWeb calibration produces a lower conflict threshold than short `L=16` WH-Q&A causal similarity (tracked for Pre-3C length-matched anchor LOO calibration). |
+| **Generational Growth (`Gen-0 → Gen-1 → Gen-2`, `FM-14/16`)** | **`Gen-0`:** Held-out PPL `58.41`, `Ptr6 100%`, `Mod13 100%`. **`Gen-1` (0 shells!):** Wave-1 `4/4` domains **`100.0%`**, `Ptr6 100%`, `Mod13 100%`, anchor `ΔPPL=+0.965` / held-out `60.53`. **`Gen-2` (0 shells!):** Wave-1 **`100.0%`** + Wave-2 **`100.0%`** (**32/32 facts across 8 domains native in pure Proton!**), `Ptr6 100%`, `Mod13 100%`, anchor `ΔPPL=+1.045` / held-out `62.14` (`+3.73` total vs. `Seq-FT +14.0` / `Seq-LoRA +60.4` for 4 domains), **`FM-14` drift `0.000000`**, strict Gen-2 checkpoint reload passed. *(Fixed `d_ff=1536` fit both waves without needing width expansion; `expand_proton_ffn_width` zero-init `0.00e+00` + reload verified in [`bench_step3b_generational.py`](bench_step3b_generational.py).)* |
+| **Pure Production GRPO RLVR (`sft_anchor_steps=0`, `FM-19`)** | On freshly recycled `Gen-2` Orbital 0 (`0` gold labels, `0` SFT steps, `7,392` rollouts): `mean_reward: 0.247 → 0.413`, `pass_rate: 22.0% → 38.2%`, `solved = 52/77 (67.5%)`, **held-out `val = 13/19 (68.4%)`**, **unseen `20`-task `7/20 → 11/20`** (`24/39 = 61.5%` pooled strictly unseen vs. `35%` pre), `unseen_routed = 20/20`, **`+0.0000` PPL drift (`100%` exact `α₀ = 1.0`)** |
+
+#### Remaining Pre-3C Systems Gates (Before `Qwen3-1.7B` Upcycling — [`FAILURE_MODES_AND_INVARIANTS.md`](FAILURE_MODES_AND_INVARIANTS.md))
+- Single-slot Core KV-cache (`FM-17`), `O(d)` latent-state convergence halting (`FM-18`), and multi-modal code/JSON/long-prompt vacuum & length-calibrated hygiene (`FM-07`–`FM-12`).
 
 
