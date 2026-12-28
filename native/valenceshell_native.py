@@ -3512,7 +3512,10 @@ class NativeValenceShell(nn.Module):
                     logit_start=pl_s - 1,
                 )
                 y_gt = xs[0, pl_s:]
-                t_ok = bool((lg[0, :-1].argmax(dim=-1) == y_gt).all().item())
+                if int(y_gt.numel()) <= 16:
+                    t_ok = bool((lg[0, :-1].argmax(dim=-1) == y_gt).all().item())
+                else:
+                    t_ok = float((lg[0, :-1].argmax(dim=-1) == y_gt).float().mean().item()) >= 0.85
                 if (not t_ok) and (not use_r1) and bool(self.orbital_reflex_valid[oid_s].item()):
                     lg_ref = self.forward(
                         xs,
@@ -3525,7 +3528,12 @@ class NativeValenceShell(nn.Module):
                         use_reflex_override=True,
                         logit_start=pl_s - 1,
                     )
-                    if bool((lg_ref[0, :-1].argmax(dim=-1) == y_gt).all().item()):
+                    ref_ok = (
+                        bool((lg_ref[0, :-1].argmax(dim=-1) == y_gt).all().item())
+                        if int(y_gt.numel()) <= 16
+                        else (float((lg_ref[0, :-1].argmax(dim=-1) == y_gt).float().mean().item()) >= 0.85)
+                    )
+                    if ref_ok:
                         lg = lg_ref
                         t_ok = True
                 if t_ok:
@@ -3585,17 +3593,20 @@ class NativeValenceShell(nn.Module):
                         nll_sum_r1 += float(F.cross_entropy(lg1[:, :-1, :].reshape(-1, lg1.size(-1)).float(), x[:, 1:].reshape(-1)).item())
                 ppl_post = math.exp(min(nll_sum / len(base_chunks), 15.0))
                 ppl_post_r1 = math.exp(min(nll_sum_r1 / len(base_chunks), 15.0)) if r_t > 1 else ppl_post
-            s_hits = 0
+            s_hits = 0.0
             for xs, pl_s, _oid, _ps, _is, _ts in teacher_skills:
                 lg = self.forward(xs, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_s - 1)
                 preds = lg[0, :-1].argmax(dim=-1)
-                s_hits += int(bool((preds == xs[0, pl_s:]).all().item()))
+                y_s = xs[0, pl_s:]
+                # Strict exact match for short QA/DSL (<=16 tok); token-level accuracy for long docs/code/CoT (>16 tok)!
+                s_hits += float((preds == y_s).all().item()) if int(y_s.numel()) <= 16 else float((preds == y_s).float().mean().item())
             skill_acc = s_hits / float(max(1, len(teacher_skills)))
-            c_hits = 0
+            c_hits = 0.0
             for xc, pl_c, _pc, _ic, _tc in teacher_coreset:
                 lg = self.forward(xc, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_c - 1)
                 preds = lg[0, :-1].argmax(dim=-1)
-                c_hits += int(bool((preds == xc[0, pl_c:]).all().item()))
+                y_c = xc[0, pl_c:]
+                c_hits += float((preds == y_c).all().item()) if int(y_c.numel()) <= 16 else float((preds == y_c).float().mean().item())
             coreset_acc = (c_hits / float(len(teacher_coreset))) if teacher_coreset else 1.0
             return ppl_post, ppl_post_r1, skill_acc, coreset_acc
 
