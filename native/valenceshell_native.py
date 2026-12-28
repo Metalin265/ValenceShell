@@ -1924,7 +1924,10 @@ class NativeValenceShell(nn.Module):
                         for blk in self.prelude:
                             e = blk(e, cos, sin)
                         rv = self._compute_route_vec(e, emb_raw=emb_raw, prompt_end=p_len)
-                        eng_emb = self.engram.fetch_embedding(rv, alpha_one, engram_dropout=0.0, training=False, require_seen_gate=True)
+                        eng_emb = self.engram.fetch_embedding(
+                            rv, alpha_one, engram_dropout=0.0, training=False, require_seen_gate=True,
+                            min_head_matches=max(2, self.cfg.engram_heads // 4),
+                        )
                         eng_delta = self.engram_to_model(eng_emb.to(self.engram_to_model.weight.dtype)).float().unsqueeze(1)
                         e_n = self.prelude_norm(e)
                         s: Optional[torch.Tensor] = None

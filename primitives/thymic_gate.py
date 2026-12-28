@@ -1265,14 +1265,13 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
         S = 0.5 * (S18 + A24 @ A24.T)
         S.fill_diagonal_(-10.0)
         if self.auto_calibrate_thresholds:
-            # Preserve neutral-calibrated subject_match_floor (never let same-entity sibling anchors
-            # push subject_match_floor up to 0.80!), and set LOO conflict threshold cleanly from distinct facts.
+            # Preserve neutral-calibrated subject_match_floor AND conflict threshold!
+            # Never recompute q95(top1) over unmasked grouped domain anchors (same-entity siblings inflate
+            # _eff_conflict_thresh to ~0.72-0.80, causing paraphrased shift shots to bypass as "ok"!).
             if self._cal_subject_floor is not None:
                 self.subject_match_floor = self._cal_subject_floor
-            top1 = S.max(dim=1).values
-            q = float(torch.quantile(top1, 1.0 - self.conflict_alpha_fpr).item())
             base_cal = self._cal_conflict_thresh if self._cal_conflict_thresh is not None else 0.62
-            self._eff_conflict_thresh = min(0.80, max(base_cal, q + 0.01))
+            self._eff_conflict_thresh = min(0.70, max(0.62, base_cal))
         else:
             # Calibrate LOO null quantile on distinct-subject anchor pairs
             S = S.masked_fill(S18 >= self.subject_match_floor, -10.0)
