@@ -1,6 +1,6 @@
 # Native ValenceShell (Phase 3 / Axis 9 — Adaptive Latent Resonance)
 
-> **Status:** Local **Mini-Native (`0.69M` Proton / `0.99M` total, CPU)** causal-Transformer verification suite **PASSED (5/5 tests)**, plus `meta`-device parameter audits for `preset_300m()` (`259.2M`) and `preset_1b()` (`1,032.2M`). Real-text GPU pretraining / warm-start upcycling at `15M–30M` and `1B` scale is the next GPU phase.
+> **Status:** **Step 3A (`53.9M` From-Scratch 6-Axis Proof on A100-80GB) COMPLETE** ([`results_native_50m_a100_v3.json`](results_native_50m_a100_v3.json)): **100.0% zero-CoT staircase emergence** across `Ptr6` (`1h/2h/3-4h`) & `Mod13` (`1op/2op/3op`), exact adaptive halting (`avg R = 2.0 / 3.0 / 4.0`), **`-4.43` FineWeb-Edu PPL** from latent recurrence (`59.24 -> 54.81`), **`100.0%` 4-domain retention (`+0.0000` PPL drift)**, **`62.5%` zero-shot paraphrase acc (`100%` Fintech)**, **`5/5` dynamic stream alignment**, **`3/3` junk & textbook 3-shot shift adoption**, and **`100.0%` zero-autograd local reflex**. Next milestone: **Step 3B (Workspace Reclamation + Generational `Shell -> Proton` Growth)** & [`FAILURE_MODES_AND_INVARIANTS.md`](FAILURE_MODES_AND_INVARIANTS.md).
 
 **Native ValenceShell** replaces external PyTorch forward hooks on frozen LLMs with a **shell-native, recurrent-depth causal Transformer** (*Prelude → Adaptive Latent Resonance Core → Coda*) built from modern Llama/Gemma-grade blocks (`RMSNorm`, `RoPE`, `GQA`, `SwiGLU`, tied embeddings).
 
@@ -56,7 +56,7 @@ Architecture under test: `d_model=128`, `n_heads=4`, `n_prelude=1`, `n_core=1`, 
 
 | Preset | `vocab_size` | `d_model` | Layers (`Pre / Core / Coda`) | Effective Depth ($R=1 \to R=8$) | Proton Params | Shell Params (% Total) | Total Params | `d_route` Gate `W_8_24` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `preset_50m()` *(TPU `v6e-1`)* | `50,257` | `512` | `2 / 4 / 2` | `8L -> 36L` | `51.5M` | `2.4M` (`4.42%`) | **`53.9M`** | `0.14 MB` |
+| `preset_50m()` *(A100 / TPU `v6e-1`)* | `50,257` | `512` | `2 / 5 / 1` | `8L -> 43L` | `51.5M` | `2.4M` (`4.38%`) | **`53.9M`** | `0.14 MB` |
 | `preset_300m()` | `32,768` | `1,280` | `3 / 5 / 3` | `11L -> 46L` | `252.8M` | `6.4M` (`2.46%`) | **`259.2M`** | `0.25 MB` |
 | `preset_1b()` | `49,152` | `2,304` | `4 / 6 / 4` | `14L -> 56L` | `992.2M` | `40.0M` (`3.88%`) | **`1,032.2M`** | `1.00 MB` |
 
@@ -70,23 +70,40 @@ Before launching on Colab TPU `v6e-1`, all 6 native axes (static-shape `forward_
 - **Native Hygiene & Sleep:** Junk repetition rejected (`danger = 141.83`), clean self accepted (`danger = 0.04`), `sleep_consolidate_native` achieved `r1_ce_loss = 0.1117`, `post_myelin = 1.0`, `ZoneRefining num_rank = 11`.
 - **Verifiable RLVR Sandbox (Zero Gold Labels):** `pre = 0/4 -> explored_verified = 3/4 -> post_greedy_R1 = 3/4` (all solved tasks halted at `R = 1`; the unsolved task remained in System-2 `R = 3`).
 
-### Verified From-Scratch A100-80GB `53.9M` Real-English Results (`results_native_50m_a100.json`)
+### Verified From-Scratch A100-80GB `53.9M` Real-English Progression (`v1 -> v2 -> v3`)
 
-Trained from scratch via [`colab_tpu_v6e_native_valenceshell.ipynb`](colab_tpu_v6e_native_valenceshell.ipynb) on **NVIDIA A100-80GB** (`6,000` steps × `16,384` tok/step = **`98.3M` tokens**, `37,847 tok/s`, `80% FineWeb-Edu + 20% zero-CoT reasoning`, `0.0%` train-test contamination):
+All three iterations trained from scratch via [`colab_tpu_v6e_native_valenceshell.ipynb`](colab_tpu_v6e_native_valenceshell.ipynb) on **NVIDIA A100-80GB** (`6,000` steps × `16,384` tok/step = **`98.3M` FineWeb-Edu tokens**, `0.0%` train-test contamination).
 
-| Axis / Metric | Measured Result (`results_native_50m_a100.json`) |
-| :--- | :--- |
-| **Axis 1 — Real-English Held-Out FineWeb-Edu PPL (`R=1 -> R=2 -> R=4 -> R=6`)** | `61.47 -> 59.92 -> 59.99 -> 60.00` (**`-1.55` PPL drop** from 1 extra latent cycle; `Ptr8`/`Mod13` stayed at chance `15% / 3.3%` at `98.3M` tokens) |
-| **Axis 2 — Co-Trained Isotropy (`pre -> post route_proj`)** | `0.4685 ->` **`0.0164`** (near-exact spherical isotropy on held-out FineWeb-Edu) |
-| **Axis 2 — Real-English Template-Matched Entity Swaps (`16` probes)** | **`AUROC = 1.0000`**, **`16/16 (100.0%)` blocked** (up from `0.7188` / `18.8%` on 32B hook-based v2) |
-| **Axis 3 — 4 Continual Real-English Domains vs. Fair Baselines** | **Native: `100.0%` retention, `+0.0000` FineWeb PPL drift (`59.99`, `100.0%` exact $\alpha_0=1.0$)** vs. `Seq-FT (lr=5e-5)`: `68.8%` (`+19.42` PPL drift) and `Seq-LoRA (r48)`: `25.0%` (`+38.27` PPL drift) |
-| **Axis 3 — Zero-Autograd Local Reflex (5th Domain, `@torch.no_grad()`)** | `loss = 0.0006`, **`100.0%` acc at `avg R = 1.0` (`post_myelin = 1.0`)**, Domain 1 untouched (`100.0%`) |
-| **Axis 4 — Fixed-Window Dynamic Re-Routing (`FIXED_WIN=16`, Zero Boundary Leak)** | `T=1`-Locked: `0.0%` vs. **Dynamic (`every=0` and `every=4`): `50.0%`** (hysteresis prevented mid-answer derouting) |
-| **Axis 5 — Compact `0.14 MB` `TwoSignalCytokineGate` + Sleep (`ZoneRefining` + `R4->R1`)** | Clean TPR **`4/4 (100%)`**, Junk `2/3`, 1-shot lie blocked (`True`), 4-shot paradigm shift **adopted (`cyto 0.400 -> 0.634 -> 0.762`)**; `ZoneRefining` compressed rank `48 -> 27` (`ce 0.0348 -> 0.0479`, `rolled_back = False`); **`Aerospace` post-sleep `100.0%` at `avg R = 1.0` (`myelin_reflex_R1`, `4.0×` less Core compute)** |
-| **Axis 6 — Verifiable RLVR (`TelemetryCode-7`, `16` Train + `12` Unseen)** | Skill-mode routing sent **`10/12 (83.3%)`** unseen tasks into RLVR Orbital 5; `4/4` explored tasks mastered & distilled (`r1_ce = 0.011`, `post_myelin = 1.0`), final post-all FineWeb PPL **`59.99` (`+0.0000` drift, `100.0%` exact $\alpha_0=1.0$)**; unseen accuracy `0/12` because base `54M` Proton hadn't grokked `Mod13` yet (`3.3%`) |
+#### Axis 1 — Zero-CoT Latent Thinking Staircase (`results_native_50m_a100_v3.json`, Same Weights, Zero CoT Tokens!)
 
-#### Honest Diagnostic Takeaways Before Scaling to `1.5B–3B` Upcycling
-1. **Paraphrase Routing Tightness (`0.0%` routed on `PARAPHRASE_EVAL` vs. `100.0%` swap block):** Including same-orbital sibling questions in `r_sep` shrank per-question `r_cut` to `~0.26` (`cos >= 0.966`) on the ultra-isotropic `0.0164` space, rejecting natural paraphrases (`r ~ 0.35–0.45`) and slightly noisy `FIXED_WIN=16` windows (`1/5` alignment / `50%` switch). Restricting `r_sep` strictly to **inter-orbital** prototypes fixes both paraphrases and fixed-window switching cleanly while keeping entity swaps blocked.
-2. **Base Arithmetic Grokking Limit at `98.3M` Tokens:** While real-English `FineWeb-Edu` already gained `-1.55` PPL from `R=1 -> R=2`, `54M` on `98.3M` tokens did not yet grok `8`-node pointer chasing (`15%`) or `Mod13` (`3.3%`) under whole-sequence CE — directly explaining why compositional `TelemetryCode-7` RLVR routed unseen queries (`10/12`) but could not compose an unlearned arithmetic substrate. **Recurrent Upcycling of a fluent `1.5B–3B` backbone (`Qwen2.5-1.5B` / `Qwen2.5-3B`)** provides fluent English, math, and Python from Step 0.
+| Depth / Mode | Effective Depth | Held-Out FineWeb-Edu PPL | `Ptr6` 1-hop | `Ptr6` 2-hop | `Ptr6` 3–4-hop | `Mod13` 1-op | `Mod13` 2-op | `Mod13` 3-op |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Fixed $R=1$ | `8L` | `59.24` | **`100.0%`** | `0.0%` | `0.0%` | **`100.0%`** | `6.7%` | `6.7%` |
+| Fixed $R=2$ | `13L` | `55.24` (`-4.00`) | **`100.0%`** | **`100.0%`** | `0.0%` | **`100.0%`** | **`100.0%`** | `3.3%` |
+| Fixed $R=4$ | `23L` | `54.82` (`-4.42`) | **`100.0%`** | **`100.0%`** | **`100.0%`** | `96.7%` | **`100.0%`** | **`100.0%`** |
+| Fixed $R=6$ *(zero-shot depth extrap.)* | `33L` | **`54.81`** (`-4.43`) | **`100.0%`** | **`100.0%`** | `55.0%` | `90.0%` | **`100.0%`** | **`100.0%`** |
+| **Adaptive Halting (`budget=4`)** | Dynamic | — | **`100.0%`** (`avg R=2.00`) | **`100.0%`** (`avg R=3.00`) | **`100.0%`** (`avg R=4.00`) | — | — | — |
+
+#### Full 6-Axis Empirical Progression (`v1` → `v2` → `v3`)
+
+| Axis / Metric | Run v1 ([`a100.json`](results_native_50m_a100.json)) | Run v2 ([`a100_v2.json`](results_native_50m_a100_v2.json)) | Run v3 ([`a100_v3.json`](results_native_50m_a100_v3.json)) |
+| :--- | :---: | :---: | :---: |
+| **Throughput (`tok/s` on A100-80GB)** | `37,847` | `44,552` | **`47,821`** |
+| **Axis 1 — FineWeb PPL (`R=1 -> R=6`)** | `61.47 -> 60.00` (`-1.47`) | `52.35 -> 48.79` (`-3.56`) | `59.24 -> 54.81` (**`-4.43`**, `n_coda=1`) |
+| **Axis 1 — Deep Reasoning (`Ptr` / `Mod13` @ `R=4`)** | `15.0% / 3.3%` | `17.5% / 10.0%` | **`100.0% / 100.0%`** (`avg R=2.0/3.0/4.0`) |
+| **Axis 2 — Anisotropy (`pre -> post route_proj`)** | `0.4685 -> 0.0164` | `0.5040 -> 0.0287` | `0.5755 -> 0.0364` |
+| **Axis 2 — Real-English Entity Swaps (`16` probes)** | `AUROC=1.000` (`16/16`) | `AUROC=1.000` (`15/16`) | `AUROC=0.9922` (`14/16`) |
+| **Axis 3 — 4-Domain Retention / FineWeb PPL Drift** | **`100.0%` / `+0.0000`** | **`100.0%` / `+0.0000`** | **`100.0%` / `+0.0000`** (`Ptr 3-4h: 100.0%`) |
+| **Axis 3 — Fair Baselines (`Seq-FT` / `Seq-LoRA`)** | `68.8% (+19.4)` / `25.0% (+38.3)` | `81.2% (+8.9)` / `25.0% (+29.5)` | `87.5% (+14.0)` / `25.0% (+60.4)` |
+| **Axis 3 — Zero-Shot Paraphrase (Routed / Acc)** | `0.0% / 0.0%` | `100.0% / 50.0%` | `87.5% /` **`62.5%`** (`Fintech 100%`) |
+| **Axis 3 — 5th Domain Zero-Autograd Local Reflex** | `100.0%` (`R=1.0`, `loss=0.0006`) | `100.0%` (`R=1.0`, `loss=0.0004`) | **`100.0%`** (`R=1.0`, `loss=0.0004`) |
+| **Axis 4 — Dynamic Stream Alignment / Switch** | `1/5` / `0% -> 50%` | **`5/5`** / `0% -> 50%` | **`5/5`** / `0% -> 50%` |
+| **Axis 5 — Hygiene (`Junk` / `Clean` / `3-Shot Shift`)** | `2/3` / `4/4` / 4-shot (Shot 3 `"ok"`) | `2/3` / `3/4` / 4-shot (Shot 3 `"ok"`) | **`3/3`** / `0/4`* / **3-shot clean (`0.40→0.64→0.74`)** |
+| **Axis 5 — `ZoneRefining` + `R=4->R=1` Sleep (`Aero`)** | `48->27` / **`100% @ R=1.0`** | `48->27` / **`100% @ R=1.0`** | **`48->21` (`ce 0.017`) / `100% @ R=1.0`** |
+| **Axis 6 — RLVR (`Base Ceiling` / `Unseen Routed` / `Post PPL Drift`)** | `—` / `10/12` / `+0.0000` | `—` / `12/12` / `+0.0000` | **`12/12`** / **`12/12 @ R=4.0`** / **`+0.0000`** |
+
+#### Honest Remaining Caveats Tracked for Step 3B ([`FAILURE_MODES_AND_INVARIANTS.md`](FAILURE_MODES_AND_INVARIANTS.md))
+1. **`clean_novel_accepted = 0/4` in Run v3 (`*` above):** Because `_extract_immune_record` mean-pools raw `d_route` without subtracting `vacuum_basis`, unrelated `"What/Where/Who"` domain questions (`LOCAL_REFLEX_DOMAIN`) share `+0.60–0.65` template cosine with the 16 registered `DOMAINS` anchors when `_eff_conflict_thresh = 0.62`. Projecting out `vacuum_basis` inside `_extract_immune_record` (and entropy-weighted `adj_rep` for `FM-11`) resolves clean novel vs. shift separation cleanly.
+2. **RLVR Unseen Compositional Accuracy (`2/12` vs `12/12` base Proton ceiling):** `15` solved training examples (`< 1.2`/class) still overfit a `rank=48` Core adapter (`learn_loss = 0.0317`) instead of inducing the prefix/suffix wrapper translation (`TelemetryCode-7 -> Mod13 Chain`). Moving to GRPO-lite + Proton KL tether + larger task pool (`FM-19`) addresses this in Step 3B/3C.
 
 
