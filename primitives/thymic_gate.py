@@ -134,7 +134,7 @@ class V1ThreeShotCosineQuarantine:
         self._anchors_24.clear()
         self._anchors_24l.clear()
         self._quarantine.clear()
-        self._eff_conflict_thresh = None
+        self._eff_thresh = None
 
     @torch.no_grad()
     def register_anchor(self, record: Dict[str, Any]) -> None:

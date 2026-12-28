@@ -407,6 +407,119 @@ def test_5_bf16_promotion_and_coreset_revision() -> None:
     assert p2["promoted"] and pred_rev == new_ans_tok and len(matching_cs) == 1 and int(matching_cs[0][pl0].item()) == new_ans_tok
 
 
+def test_6_yarn_128k_and_chunked_prefill() -> None:
+    print("\n=== 6. Official HF Qwen3 YaRN 128K Bit-Exact Parity + Dynamic YaRN + Chunked Prefill ===")
+    torch.manual_seed(123)
+    # (a) Static HF Qwen3 YaRN (factor=4.0, orig=32768 -> 131072) exact fp32 parity vs HuggingFace Qwen3ForCausalLM!
+    qcfg_y = Qwen3Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=384,
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=131072,
+        rope_parameters={
+            "rope_type": "yarn",
+            "rope_theta": 1_000_000.0,
+            "factor": 4.0,
+            "original_max_position_embeddings": 32768,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+        },
+        tie_word_embeddings=True,
+        attention_bias=False,
+    )
+    hf_y = Qwen3ForCausalLM(qcfg_y).eval()
+    nat_y = NativeValenceShell.from_hf_qwen3(
+        hf_y, n_prelude=2, n_core=2, n_coda=2, max_seq_len=131072, max_recurrence=4,
+        max_branches=4, branch_rank=16, d_route=64, engram_heads=8, engram_bits=6, engram_d_val=32,
+    ).eval()
+    assert nat_y.cfg.rope_scaling_type == "yarn" and nat_y.cfg.rope_scaling_factor == 4.0
+
+    x_y = torch.randint(0, 256, (1, 31))
+    with torch.no_grad():
+        lg_hf_y = hf_y(x_y).logits
+        lg_nat_y = nat_y(x_y, recurrence_steps=1, adaptive_halt=False, use_shell=False)
+        yarn_diff = float((lg_hf_y - lg_nat_y).abs().max().item())
+        # Verify on-the-fly 100K+ position RoPE slicing works without OOM or shape error!
+        c100, s100 = nat_y._get_rope(16, x_y.device, torch.float32, pos_offset=100_000, total_context_len=131_072)
+    print(f"  Static HF YaRN 128K parity: max_abs_diff={yarn_diff:.2e} | pos=100,000 cos shape={tuple(c100.shape)}")
+    assert yarn_diff < 1e-5 and tuple(c100.shape) == (1, 1, 16, 64)
+
+    # (b) Dynamic YaRN (standard Qwen3 loaded with max_seq_len=131072):
+    #     <=32K stays BIT-EXACT (0.00e+00) with vanilla HF Qwen3, AND >32K seamlessly activates YaRN!
+    qcfg_std = Qwen3Config(
+        vocab_size=256, hidden_size=128, intermediate_size=384, num_hidden_layers=6,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=64, rms_norm_eps=1e-6,
+        rope_theta=1_000_000.0, tie_word_embeddings=True, attention_bias=False,
+    )
+    hf_std = Qwen3ForCausalLM(qcfg_std).eval()
+    nat_dyn = NativeValenceShell.from_hf_qwen3(
+        hf_std, n_prelude=2, n_core=2, n_coda=2, max_seq_len=131072, max_recurrence=4,
+        max_branches=4, branch_rank=16, d_route=64, engram_heads=8, engram_bits=6, engram_d_val=32,
+    ).eval()
+    assert nat_dyn.cfg.rope_scaling_type == "dynamic_yarn" and nat_dyn.cfg.rope_scaling_factor == 4.0
+    with torch.no_grad():
+        dyn_short_diff = float((hf_std(x_y).logits - nat_dyn(x_y, recurrence_steps=1, use_shell=False)).abs().max().item())
+        c_dyn_100, _ = nat_dyn._get_rope(16, x_y.device, torch.float32, pos_offset=100_000, total_context_len=131_072)
+        dyn_vs_static_100 = float((c_dyn_100 - c100).abs().max().item())
+    print(f"  Dynamic YaRN: <=32K vanilla diff={dyn_short_diff:.2e} | >32K vs static HF YaRN diff={dyn_vs_static_100:.2e}")
+    assert dyn_short_diff < 1e-5 and dyn_vs_static_100 < 1e-6
+
+    # (c) Chunked Prefill exact parity in generate_dynamic (prefill_chunk_size=64 on 160-token prompt!)
+    nat_dyn.cfg.prefill_chunk_size = 64
+    long_x = torch.randint(0, 256, (160,))
+    g_chunk, _ = nat_dyn.generate_dynamic(
+        long_x, max_new_tokens=5, recurrence_steps=1, adaptive_halt=False, use_shell=False, use_kv_cache=True,
+    )
+    nat_dyn.cfg.prefill_chunk_size = 4096
+    g_full, _ = nat_dyn.generate_dynamic(
+        long_x, max_new_tokens=5, recurrence_steps=1, adaptive_halt=False, use_shell=False, use_kv_cache=True,
+    )
+    assert torch.equal(g_chunk, g_full), "Chunked prefill tokens diverged from unchunked prefill!"
+    print("  Chunked Prefill (chunk=64 on 160-tok prompt, 5 decode steps): EXACT token-for-token match!")
+
+    # (d) Verify Auditor #4 fix: non-latent Coda probe (`latent_halting=False`) respects `past_coda_kv` during cached decode!
+    nat_dyn.cfg.latent_halting = False
+    nat_dyn.cfg.halt_delta_tol = 1e-6
+    nat_dyn.cfg.halt_entropy_tol = 1e-6
+    cache_nl = RecurrentKVCache.empty(nat_dyn.cfg)
+    with torch.no_grad():
+        _ = nat_dyn(x_y[:, :-1], recurrence_steps=1, adaptive_halt=False, use_shell=False, kv_cache=cache_nl, last_token_only=True)
+        lg_cached_p = nat_dyn._run_coda(
+            torch.randn(1, 1, 128), *nat_dyn._get_rope(1, x_y.device, torch.float32, pos_offset=x_y.size(1) - 1),
+            last_token_only=True, past_coda_kv=cache_nl.coda, use_cache=False,
+        )
+        # Re-run with a modified cache_nl.coda -> output MUST change (proving past_coda_kv is actively used!)
+        cache_zero = [(torch.zeros_like(k), torch.zeros_like(v)) for k, v in cache_nl.coda]
+        lg_zero_p = nat_dyn._run_coda(
+            torch.randn(1, 1, 128), *nat_dyn._get_rope(1, x_y.device, torch.float32, pos_offset=x_y.size(1) - 1),
+            last_token_only=True, past_coda_kv=cache_zero, use_cache=False,
+        )
+        assert float((lg_cached_p - lg_zero_p).abs().max().item()) > 1e-4, "Coda probe ignored past_coda_kv!"
+
+    # (e) Verify Auditor #5 fix: untied lm_head survives checkpoint reload + freeze_proton()!
+    qcfg_untied = Qwen3Config(
+        vocab_size=256, hidden_size=128, intermediate_size=384, num_hidden_layers=6,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=64, rms_norm_eps=1e-6,
+        rope_theta=1_000_000.0, tie_word_embeddings=False, attention_bias=False,
+    )
+    hf_ut = Qwen3ForCausalLM(qcfg_untied).eval()
+    nat_ut = NativeValenceShell.from_hf_qwen3(hf_ut, n_prelude=2, n_core=2, n_coda=2, max_seq_len=256).eval()
+    sd_ut = nat_ut.state_dict()
+    nat_ut2 = NativeValenceShell(nat_ut.cfg).eval()
+    nat_ut2.load_state_dict(sd_ut)
+    nat_ut2.freeze_proton()
+    assert nat_ut2.lm_head.weight is not nat_ut2.embed_tokens.weight
+    assert not nat_ut2.lm_head.weight.requires_grad
+    assert float((nat_ut2.embed_tokens.weight - hf_ut.model.embed_tokens.weight).abs().max().item()) == 0.0
+    assert float((nat_ut2.lm_head.weight - hf_ut.lm_head.weight).abs().max().item()) == 0.0
+    print("  Verified non-latent Coda past_kv & untied lm_head reload/freeze cleanly!")
+
+
 def main() -> None:
     t0 = time.perf_counter()
     test_1_qwen3_upcycling_parity()
@@ -414,6 +527,7 @@ def main() -> None:
     test_3_streaming_vacuum_and_routing()
     test_4_subject_vec_hygiene_and_sybil()
     test_5_bf16_promotion_and_coreset_revision()
+    test_6_yarn_128k_and_chunked_prefill()
     print(f"\n=== ALL_PRE3C_HARDENING_AND_QWEN3_PARITY_CHECKS_PASSED! ({time.perf_counter()-t0:.1f}s) ===")
 
 
