@@ -130,12 +130,14 @@
   - Replace raw `adj_rep` with **entropy-collapsed repetition** `adj_rep * (1 - clamp(std_ent / max(mean_ent, 0.5), 0, 1))` (spam repeats identically with flat low entropy, while JSON/CSV/tests have high entropy variance at changing payload values).
   - Calibrate DAMP + NLL on a multi-modal/multilingual neutral set and never hard-reject on `z_nll` alone without elevated `z_ent` or trajectory fracture.
 
-### `FM-12` [CRITICAL] 3-Shot Sybil / Repetition Poisoning & Unchecked Paraphrase Anchor Planting
-- **Location:** `primitives/thymic_gate.py` (`_update_cytokine_quarantine`, `_check_synaptic_conflict`, `evaluate`)
+### `FM-12` [CRITICAL] 3-Shot Sybil / Repetition Poisoning, Paraphrase Bypass & Raw-Pooling WH-Template False Positives
+- **Location:** `primitives/thymic_gate.py` (`_update_cytokine_quarantine`, `_check_synaptic_conflict`, `evaluate`), `native/valenceshell_native.py` (`_extract_immune_record`); **confirmed live in `results_native_50m_a100_v3.json` (`clean_novel_accepted = 0/4` vs `3/3` clean shift)**
 - **Failure Mechanism:**
-  - Pure geometric corroboration cannot distinguish a real world-shift from 3 paraphrased lies inside a single prompt-injected webpage/tool output (`0.40 → 0.62 → 0.752 >= 0.7211 → paradigm_shift_adopted`).
-  - Any contradicting paraphrase that slips just below `subject_match_floor` returns `"ok"` and immediately calls `register_anchor(record)`, planting the lie as a permanent co-existing anchor on Shot 1.
+  1. **WH-Template False Positives (`clean_novel = 0/4` in Run v3):** `_extract_immune_record` computes `layer_means[idx] = proj.mean(dim=0)` **without projecting out `vacuum_mean`/`vacuum_basis`**. Unrelated `"What / Where / Who ...?"` novel questions (`LOCAL_REFLEX_DOMAIN`) share `+0.60–0.65` template cosine with the 16 registered `DOMAINS` anchors, tripping `_eff_conflict_thresh = 0.62` as false `synaptic_conflict_quarantine`.
+  2. **3-Shot Sybil Overwrite:** Pure geometric corroboration cannot distinguish a real world-shift from 3 paraphrased lies inside a single prompt-injected webpage/tool output (`0.40 → 0.62 → 0.752 >= 0.7211 → paradigm_shift_adopted`).
+  3. **1-Shot Paraphrase Anchor Planting:** Any contradicting paraphrase that slips just below `subject_match_floor` returns `"ok"` and immediately calls `register_anchor(record)`, planting the lie as a permanent co-existing anchor on Shot 1.
 - **Minimal Invariant / Fix:**
+  - Project out `vacuum_mean`/`vacuum_basis` (or mean-center against neutral calibration embeddings) inside `_extract_immune_record` before computing `layer_means` for `TwoSignalCytokineGate` so shared `"What/Where/Who"` templates cancel out cleanly (keeping `4/4` clean novel acceptance AND `3/3` corroborated shift!).
   - Track lightweight provenance `seen_sources: Set[str]` per quarantine pool: advance `cytokine` at most once per distinct source/session, requiring `>= 3` independent sources OR explicit `trust_level == VERIFIED` (sandbox/privileged user) to adopt a shift.
 
 ### `FM-13` [HIGH] Wasted `O(N²)` → `O(N³)` Anchor Bomb, Lost Calibration on Reload & Unbounded `_quarantine` Leak
@@ -198,13 +200,14 @@
 - **Minimal Invariant / Fix:**
   - Halt on `O(d)` latent-state convergence (`||s_r[:, -1] - s_{r-1}[:, -1]|| / ||s_r[:, -1]|| < delta_tol`), requiring **zero** Coda/`lm_head` passes inside the recurrence loop and functioning cleanly regardless of aleatoric entropy.
 
-### `FM-19` [CRITICAL] RLVR Sparse-Reward Cliff, Multi-Token Trailing Garbage & Premature Skill-Ball Anchoring
-- **Location:** `native/valenceshell_native.py` (`learn_from_verifier_rlvr`)
+### `FM-19` [CRITICAL] RLVR Sparse-Reward Cliff, Low-Sample Adapter Memorization & Premature Skill-Ball Anchoring
+- **Location:** `native/valenceshell_native.py` (`learn_from_verifier_rlvr`); **confirmed live in `results_native_50m_a100_v2.json` (`16/16` train vs `1/12` unseen) & `v3.json` (`12/12` base Proton ceiling vs `2/12` unseen from `15` solved train tasks)**
 - **Failure Mechanism:**
-  1. Positive-only rejection sampling performs zero updates when all rollouts fail (deadlocking on multi-token code/math).
-  2. With `verified_span_tokens=None` (required for variable-length code), unverified trailing tokens after a passing block get baked into `best_seq`.
-  3. `_add_multi_prototypes(orb_id, all_prompt_rvs, skill_mode=True)` claims the entire skill domain even if only `1/16` tasks solved, routing future unseen queries into an incompetent orbital; gating myelination on training `solved_ratio` (not held-out validation) lobotomizes System-2 on unseen tasks (confirmed live in `results_native_50m_a100_v2.json`: `16/16` train vs `1/12` unseen @ `avg R=1.0`).
+  1. **Low-Sample Wrapper Memorization (Confirmed in Run v3):** Even when Base Proton achieves `12/12 (100%)` on the underlying `Mod13` primitive, training a `rank=48` Core adapter on only `15` solved `TelemetryCode-7` examples (`< 1.2` samples/digit) memorizes the 15 training digits (`learn_loss=0.0317`) instead of inducing the prefix/suffix translation (`TelemetryCode-7 -> Mod13 Chain`), leaving unseen accuracy at `2/12`.
+  2. **Sparse-Reward Deadlock:** Positive-only rejection sampling performs zero updates when all rollouts fail (deadlocking on multi-token code/math).
+  3. **Multi-Token Trailing Garbage:** With `verified_span_tokens=None` (required for variable-length code), unverified trailing tokens after a passing block get baked into `best_seq`.
+  4. **Premature Skill-Ball Anchoring & Myelination:** `_add_multi_prototypes(orb_id, all_prompt_rvs, skill_mode=True)` claims the entire skill domain even if only a small fraction of tasks solved; gating myelination on training `solved_ratio` (not held-out validation) lobotomizes System-2 on unseen tasks.
 - **Minimal Invariant / Fix:**
-  - Upgrade to **GRPO-lite** group-relative advantage weighting with graded partial rewards (`rew ∈ [0, 1]`) + small Proton KL tether (`beta_kl`).
+  - Upgrade to **GRPO-lite** group-relative advantage weighting with graded partial rewards (`rew ∈ [0, 1]`) + small Proton KL tether (`beta_kl`) + larger exploration task pool (`>= 64–128` tasks so memorizing individual outputs is harder than learning the wrapper rule).
   - Let `verify_fn` return an optional `verified_end_idx` for exact variable-length span truncation.
   - Hold out a 20% internal validation split of `tasks`: gate both full-prompt `skill_mode` anchoring AND `R_explore → R=1` myelination strictly on held-out validation pass rate.
