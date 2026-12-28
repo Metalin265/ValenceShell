@@ -63,19 +63,25 @@ Built directly on our verified `53.9M` **Gen-0 Proton checkpoint** (`native_50m_
    - **Between generations (when Shell saturates):** Keep `embed_tokens + prelude + route_proj + lm_head + vacuum_*` **permanently frozen** (zero coordinate drift!), promote mastered Shell skills into `Core`/`Coda` via **Dual-KL Distillation** (`Teacher = Gen-g + mastered Shells`, anchored on base corpus + tiny per-skill coreset), and trigger zero-init Proton width/capacity growth (`d_ff` / Shell capacity scaling) whenever fixed-capacity promotion cannot stay lossless (`ΔPPL <= eps`, `skill_acc >= thresh`).
    - Re-calibrate `immune_gate` (with vacuum-centered `_extract_immune_record` fixing `FM-12`, `O(1)` fast path & extra-state persistence fixing `FM-13`), recycle mastered Shell slots back to **empty (`0%` occupied)**, and send the stronger **`Gen-1` Proton** into a brand-new, harder **`Gen-2`** domain/sandbox wave.
 
-### Step 3C — Systems Hardening & `1.5B` Core-Only Recurrent Upcycling (Next)
-Executed strictly in two sub-stages so `1.5B` open-ended coding/math benchmarks run fast and cleanly without tripping on prose-only assumptions:
-1. **Pre-1.5B Systems & Multi-Modal Hardening Gates (Mandatory before `1.5B` runs):**
+### Step 3C — Systems Hardening & `Qwen3-1.7B` Core-Only Recurrent Upcycling (Next)
+Executed strictly in two sub-stages so `1.7B` open-ended coding/math benchmarks run fast and cleanly without tripping on prose-only assumptions:
+1. **Pre-1.7B Systems & Multi-Modal Hardening Gates (Mandatory before `Qwen3-1.7B` runs):**
    - **Recurrent KV-Cache & Latent Halting (`FM-17`, `FM-18`):** Implement final-state single-slot (`1×` VRAM) Core KV sharing + append-only causal shell switching + `O(d)` latent-state convergence halting (`||s_r - s_{r-1}|| / ||s_r|| < delta_tol`, removing the `ent < 0.25` open-ended lock and `(R-1)` wasted Coda passes).
-   - **Code/JSON/Long-Context Routing & Hygiene (`FM-07`–`FM-12`):** Multi-modal prose+code+JSON+SQL vacuum via streaming `O(d²)` covariance `eigh` (`k <= 128`), entropy-variance-weighted `adj_rep`, `M=1` incremental online token-pack resonance, strided long-prompt (`100–500` tok) routing + 2-step OOD exit, and optional lightweight **Text-JEPA** masked-span side-router if dense code/tool/multimodal routing needs it.
-2. **`1.5B` Core-Only Recurrent Upcycling & Real-World Sandbox:**
-   - Upcycle a `1.5B` open-weights backbone (preferred over jumping prematurely to `3B` so multiple sandbox + promotion generations fit comfortably within a 20h/month A100 budget) and benchmark on isolated coding/math sandboxes + public LLM suites (**MMLU, GSM8K, HumanEval**) head-to-head against **Seq-LoRA, O-LoRA, and RAG + OOD Router**.
+   - **Code/JSON/Long-Context Routing & Hygiene (`FM-07`–`FM-12`):** Multi-modal prose+code+JSON+SQL vacuum via streaming `O(d²)` covariance `eigh` (`k <= 128`), suffix-entropy-weighted `adj_rep`, `M=1` incremental online token-pack resonance, strided long-prompt (`100–500` tok) routing + 2-step OOD exit, and optional lightweight **Text-JEPA** masked-span side-router if dense code/tool/multimodal routing needs it.
+2. **`Qwen/Qwen3-1.7B` Core-Only Recurrent Upcycling & 3-Generation Compositional Sandbox Curriculum:**
+   - **Foundation Backbone:** **`Qwen/Qwen3-1.7B`** (Apache 2.0, ungated, `28L`, `d=2048`, `d_ff=6144`, `GQA 16/8`, pure dense SwiGLU/RMSNorm/RoPE — exact 1-to-1 fit with `NativeValenceShell` Core blocks; optional `Qwen/Qwen3-0.6B` fast smoke-test). Fits cleanly within a ~20h/month A100-80GB budget (~3.4 GB bf16 weights).
+   - **Fixed `Gen-0 → Gen-1 → Gen-2 → Gen-3` Sandbox Progression (100% deterministic Python verifiers, zero LLM-as-a-judge):**
+     1. **`Gen-0` (Upcycled Proton Baseline):** Freeze `embed + prelude + route_proj + multi-modal vacuum`; record reference **FineWeb-Edu PPL**, **MMLU-subset**, **GSM8K**, and **HumanEval**.
+     2. **`Gen-0 → Gen-1` (Sandbox 1 — Custom Symbolic DSL `ValenceDSL` + Wave-1 Domains):** Pure GRPO on a novel deterministic symbolic state-machine / rule language never seen in pretraining (graded rewards `0.2 / 0.5 / 1.0`) + 4 factual specialist domains -> Dual-KL promote into **Gen-1 Proton**, recycle Shell to `0%`.
+     3. **`Gen-1 → Gen-2` (Sandbox 2 — Isolated Python Unit-Test Coding + Wave-2 Domains):** Pure GRPO with isolated `subprocess` Python unit-test verifier (syntax `0.2` / partial pass `0.5` / full+edge pass `1.0`) + 4 technical domains + JSON/CSV/shift hygiene stress test -> promote into **Gen-2 Proton** (with automatic zero-init `core_d_ff` expansion if needed), recycle Shell to `0%`.
+     4. **`Gen-2 → Gen-3` (Sandbox 3 — Compositional `ValenceDSL + Python` Synthesis & Live Revision):** Compositional tasks requiring **native Gen-1 `ValenceDSL`** rules combined with **native Gen-2 Python** synthesis + live neuroplastic revision (`demyelinate_orbital` + 3-shot shift) -> promote into **Gen-3 Proton**, recycle Shell to `0%`.
+   - **Head-to-Head Baselines:** Compare across all 3 waves against **Seq-LoRA**, **O-LoRA**, and **RAG + OOD Router** on retention, public suite preservation (MMLU/GSM8K/HumanEval), and compositional Sandbox-3 transfer.
 
 ### Step 3D — ValenceShell v2 / Native Paper & Release Freeze Gate
 Freeze scope and publish the **ValenceShell v2 (Native)** technical report & open-source release once all three empirical pillars are complete with persisted artifacts:
 1. **53.9M From-Scratch 6-Axis Proof** *(Complete — Step 3A)*,
-2. **Multi-Generation Self-Growth (`Gen-0 -> Gen-1 -> Gen-2`) + Reversible Demyelination + GRPO-Lite RLVR** *(Step 3B)*,
-3. **`1.5B` Core-Only Recurrent Upcycling on MMLU / GSM8K / HumanEval vs. Modern Continual Baselines** *(Step 3C)*.
+2. **Multi-Generation Self-Growth (`Gen-0 -> Gen-1 -> Gen-2`) + Reversible Demyelination + Production GRPO RLVR** *(Step 3B)*,
+3. **`Qwen3-1.7B` Core-Only Recurrent Upcycling across 3 Compositional Sandbox Generations on MMLU / GSM8K / HumanEval vs. Modern Continual Baselines** *(Step 3C)*.
 
 ---
 
