@@ -1,6 +1,6 @@
 # Native ValenceShell (Phase 3 / Axis 9 — Adaptive Latent Resonance)
 
-> **Status:** **Step 3A (`53.9M` From-Scratch 6-Axis Proof on A100-80GB) COMPLETE** ([`results_native_50m_a100_v3.json`](results_native_50m_a100_v3.json)): **100.0% zero-CoT staircase emergence** across `Ptr6` (`1h/2h/3-4h`) & `Mod13` (`1op/2op/3op`), exact adaptive halting (`avg R = 2.0 / 3.0 / 4.0`), **`-4.43` FineWeb-Edu PPL** from latent recurrence (`59.24 -> 54.81`), **`100.0%` 4-domain retention (`+0.0000` PPL drift)**, **`62.5%` zero-shot paraphrase acc (`100%` Fintech)**, **`5/5` dynamic stream alignment**, **`3/3` junk & textbook 3-shot shift adoption**, and **`100.0%` zero-autograd local reflex**. Next milestone: **Step 3B (Workspace Reclamation + Generational `Shell -> Proton` Growth)** & [`FAILURE_MODES_AND_INVARIANTS.md`](FAILURE_MODES_AND_INVARIANTS.md).
+> **Status:** **Step 3A (`53.9M` From-Scratch 6-Axis Proof on A100-80GB) COMPLETE** ([`results_native_50m_a100_v3.json`](results_native_50m_a100_v3.json)) & **Step 3B (Reversible Demyelination, Workspace Reclamation, Generational `Gen-0 → Gen-1 → Gen-2` Growth & Production GRPO RLVR) IMPLEMENTED + LOCALLY VERIFIED** ([`bench_step3b_generational.py`](bench_step3b_generational.py) `6/6 PASS`, [`colab_a100_step3b_generational.ipynb`](colab_a100_step3b_generational.ipynb) ready/running on A100). Next milestone: **Step 3C (Pre-3C `FM-17/18/07–10` Hardening + `Qwen3-1.7B` Core-Only Recurrent Upcycling across 3 Compositional Sandbox Generations)** — see [`../ROADMAP.md`](../ROADMAP.md) & [`FAILURE_MODES_AND_INVARIANTS.md`](FAILURE_MODES_AND_INVARIANTS.md).
 
 **Native ValenceShell** replaces external PyTorch forward hooks on frozen LLMs with a **shell-native, recurrent-depth causal Transformer** (*Prelude → Adaptive Latent Resonance Core → Coda*) built from modern Llama/Gemma-grade blocks (`RMSNorm`, `RoPE`, `GQA`, `SwiGLU`, tied embeddings).
 
@@ -15,10 +15,16 @@
 2. **Myelin-Gated Adaptive Halting & System-2 ($R_{\text{deep}}$) $\to$ System-1 ($R=1$) Sleep Distillation:**
    - Unmyelinated / plastic System-2 queries iterate continuously up to $R_{\max}$ and halt early only when consecutive Coda output distributions reach predictive fixed-point convergence ($\text{TV}(p_r, p_{r-1}) < \tau_\delta$ and $H(p_r) < \tau_H$).
    - Offline `sleep_distill_latent(orbital_idx, r_teacher=4)` distills converged multi-step latent reasoning into each orbital's dedicated post-Coda `forward_reflex` System-1 shortcut (leaving `R_deep` weights untouched) and promotes `orbital_myelin -> 1.0`. Once myelinated, adaptive halting automatically exits at **$R = 1$ (`myelin_reflex_R1`)**.
-3. **Native Vector-Space Vacuum Subspace Projection + Multi-Prototype Yukawa Routing:**
+3. **Native Vector-Space Vacuum Subspace Projection + Cross-Prompt Resonant Core + Multi-Prototype Yukawa Routing:**
    - Directly resolves the v2 32B single-sphere template-swap OOD gap (`0.7188` AUROC / `18.8%` blocked on 1-sphere centroid) with zero regex or token lists:
    - `calibrate_vacuum()` fits an orthogonal top-$k$ SVD neutral subspace `vacuum_basis` over normalized Prelude token coordinates (`0.55 * raw_norm + 0.45 * e_norm`) and calibrates `vacuum_salience_thresh` (95th percentile).
-   - At inference, projecting out `vacuum_basis` suppresses shared boilerplate/template tokens while giving balanced, sign-unbiased weight to every novel domain and entity token; `_add_multi_prototypes()` stores tight per-entity Yukawa balls (`r_cut ~ 0.14`) per orbital.
+   - At inference, projecting out `vacuum_basis` suppresses shared boilerplate/template tokens while Cross-Prompt Resonant Core (`_compute_resonant_prototype`) + `_add_multi_prototypes()` store vacuum-bounded Yukawa balls (`AUROC = 0.992–1.000` on template-matched swaps, `87.5–100%` paraphrase routing).
+4. **Reversible Demyelination, Pure-Proton Workspace Reclamation & Generational `Shell → Proton` Self-Growth (Step 3B):**
+   - `demyelinate_orbital()` cleanly erases wrong/outdated System-1 habits (zeroing `reflex_up`, resetting `myelin`, evicting contradicted episodes, calling `engram.clear_slots()`, and re-waking reclaimed Core `down` weights), paired with `FM-03` high-entropy `R=1 → System-2` bailout.
+   - `sleep_distill_latent(..., pure_proton_basal=True, reclaim_workspace=True, val_sequences=...)` distills mastered `R_deep` habits onto pure Frozen Proton `R=1` states and frees Core `down/up` parameters strictly when full-answer held-out validation parity passes (`FM-15`).
+   - `promote_shells_to_proton()` + `expand_proton_ffn_width()` fold saturated Shell waves into `Core + Coda` via memory-safe top-K Dual-KL distillation (preserving full-vocab `log_softmax` partition function and per-sample `.backward()` accumulation), keeping `embed_tokens + prelude + route_proj + vacuum_basis` permanently frozen (`0.000000` `FM-14` drift), automatically expanding `cfg.core_d_ff` with exact `0.00e+00` zero-init function preservation when fixed capacity saturates, recycling Shell slots to `0%`, and refreshing `immune_gate` calibration & anchors.
+5. **Production GRPO Verifiable RLVR (`learn_from_verifier_rlvr`, Step 3B):**
+   - Batched parallel rollouts (`B = n_rollouts`, EOS-masked), graded partial rewards + group-relative positive/negative advantages (`A_k`), PPO ratio clipping, memory-safe token-level `O(T)` Schulman `k3` Frozen-Proton KL tether, full-dataset `ppo_epochs` cycling, `target_kl` early stopping, and a `20%` internal held-out validation gate (`FM-19`).
 
 ---
 
@@ -102,8 +108,13 @@ All three iterations trained from scratch via [`colab_tpu_v6e_native_valenceshel
 | **Axis 5 — `ZoneRefining` + `R=4->R=1` Sleep (`Aero`)** | `48->27` / **`100% @ R=1.0`** | `48->27` / **`100% @ R=1.0`** | **`48->21` (`ce 0.017`) / `100% @ R=1.0`** |
 | **Axis 6 — RLVR (`Base Ceiling` / `Unseen Routed` / `Post PPL Drift`)** | `—` / `10/12` / `+0.0000` | `—` / `12/12` / `+0.0000` | **`12/12`** / **`12/12 @ R=4.0`** / **`+0.0000`** |
 
-#### Honest Remaining Caveats Tracked for Step 3B ([`FAILURE_MODES_AND_INVARIANTS.md`](FAILURE_MODES_AND_INVARIANTS.md))
-1. **`clean_novel_accepted = 0/4` in Run v3 (`*` above):** Because `_extract_immune_record` mean-pools raw `d_route` without subtracting `vacuum_basis`, unrelated `"What/Where/Who"` domain questions (`LOCAL_REFLEX_DOMAIN`) share `+0.60–0.65` template cosine with the 16 registered `DOMAINS` anchors when `_eff_conflict_thresh = 0.62`. Projecting out `vacuum_basis` inside `_extract_immune_record` (and entropy-weighted `adj_rep` for `FM-11`) resolves clean novel vs. shift separation cleanly.
-2. **RLVR Unseen Compositional Accuracy (`2/12` vs `12/12` base Proton ceiling):** `15` solved training examples (`< 1.2`/class) still overfit a `rank=48` Core adapter (`learn_loss = 0.0317`) instead of inducing the prefix/suffix wrapper translation (`TelemetryCode-7 -> Mod13 Chain`). Moving to GRPO-lite + Proton KL tether + larger task pool (`FM-19`) addresses this in Step 3B/3C.
+#### Step 3B Verification (`bench_step3b_generational.py`, CPU, `70.6s` — `6/6 PASS`) & Remaining Pre-3C Scope
+Run locally via `python native/bench_step3b_generational.py` (or on A100 via [`colab_a100_step3b_generational.ipynb`](colab_a100_step3b_generational.ipynb) resuming from `native_50m_proton_v3_latest.pt`):
+1. **Run v3 Hygiene & RLVR Caveats Addressed in Step 3B:**
+   - `_extract_immune_record` now subtracts neutral stage means (`FM-12`) and uses suffix-entropy-weighted periodic bigram redundancy (`FM-11`), passing `4/4` clean novel + `2/2` JSON/CSV while rejecting `3/3` repeating spam/junk and 1-shot lies.
+   - `learn_from_verifier_rlvr` is upgraded to **Production GRPO** (batched rollouts, positive+negative advantages, `O(T)` Schulman `k3` KL tether, `ppo_epochs`, `%20` val gate): verified locally with `sft_anchor_steps=0` (`5/5` solved, `mean_reward: 0.347 → 0.397`, `pass_rate: 18.75% → 23.75%`, `learn_loss=None`).
+   - `Gen-0 → Gen-1 → Gen-2` verified locally: `Gen-1` (`ppl_drift=+0.0688`, `0` shells), `Gen-2` auto-expanded `core_d_ff: 448 → 512` (`ppl_drift=+0.1185`, `Wave1 + Wave2 = 100.0%` in pure Proton with `0` active shells, `FM-14` drift `0.000000`, strict checkpoint reload `max_diff = 0.00e+00`).
+2. **Remaining Pre-3C Systems Gates (Before `Qwen3-1.7B` Upcycling — [`FAILURE_MODES_AND_INVARIANTS.md`](FAILURE_MODES_AND_INVARIANTS.md)):**
+   - Single-slot Core KV-cache (`FM-17`), `O(d)` latent-state convergence halting (`FM-18`), and multi-modal code/JSON/long-prompt vacuum & routing (`FM-07`–`FM-10`).
 
 
