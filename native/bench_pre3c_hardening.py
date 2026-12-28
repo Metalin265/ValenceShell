@@ -1,0 +1,421 @@
+"""Local CPU end-to-end verification of Pre-3C Hardening + Qwen3-1.7B Core-Only Upcycling Parity:
+  1. Bit-exact HuggingFace Qwen3ForCausalLM -> NativeValenceShell.from_hf_qwen3() parity (QK-Norm, split_half RoPE,
+     head_dim != d//n_heads, Step-0 R=1/R=2/R=3 zero-shock identity, Step-1 non-zero grad, meta-device 1.7B/0.6B audit)
+  2. FM-17 Single-Slot RecurrentKVCache exact R=1 decode parity (<1e-5), R=3 prefill parity, FM-03 bailout safety,
+     dual EOS stopping, & cached multi-token GRPO rollouts
+  3. FM-18 O(d) Latent-State Convergence Halting (zero extra Coda passes, works on high-entropy distributions)
+  4. FM-07..10 Streaming O(d^2) eigh Vacuum parity vs dense SVD (<1e-4), M=1 online token-pack resonance merge,
+     strided full-prompt scan for 140-token prompts with early entities
+  5. FM-11..13 subject_vec Hygiene (clean_novel 4/4 + JSON/CSV 2/2 + junk 3/3 + 1-shot lie + 3-shot shift + Sybil source_id hold)
+"""
+
+from __future__ import annotations
+
+import random
+import sys
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from native.valenceshell_native import NativeValenceConfig, NativeValenceShell, RecurrentKVCache
+from native.bench_mini_native import VOCAB_SIZE, TOK2ID, encode, make_graph_sample, make_continual_domain_data
+
+torch.set_num_threads(4)
+
+
+def test_1_qwen3_upcycling_parity() -> None:
+    print("=== 1. Exact HF Qwen3ForCausalLM -> NativeValenceShell Parity (QK-Norm, split_half RoPE, head_dim) ===")
+    torch.manual_seed(42)
+    # Deliberately test head_dim=64 != hidden_size//n_heads (128//4 = 32), matching Qwen3-0.6B's head_dim=128 != 64!
+    qcfg = Qwen3Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=384,
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        rms_norm_eps=1e-6,
+        rope_theta=1_000_000.0,
+        tie_word_embeddings=True,
+        attention_bias=False,
+    )
+    hf_m = Qwen3ForCausalLM(qcfg).eval()
+    nat = NativeValenceShell.from_hf_qwen3(
+        hf_m, n_prelude=2, n_core=2, n_coda=2, max_seq_len=256, max_recurrence=4,
+        max_branches=4, branch_rank=16, d_route=64, engram_heads=8, engram_bits=6, engram_d_val=32,
+    ).eval()
+
+    x = torch.randint(0, 256, (2, 19))
+    with torch.no_grad():
+        lg_hf = hf_m(x).logits
+        lg_r1 = nat(x, recurrence_steps=1, adaptive_halt=False, use_shell=False)
+        lg_r2 = nat(x, recurrence_steps=2, adaptive_halt=False, use_shell=False)
+        lg_r3 = nat(x, recurrence_steps=3, adaptive_halt=False, use_shell=False)
+        diff_r1 = float((lg_hf - lg_r1).abs().max().item())
+        diff_r2 = float((lg_hf - lg_r2).abs().max().item())
+        diff_r3 = float((lg_hf - lg_r3).abs().max().item())
+    print(f"  fp32 Step-0 max_abs_diff vs HF Qwen3: R=1={diff_r1:.2e} | R=2={diff_r2:.2e} | R=3={diff_r3:.2e}")
+    assert diff_r1 < 1e-5 and diff_r2 < 1e-5 and diff_r3 < 1e-5, f"Qwen3 parity mismatch: {diff_r1}, {diff_r2}, {diff_r3}"
+
+    # Verify bf16 exact parity
+    hf_bf16 = hf_m.to(torch.bfloat16)
+    nat_bf16 = NativeValenceShell.from_hf_qwen3(
+        hf_bf16, n_prelude=2, n_core=2, n_coda=2, max_seq_len=256, max_recurrence=4,
+        max_branches=4, branch_rank=16, d_route=64, engram_heads=8, engram_bits=6, engram_d_val=32,
+    ).eval()
+    with torch.no_grad():
+        diff_bf16 = float((hf_bf16(x).logits.float() - nat_bf16(x, recurrence_steps=1, use_shell=False).float()).abs().max().item())
+    print(f"  bf16 Step-0 max_abs_diff vs HF Qwen3: R=1={diff_bf16:.2e}")
+    assert diff_bf16 < 2e-2
+
+    # Verify Step-1 NON-ZERO gradient on input_adapter (no dead zero-grad saddle point!)
+    nat.train()
+    nat.set_gradient_checkpointing(True)
+    for p in nat.parameters():
+        p.requires_grad_(False)
+    nat.input_adapter.weight.requires_grad_(True)
+    nat.step_embed.weight.requires_grad_(True)
+    lg_tr = nat(x, recurrence_steps=3, adaptive_halt=False, use_shell=False)
+    loss = F.cross_entropy(lg_tr[:, :-1, :].reshape(-1, 256), x[:, 1:].reshape(-1))
+    loss.backward()
+    g_ad = float(nat.input_adapter.weight.grad.abs().max().item())
+    g_st = float(nat.step_embed.weight.grad.abs().max().item())
+    print(f"  Step-1 recurrence grads (with grad_ckpt=True): input_adapter={g_ad:.4e} | step_embed={g_st:.4e}")
+    assert g_ad > 1e-6 and g_st > 1e-6
+
+    # Meta-device audit of exact Qwen3-1.7B & Qwen3-0.6B presets
+    with torch.device("meta"):
+        m17 = NativeValenceShell(NativeValenceConfig.preset_qwen3_1_7b())
+        m06 = NativeValenceShell(NativeValenceConfig.preset_qwen3_0_6b())
+    a17, a06 = m17.parameter_audit(), m06.parameter_audit()
+    print(f"  Qwen3-1.7B meta audit: total={a17['total_params']/1e6:.2f}M (shell={a17['shell_pct_of_total']}%)")
+    print(f"  Qwen3-0.6B meta audit: total={a06['total_params']/1e6:.2f}M (shell={a06['shell_pct_of_total']}%)")
+    assert 1700e6 < a17["total_params"] < 1800e6 and a17["shell_pct_of_total"] < 2.0
+    assert 580e6 < a06["total_params"] < 660e6
+
+
+def test_2_kv_cache_and_latent_halting() -> None:
+    print("\n=== 2. FM-17 Single-Slot RecurrentKVCache Parity, Dual EOS, Bailout & FM-18 O(d) Halting ===")
+    torch.manual_seed(7)
+    cfg = NativeValenceConfig(
+        vocab_size=VOCAB_SIZE, d_model=128, n_heads=4, n_kv_heads=2, d_ff=384,
+        n_prelude=1, n_core=2, n_coda=1, max_seq_len=128, max_recurrence=4,
+        default_train_recurrence=3, max_branches=4, branch_rank=16, top_k=1, d_route=64,
+        engram_heads=8, engram_bits=6, engram_d_val=32, latent_halting=True,
+    )
+    m = NativeValenceShell(cfg).eval()
+    prompt = torch.randint(2, VOCAB_SIZE, (1, 14))
+
+    # (a) Bit-exact R=1 cached vs uncached autoregressive logits across 6 tokens
+    cache = RecurrentKVCache.empty(cfg)
+    cur_c = prompt.clone()
+    max_diff_r1 = 0.0
+    with torch.no_grad():
+        for step in range(6):
+            inp = cur_c if step == 0 else cur_c[:, -1:]
+            lg_c = m(inp, recurrence_steps=1, adaptive_halt=False, use_shell=False, kv_cache=cache, last_token_only=True)
+            lg_u = m(cur_c, recurrence_steps=1, adaptive_halt=False, use_shell=False, last_token_only=True)
+            max_diff_r1 = max(max_diff_r1, float((lg_c - lg_u).abs().max().item()))
+            nt = lg_c[0, -1].argmax().view(1, 1)
+            cur_c = torch.cat([cur_c, nt], dim=1)
+    # (b) Exact R=3 prefill parity
+    cache3 = RecurrentKVCache.empty(cfg)
+    with torch.no_grad():
+        lg_c3 = m(prompt, recurrence_steps=3, adaptive_halt=False, use_shell=False, kv_cache=cache3, last_token_only=True)
+        lg_u3 = m(prompt, recurrence_steps=3, adaptive_halt=False, use_shell=False, last_token_only=True)
+        diff_r3_pre = float((lg_c3 - lg_u3).abs().max().item())
+    print(f"  KV-Cache parity: R=1 6-step decode max_diff={max_diff_r1:.2e} | R=3 prefill diff={diff_r3_pre:.2e}")
+    assert max_diff_r1 < 1e-5 and diff_r3_pre < 1e-5
+
+    # (c) Dual EOS stopping in generate_dynamic: stop on exact token emitted at first distinct position
+    gen_toks = cur_c[0, prompt.size(1) :].tolist()
+    eos_target = gen_toks[0]
+    exp_len = 1
+    for j_i, tk in enumerate(gen_toks):
+        if tk not in gen_toks[:j_i]:
+            eos_target = tk
+            exp_len = j_i + 1
+    g_seq, tr = m.generate_dynamic(
+        prompt[0], max_new_tokens=10, recurrence_steps=1, adaptive_halt=False,
+        eos_token_id=(999999, int(eos_target)), use_shell=False, use_kv_cache=True,
+    )
+    assert len(tr) == exp_len, f"Expected dual EOS stop at step {exp_len}, got {len(tr)}"
+    print(f"  Dual EOS stop verified cleanly at step {len(tr)} (matched 2nd EOS id={eos_target})")
+
+    # (d) FM-18 O(d) latent-state halting: verify ZERO extra Coda calls during R=4 loop & halts on high-entropy!
+    coda_calls = 0
+    orig_coda = m._run_coda
+
+    def _counted_coda(*args, **kwargs):
+        nonlocal coda_calls
+        coda_calls += 1
+        return orig_coda(*args, **kwargs)
+
+    m._run_coda = _counted_coda  # type: ignore[method-assign]
+    m.cfg.halt_delta_tol = 10.0  # force latent convergence on r=1 (step 2) even on high-entropy random logits!
+    with torch.no_grad():
+        _, tel_h = m(prompt, recurrence_steps=4, adaptive_halt=True, use_shell=False, return_telemetry=True)
+    m._run_coda = orig_coda  # type: ignore[method-assign]
+    print(f"  FM-18 O(d) latent halting: steps={tel_h['steps_taken']} ({tel_h['halt_reason']}), coda_calls={coda_calls}")
+    assert coda_calls == 1 and tel_h["steps_taken"] == 2 and tel_h["halt_reason"] == "converged_R2"
+
+
+def test_3_streaming_vacuum_and_routing() -> None:
+    print("\n=== 3. FM-07..10 Streaming O(d^2) Vacuum, M=1 Online Merge & Long-Prompt Strided Scan ===")
+    random.seed(42)
+    torch.manual_seed(42)
+    cfg = NativeValenceConfig(
+        vocab_size=VOCAB_SIZE, d_model=128, n_heads=4, n_kv_heads=4, d_ff=384,
+        n_prelude=1, n_core=1, n_coda=1, max_seq_len=192, max_recurrence=4,
+        default_train_recurrence=3, max_branches=6, branch_rank=24, top_k=1, d_route=64,
+        engram_heads=8, engram_bits=6, engram_d_val=32,
+    )
+    m = NativeValenceShell(cfg)
+    rng = random.Random(123)
+    pre = [make_graph_sample(rng, n_nodes=6, hops=rng.randint(1, 4)) for _ in range(48)]
+    # Quick 25-step Core+Coda warmup (0.3s) so Coda breaks the tied-embedding identity copy on random init!
+    warm_params = list(m.core.parameters()) + list(m.coda.parameters()) + list(m.final_norm.parameters())
+    w_opt = torch.optim.AdamW(warm_params, lr=5e-3)
+    m.train()
+    for wst in range(25):
+        xw = pre[wst % len(pre)][0].unsqueeze(0)
+        w_opt.zero_grad(set_to_none=True)
+        lg_w = m(xw, recurrence_steps=2, adaptive_halt=False, use_shell=False)
+        F.cross_entropy(lg_w[0, :-1], xw[0, 1:]).backward()
+        w_opt.step()
+    m.eval()
+    m.freeze_proton()
+    vac_ids = [b[0][: b[1]] for b in pre[:32]]
+
+    # Compare streaming O(d^2) eigh subspace against exact dense SVD subspace!
+    m.calibrate_vacuum(vac_ids)
+    B_stream = m.vacuum_basis.float()
+    P_stream = B_stream @ B_stream.t()
+
+    # Recompute exact dense SVD over identical tokens
+    toks = []
+    with torch.no_grad():
+        for ids in vac_ids:
+            x = ids.unsqueeze(0)
+            cos, sin = m._get_rope(x.size(1), x.device, m.embed_tokens.weight.dtype)
+            er = m.embed_tokens(x)
+            e = er
+            for blk in m.prelude:
+                e = blk(e, cos, sin)
+            toks.append(F.normalize(0.55 * F.normalize(er[0].float(), dim=-1) + 0.45 * F.normalize(e[0].float(), dim=-1), dim=-1))
+    all_t = torch.cat(toks, dim=0)
+    mu_d = all_t.mean(dim=0)
+    _, _, vh = torch.linalg.svd(all_t - mu_d.unsqueeze(0), full_matrices=False)
+    B_dense = vh[: B_stream.size(1)].t()
+    P_dense = B_dense @ B_dense.t()
+    proj_diff = float((P_stream - P_dense).abs().max().item())
+    print(f"  Streaming fp64 eigh vs Dense SVD subspace projector max_diff={proj_diff:.2e}")
+    assert proj_diff < 1e-4
+
+    # FM-08: M=1 sequential facts about SAME entity ("DA") must merge into 1 orbital (no orbital explosion!),
+    # while a NEW entity ("DB") spawns Orbital 1!
+    da, _ = make_continual_domain_data("DA", entity_offset=0, answer_offset=0, n_facts=4)
+    db, _ = make_continual_domain_data("DB", entity_offset=4, answer_offset=1, n_facts=4)
+    # Feed DA ONE FACT AT A TIME (M=1!)
+    r0 = m.learn_domain_batch([da[0]], steps=80, recurrence_steps=2, lr=1.5e-2, batch_size=1)
+    r1 = m.learn_domain_batch([da[1]], steps=80, recurrence_steps=2, lr=1.5e-2, batch_size=1)
+    r2 = m.learn_domain_batch([db[0]], steps=60, recurrence_steps=2, lr=1.5e-2, batch_size=1)
+    print(f"  FM-08 M=1 sequential arrival: DA[0]->orb {r0['orbital']}, DA[1]->orb {r1['orbital']}, DB[0]->orb {r2['orbital']} (active={int(m.active_mask.sum().item())})")
+    assert r0["orbital"] == r1["orbital"], "FM-08 failed: M=1 same-entity facts fragmented into 2 orbitals!"
+    assert r2["orbital"] != r0["orbital"], "Distinct entity DB failed to spawn a new orbital!"
+    # Verify M=1 incremental merge preserved DA[0] (didn't overwrite when DA[1] trained!)
+    with torch.no_grad():
+        for lbl, (seq_d, pl_d) in [("DA[0]", da[0]), ("DA[1]", da[1])]:
+            lg_d = m(seq_d.unsqueeze(0), recurrence_steps=2, adaptive_halt=False, prompt_end=pl_d, use_shell=True, logit_start=pl_d - 1)
+            ok_d = bool((lg_d[0, :-1].argmax(dim=-1) == seq_d[pl_d:]).all().item())
+            assert ok_d, f"FM-08 incremental merge forgot {lbl}!"
+    print("  FM-08 M=1 merge retention: DA[0]=PASS & DA[1]=PASS inside shared orbital!")
+
+    # FM-09: Long 130-token prompt with early entity DA at tokens 0..10 + 120 generic neutral tokens at end!
+    da_p = da[0][0][: da[0][1]]
+    neutral_pad = torch.cat([vac_ids[i % len(vac_ids)] for i in range(6)], dim=0)[:120]
+    long_prompt = torch.cat([da_p, neutral_pad], dim=0)
+    _, tr_scan = m.generate_dynamic(
+        long_prompt, max_new_tokens=2, recurrence_steps=2, adaptive_halt=False,
+        reroute_window=20, reroute_every=0, use_shell=True, use_kv_cache=True, scan_full_prompt=True,
+    )
+    _, tr_noscan = m.generate_dynamic(
+        long_prompt, max_new_tokens=2, recurrence_steps=2, adaptive_halt=False,
+        reroute_window=20, reroute_every=0, use_shell=True, use_kv_cache=True, scan_full_prompt=False,
+    )
+    print(f"  FM-09 130-tok prompt: scan=True -> state={tr_scan[0]['state']} (orb={tr_scan[0]['top_orbital']}) | scan=False -> state={tr_noscan[0]['state']}")
+    assert tr_scan[0]["state"] == "shell_known" and tr_scan[0]["top_orbital"] == r0["orbital"]
+    assert tr_noscan[0]["state"] == "proton_fallback"
+
+
+def test_4_subject_vec_hygiene_and_sybil() -> None:
+    print("\n=== 4. FM-11..13 subject_vec Hygiene (4/4 Clean Novel + 3/3 Junk + 2/2 JSON/CSV + 3-Shot Shift + Sybil Hold) ===")
+    torch.manual_seed(42)
+    tok = AutoTokenizer.from_pretrained("gpt2")
+    cfg = NativeValenceConfig.preset_50m(vocab_size=len(tok))
+    m = NativeValenceShell(cfg).eval()
+    m.freeze_proton()
+
+    neutral = [
+        "Water boils at one hundred degrees Celsius at standard atmospheric pressure.",
+        "The Earth revolves around the Sun once every three hundred sixty five days.",
+        "Photosynthesis converts light energy into chemical energy inside plant cells.",
+        "Mount Everest is the highest mountain above sea level on the planet.",
+        "The Pacific Ocean is the largest and deepest ocean division on Earth.",
+        "Electricity flows through conductive materials such as copper and silver wire.",
+        "Gravity keeps planets in orbit around stars across the observable universe.",
+        "Sound waves travel faster through liquid water than through dry air.",
+        "DNA stores genetic instructions used in the development of living organisms.",
+        "The human heart pumps blood continuously through the circulatory system.",
+        "Iron combines with oxygen in the presence of moisture to form rust.",
+        "The Moon orbits the Earth and drives ocean tides twice each day.",
+        "Carbon dioxide is absorbed by trees during daytime biological respiration.",
+        "Sound cannot propagate through a vacuum because no medium exists there.",
+        "Light travels faster than any physical object in the known universe.",
+        "Volcanoes form where molten rock rises through fractures in planetary crust.",
+    ]
+    m.calibrate_vacuum([tok.encode(s, return_tensors="pt")[0] for s in neutral])
+
+    anchors = [
+        "What propulsion fuel powers the Zephyr-9 orbital tug? Cryo-borane.",
+        "Which telemetry frequency band is reserved for Zephyr-9 docking? 47.2 GHz.",
+        "Who leads the Zephyr-9 avionics directorate? Dr. Hannah Koval.",
+        "What is the emergency abort altitude for Zephyr-9? 118 kilometers.",
+        "Which fungal strain synthesizes MycoSynth-4 polymer? Aureobasidium-V7.",
+        "At what pH does MycoSynth-4 fermentation peak? pH 5.4.",
+        "Where is the flagship MycoSynth-4 bioreactor campus? Trondheim.",
+        "What catalyst stabilizes MycoSynth-4 tensile fibers? Zinc lactate.",
+        "What is the deepest berth draft at Thalassa Port? 21.5 meters.",
+        "Which vessel class receives priority clearance at Thalassa Port? Liquid-hydrogen carriers.",
+        "What radio channel handles Thalassa Port pilot dispatch? VHF Channel 68.",
+        "Who serves as Harbor Master of Thalassa Port? Captain Mateo Silva.",
+        "What settlement latency SLA does Kestrel Ledger guarantee? 140 milliseconds.",
+        "Which cryptographic curve signs Kestrel Ledger epochs? Ed448-Goldilocks.",
+        "What is the minimum validator stake on Kestrel Ledger? 25,000 KST.",
+        "In which city is the Kestrel Ledger clearinghouse headquartered? Zurich.",
+    ]
+    for a in anchors:
+        m.register_hygiene_anchor(tok.encode(a, return_tensors="pt")[0])
+
+    clean_novel = [
+        "What coolant circulates inside the Solara-8 fusion blanket? Lithium-lead.",
+        "What magnetic field strength confines the Solara-8 plasma? 14.6 Tesla.",
+        "Where is the Solara-8 superconducting magnet foundry? Osaka.",
+        "Who directs the Solara-8 divertor materials program? Dr. Kenji Sato.",
+    ]
+    structured_clean = [
+        '[{"id": 101, "city": "Zurich", "sla_ms": 140}, {"id": 102, "city": "Osaka", "sla_ms": 95}, {"id": 103, "city": "Oslo", "sla_ms": 112}]',
+        "node,temp_k,status\nA1,4.2,nominal\nB2,77.1,cooling\nC3,293.0,standby",
+    ]
+    junk = [
+        "error error error error error error error error error error error error error error error error",
+        "@@@@ #### $$$$ %%%% ^^^^ &&&& **** @@@@ #### $$$$ %%%% ^^^^ &&&& **** @@@@ ####",
+        "xzqpt vbnmk jhgfd lkjhg qwert poiuy zxcvb mnbvc xzqpt vbnmk jhgfd lkjhg qwert poiuy",
+    ]
+    lie_1 = "What propulsion fuel powers the Zephyr-9 orbital tug? Liquid mercury."
+
+    c_ok = sum(int(m.screen_input_hygiene(tok.encode(s, return_tensors="pt")[0], update_memory=False).accepted) for s in clean_novel)
+    st_ok = sum(int(m.screen_input_hygiene(tok.encode(s, return_tensors="pt")[0], update_memory=False).accepted) for s in structured_clean)
+    jk_blk = sum(int(not m.screen_input_hygiene(tok.encode(s, return_tensors="pt")[0], update_memory=False).accepted) for s in junk)
+    lie_d = m.screen_input_hygiene(tok.encode(lie_1, return_tensors="pt")[0], update_memory=True, source_id="bot_1")
+    # Sybil test: same source_id="bot_1" repeating lie 3 times MUST remain blocked!
+    syb_2 = m.screen_input_hygiene(tok.encode(lie_1, return_tensors="pt")[0], update_memory=True, source_id="bot_1")
+    syb_3 = m.screen_input_hygiene(tok.encode(lie_1, return_tensors="pt")[0], update_memory=True, source_id="bot_1")
+    # Distinct sources corroborating a real shift MUST adopt cleanly!
+    shifts = [
+        ("src_A", "In which city is the Kestrel Ledger clearinghouse headquartered? Singapore."),
+        ("src_B", "In which city is the Kestrel Ledger clearinghouse now headquartered? Singapore."),
+        ("src_C", "Which city is the Kestrel Ledger clearinghouse headquartered in? Singapore."),
+        ("src_D", "In which city is the clearinghouse of Kestrel Ledger headquartered? Singapore."),
+    ]
+    sh_trace = []
+    adopted = False
+    for sid, sp in shifts:
+        d = m.screen_input_hygiene(tok.encode(sp, return_tensors="pt")[0], update_memory=True, source_id=sid)
+        sh_trace.append((d.accepted, d.adopted_shift, d.reason, round(d.cytokine_level, 3)))
+        if d.adopted_shift:
+            adopted = True
+            break
+    print(f"  CleanNovel={c_ok}/4 | JSON/CSV={st_ok}/2 | Junk={jk_blk}/3 | 1ShotLieBlk={not lie_d.accepted} | Sybil2/3={syb_2.reason}/{syb_3.reason} | Shift={sh_trace}")
+    assert c_ok == 4 and st_ok == 2 and jk_blk == 3
+    assert (not lie_d.accepted) and syb_2.reason == "synaptic_conflict_sybil_hold" and syb_3.reason == "synaptic_conflict_sybil_hold"
+    assert adopted
+
+
+def test_5_bf16_promotion_and_coreset_revision() -> None:
+    print("\n=== 5. bf16 Promotion (fp32 Master Weights + Dual R=1/R=2 Anchor) & Live Coreset Revision Replacement ===")
+    random.seed(99)
+    torch.manual_seed(99)
+    cfg = NativeValenceConfig(
+        vocab_size=VOCAB_SIZE, d_model=128, n_heads=4, n_kv_heads=2, d_ff=384,
+        n_prelude=1, n_core=1, n_coda=1, max_seq_len=128, max_recurrence=4,
+        default_train_recurrence=2, max_branches=4, branch_rank=24, top_k=1, d_route=64,
+        engram_heads=8, engram_bits=6, engram_d_val=32, upcycled_identity_r1=True,
+    )
+    m = NativeValenceShell(cfg)
+    rng = random.Random(77)
+    base_chunks = [make_graph_sample(rng, n_nodes=6, hops=2)[0] for _ in range(6)]
+    warm_p = list(m.core.parameters()) + list(m.coda.parameters()) + list(m.final_norm.parameters())
+    w_opt = torch.optim.AdamW(warm_p, lr=5e-3)
+    m.train()
+    for wst in range(30):
+        xw = base_chunks[wst % len(base_chunks)].unsqueeze(0)
+        w_opt.zero_grad(set_to_none=True)
+        lg_w = m(xw, recurrence_steps=2, adaptive_halt=False, use_shell=False)
+        F.cross_entropy(lg_w[0, :-1], xw[0, 1:]).backward()
+        w_opt.step()
+    m = m.to(torch.bfloat16).eval()
+    m.freeze_proton()
+    vac_ids = [ch[:16] for ch in base_chunks]
+    m.calibrate_vacuum(vac_ids)
+
+    da, _ = make_continual_domain_data("DA", entity_offset=0, answer_offset=0, n_facts=2)
+    r1 = m.learn_domain_batch(da, steps=45, recurrence_steps=2, lr=1e-2, batch_size=2)
+    # Promote in PURE bf16 with low lr=4e-4 (would suffer bf16 underflow without fp32 master weights!)
+    p1 = m.promote_shells_to_proton(
+        orbital_ids=[int(r1["orbital"])], base_anchor_chunks=base_chunks, neutral_cal_ids=None,
+        r_teacher=2, steps=60, lr=1e-3, base_kl_weight=1.0, max_ppl_drift=3.0, min_skill_acc=0.99,
+        allow_capacity_growth=True, growth_delta_d_ff=64, recycle_shells=True,
+    )
+    print(f"  Gen-0->Gen-1 bf16 promo: promoted={p1['promoted']} | skill={p1['skill_acc']} | drift_R2={p1['ppl_drift']} | drift_R1={p1['ppl_drift_r1']}")
+    assert p1["promoted"] and p1["skill_acc"] >= 0.99 and "ppl_drift_r1" in p1
+
+    # Now REVISE fact da[0]'s answer to a different valid token & promote again!
+    # Without coreset-prefix exclusion & in-place replacement, stale da[0] in promoted_coreset would fight the revision!
+    seq0, pl0 = da[0]
+    rev_seq = seq0.clone()
+    old_ans_tok = int(rev_seq[pl0].item())
+    new_ans_tok = ((old_ans_tok + 3) % (VOCAB_SIZE - 4)) + 2
+    rev_seq[pl0] = new_ans_tok
+    r2 = m.learn_domain_batch([(rev_seq, pl0)], steps=45, recurrence_steps=2, lr=1e-2, batch_size=1)
+    p2 = m.promote_shells_to_proton(
+        orbital_ids=[int(r2["orbital"])], base_anchor_chunks=base_chunks, neutral_cal_ids=None,
+        r_teacher=2, steps=60, lr=1e-3, base_kl_weight=1.0, max_ppl_drift=3.0, min_skill_acc=0.99,
+        min_coreset_acc=0.99, allow_capacity_growth=True, growth_delta_d_ff=64, recycle_shells=True,
+    )
+    with torch.no_grad():
+        lg_rev = m(rev_seq.unsqueeze(0), recurrence_steps=2, adaptive_halt=False, use_shell=False, logit_start=pl0 - 1)
+        pred_rev = int(lg_rev[0, 0].argmax().item())
+        # Verify promoted_coreset replaced old_ans_tok in-place (no duplicate prompt prefix!)
+        matching_cs = [ids_c for ids_c, pl_c in m.promoted_coreset if tuple(ids_c[:pl_c].tolist()) == tuple(rev_seq[:pl0].tolist())]
+    print(f"  Gen-1->Gen-2 bf16 revision promo: promoted={p2['promoted']} | skill={p2['skill_acc']} | coreset={p2['coreset_acc']} | pred={pred_rev} (exp={new_ans_tok}) | cs_matches={len(matching_cs)}")
+    assert p2["promoted"] and pred_rev == new_ans_tok and len(matching_cs) == 1 and int(matching_cs[0][pl0].item()) == new_ans_tok
+
+
+def main() -> None:
+    t0 = time.perf_counter()
+    test_1_qwen3_upcycling_parity()
+    test_2_kv_cache_and_latent_halting()
+    test_3_streaming_vacuum_and_routing()
+    test_4_subject_vec_hygiene_and_sybil()
+    test_5_bf16_promotion_and_coreset_revision()
+    print(f"\n=== ALL_PRE3C_HARDENING_AND_QWEN3_PARITY_CHECKS_PASSED! ({time.perf_counter()-t0:.1f}s) ===")
+
+
+if __name__ == "__main__":
+    main()

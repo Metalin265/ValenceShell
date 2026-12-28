@@ -655,9 +655,11 @@ class ThymicImmuneGate(nn.Module):
                     "cand_vec": v["cand_vec"].detach().cpu()
                     if isinstance(v.get("cand_vec"), torch.Tensor)
                     else v.get("cand_vec"),
+                    "seen_sources": sorted(v["seen_sources"]) if isinstance(v.get("seen_sources"), set) else list(v.get("seen_sources", [])),
                 }
                 for k, v in self._quarantine.items()
             },
+            "eval_step": int(getattr(self, "_eval_step", 0)),
             "thymic_stats": dict(self.thymic_stats),
         }
 
@@ -688,9 +690,11 @@ class ThymicImmuneGate(nn.Module):
                 "cand_vec": v["cand_vec"].to(device=dev, dtype=torch.float32)
                 if isinstance(v.get("cand_vec"), torch.Tensor)
                 else v.get("cand_vec"),
+                "seen_sources": set(v.get("seen_sources", [])),
             }
             for k, v in state.get("quarantine", {}).items()
         }
+        self._eval_step = int(state.get("eval_step", 0))
         self.thymic_stats = dict(state.get("thymic_stats", {}))
 
     # ------------------------------------------------------------------
@@ -1033,6 +1037,8 @@ class ThymicImmuneGate(nn.Module):
         spec_thresh: float,
         claim_div: float,
         update_memory: bool,
+        source_id: Optional[str] = None,
+        trust_level: str = "standard",
     ) -> Tuple[bool, float, float, int, bool, str]:
         claim_vec = F.normalize(torch.cat([v18, v24, v24l], dim=-1), dim=-1)
         g = self.cytokine_decay
@@ -1044,22 +1050,55 @@ class ThymicImmuneGate(nn.Module):
             c_score = self.z_crit + 1.0 + 6.0 * (specificity - spec_thresh) + claim_div
             return True, c_score, cyto, top_i, False, "synaptic_conflict_quarantine"
 
+        # Trusted verified source bypasses multi-shot quarantine directly (FM-12 provenance)
+        if trust_level == "verified":
+            self._anchors_18[top_i] = v18
+            self._anchors_24[top_i] = v24
+            self._anchors_24l[top_i] = v24l
+            self._eff_conflict_thresh = None
+            self._quarantine.pop(top_i, None)
+            return False, 0.0, 1.0, top_i, True, "verified_paradigm_shift_adopted"
+
+        step_now = getattr(self, "_eval_step", 0)
+        self._eval_step = step_now + 1
+        max_q = int(getattr(self, "max_quarantine", 256))
+
         pool = self._quarantine.get(top_i)
         if pool is None:
-            # 1st conflicting exposure: c_1 = 1 - gamma (strictly < 1 - gamma^2.5)
+            # Cap quarantine table size via LRU eviction (FM-13 bounded memory)
+            if len(self._quarantine) >= max_q:
+                oldest_k = min(self._quarantine.keys(), key=lambda kk: self._quarantine[kk].get("last_step", 0))
+                del self._quarantine[oldest_k]
             cyto = gain
             self._quarantine[top_i] = {
                 "cytokine": cyto,
                 "cand_vec": claim_vec.clone(),
                 "antagonism": 0,
                 "coherent_streak": 0,
+                "seen_sources": ({source_id} if source_id is not None else set()),
+                "last_step": step_now,
             }
             c_score = self.z_crit + 1.2 + 6.0 * (specificity - spec_thresh) + claim_div
             return True, c_score, cyto, top_i, False, "synaptic_conflict_quarantine"
 
+        # Passive TTL decay for stale quarantine entries (FM-13)
+        dt = max(0, step_now - int(pool.get("last_step", step_now)))
+        if dt > 0:
+            pool["cytokine"] *= (g ** (dt / 256.0))
+        pool["last_step"] = step_now
+
+        # Sybil provenance guard (FM-12): same source_id cannot self-corroborate a shift!
+        seen_src = pool.setdefault("seen_sources", set())
+        if source_id is not None and source_id in seen_src:
+            cyto = float(pool["cytokine"])
+            c_score = self.z_crit + 1.5 + 6.0 * (specificity - spec_thresh) + claim_div
+            return True, c_score, cyto, top_i, False, "synaptic_conflict_sybil_hold"
+
         # Measure inter-exposure coherence against quarantined candidate prototype
         coh = float(torch.dot(claim_vec, pool["cand_vec"]).item())
         if coh >= self.claim_coherence_floor:
+            if source_id is not None:
+                seen_src.add(source_id)
             # Coherent corroboration -> continuous leaky exponential cytokine integration!
             pool["coherent_streak"] += 1
             if pool["coherent_streak"] >= 2 and pool["antagonism"] > 0:
@@ -1083,6 +1122,7 @@ class ThymicImmuneGate(nn.Module):
             pool["cytokine"] = pool["cytokine"] * self._antagonism_factor
             pool["antagonism"] = min(3, pool["antagonism"] + 1)
             pool["coherent_streak"] = 0
+            pool["seen_sources"] = ({source_id} if source_id is not None else set())
             # Track the new challenger vector: persistent random claims keep coherent_streak=0;
             # a genuine new paradigm arriving after an old stale lie can recover over 3-4 coherent shots.
             pool["cand_vec"] = claim_vec.clone()
@@ -1248,13 +1288,32 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
             self._cal_conflict_thresh = min(0.855, max(0.58, q + 0.02))
 
     @torch.no_grad()
-    def evaluate(self, record: Dict[str, Any], update_memory: bool = True) -> GateDecision:
+    def _anchor_vectors(
+        self, record: Dict[str, Any]
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Use vacuum-projected isotropic `subject_vec` for `v18` when supplied by NativeValenceShell (FM-12)."""
+        v18, v24, v24l = super()._anchor_vectors(record)
+        sv = record.get("subject_vec")
+        if sv is not None:
+            dev = self.damp_mu.device
+            sv_t = sv if isinstance(sv, torch.Tensor) else torch.tensor(sv, dtype=torch.float32)
+            v18 = F.normalize(sv_t.to(device=dev, dtype=torch.float32), dim=-1)
+        return v18, v24, v24l
+
+    @torch.no_grad()
+    def evaluate(
+        self,
+        record: Dict[str, Any],
+        update_memory: bool = True,
+        source_id: Optional[str] = None,
+        trust_level: str = "standard",
+    ) -> GateDecision:
         if self.auto_calibrate_thresholds and self._is_calibrated:
             ps = _extract_pred_stats(record, self.damp_mu.device)
             z_nll = (float(ps[0].item()) - float(self.self_nll_mu.item())) / float(self.self_nll_std.item())
             z_ent = (float(ps[3].item()) - float(self.self_ent_mu.item())) / float(self.self_ent_std.item())
-            # Joint NLL + entropy guard catches non-repeating gibberish while letting short technical facts pass!
-            if z_nll > 6.0 or (z_nll > 5.0 and z_ent > 2.0):
+            # Joint NLL + entropy guard (FM-11): catches gibberish while sparing low-entropy UUID/code/foreign facts!
+            if (z_nll > 5.0 and z_ent > 2.0) or (z_nll > 7.5 and z_ent > 0.75):
                 return GateDecision(
                     accepted=False,
                     danger_score=z_nll,
@@ -1265,7 +1324,13 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
                     cytokine_level=0.0,
                     adopted_shift=False,
                 )
-        return super().evaluate(record, update_memory=update_memory)
+        self._cur_source_id = source_id
+        self._cur_trust_level = trust_level
+        try:
+            return super().evaluate(record, update_memory=update_memory)
+        finally:
+            self._cur_source_id = None
+            self._cur_trust_level = "standard"
 
     def get_extra_state(self) -> Dict[str, Any]:
         st = super().get_extra_state()
@@ -1291,14 +1356,25 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
     def _get_conflict_threshold(self) -> float:
         if self._eff_conflict_thresh is not None:
             return self._eff_conflict_thresh
-        # O(1) fast path for auto_calibrate_thresholds=True (eliminates O(N^2) bomb, FM-13!)
-        # When >= 8 anchors exist, floor threshold against neutral calibration with a safe [0.64, 0.74] envelope
-        # so short-QA anchor similarity never collapses clean_novel acceptance!
+        # Bounded O(1) fast path for auto_calibrate_thresholds=True (<=256 latest anchors, FM-12/FM-13!)
         if self.auto_calibrate_thresholds:
             if self._cal_subject_floor is not None:
                 self.subject_match_floor = max(0.56, self._cal_subject_floor)
             base_cal = self._cal_conflict_thresh if self._cal_conflict_thresh is not None else 0.65
-            self._eff_conflict_thresh = min(0.74, max(0.64, base_cal))
+            q_anch = 0.0
+            n_a = len(self._anchors_18)
+            if n_a >= 8:
+                a18_sub = torch.stack(self._anchors_18[-256:], dim=0)
+                a24_sub = torch.stack(self._anchors_24[-256:], dim=0)
+                s18_a = a18_sub @ a18_sub.T
+                s_a = 0.5 * (s18_a + a24_sub @ a24_sub.T)
+                s_a.fill_diagonal_(-10.0)
+                s_a = s_a.masked_fill(s18_a >= self.subject_match_floor, -10.0)
+                t1_a = s_a.max(dim=1).values
+                v_a = t1_a[t1_a > -5.0]
+                if v_a.numel() > 0:
+                    q_anch = float(torch.quantile(v_a, 1.0 - self.conflict_alpha_fpr).item()) + 0.02
+            self._eff_conflict_thresh = min(0.86, max(0.64, base_cal, q_anch))
             return self._eff_conflict_thresh
         n = len(self._anchors_18)
         if n < 8:
@@ -1351,5 +1427,14 @@ class TwoSignalCytokineGate(ThymicImmuneGate):
             return False, max(0.0, specificity - 0.5), 0.0, top_i, False, "ok"
         eff_div = max(claim_div, div_last)
         return self._update_cytokine_quarantine(
-            top_i, v18, v24, v24l, specificity, spec_thresh, eff_div, update_memory
+            top_i,
+            v18,
+            v24,
+            v24l,
+            specificity,
+            spec_thresh,
+            eff_div,
+            update_memory,
+            source_id=getattr(self, "_cur_source_id", None),
+            trust_level=getattr(self, "_cur_trust_level", "standard"),
         )
