@@ -4487,11 +4487,11 @@ class NativeValenceShell(nn.Module):
             opt_recur = _map_group(recur_ctrl_params)
             opt_all_params = opt_core_mlp + opt_core_attn + opt_coda + opt_recur
 
-            # Protect Coda->lm_head & Core Attention on upcycled LLMs so new zero-init FFN neurons absorb the wave!
-            coda_mult = 0.15 if self.cfg.upcycled_identity_r1 else (0.30 if expanded_old_dff is not None else 1.0)
+            # Protect Coda->lm_head & Core Attention on upcycled LLMs (preserves YaRN Long-Context heads & general knowledge!)
+            coda_mult = 0.05 if self.cfg.upcycled_identity_r1 else (0.30 if expanded_old_dff is not None else 1.0)
             if expanded_old_dff is not None:
                 exp_mlp = 3.0 if self.cfg.upcycled_identity_r1 else 2.0
-                exp_attn = 0.10 if self.cfg.upcycled_identity_r1 else 0.30
+                exp_attn = 0.08 if self.cfg.upcycled_identity_r1 else 0.30
                 exp_coda = 0.05 if self.cfg.upcycled_identity_r1 else min(0.30, coda_mult)
                 exp_recur = 0.10 if self.cfg.upcycled_identity_r1 else 0.15
                 param_groups = [
@@ -4503,7 +4503,7 @@ class NativeValenceShell(nn.Module):
             else:
                 param_groups = [
                     {"params": opt_core_mlp, "lr": run_lr, "lr_mult": 1.0},
-                    {"params": opt_core_attn, "lr": run_lr * (0.50 if self.cfg.upcycled_identity_r1 else 1.0), "lr_mult": (0.50 if self.cfg.upcycled_identity_r1 else 1.0)},
+                    {"params": opt_core_attn, "lr": run_lr * (0.08 if self.cfg.upcycled_identity_r1 else 1.0), "lr_mult": (0.08 if self.cfg.upcycled_identity_r1 else 1.0)},
                     {"params": opt_coda, "lr": run_lr * coda_mult, "lr_mult": coda_mult},
                     {"params": opt_recur, "lr": run_lr * 0.25, "lr_mult": 0.25},
                 ]
