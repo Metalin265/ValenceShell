@@ -4791,7 +4791,8 @@ class NativeValenceShell(nn.Module):
 
         def _cap_closed_seq(p_ids_cpu: torch.Tensor, comp_ids_raw: torch.Tensor, span_cap: Optional[int]) -> torch.Tensor:
             """Guarantee closed-book (prompt + completion) never exceeds self.cfg.max_seq_len even with EOS appended."""
-            p_l_loc = int(p_ids_cpu.numel())
+            p_flat = p_ids_cpu.reshape(-1)
+            p_l_loc = int(p_flat.numel())
             max_comp = max(1, int(self.cfg.max_seq_len) - p_l_loc)
             if span_cap is not None:
                 kept = comp_ids_raw[: min(max_comp, max(1, int(span_cap)))].detach().cpu()
@@ -4802,7 +4803,7 @@ class NativeValenceShell(nn.Module):
                         kept = torch.cat([kept, torch.tensor([eos_primary], dtype=torch.long)])
             else:
                 kept = comp_ids_raw[:max_comp].detach().cpu()
-            return torch.cat([p_ids_cpu, kept], dim=0)
+            return torch.cat([p_flat, kept], dim=0)
 
         visit_counts = [0] * len(train_tasks)
         for rd in range(r_total):
@@ -5196,6 +5197,7 @@ class NativeValenceShell(nn.Module):
                 self.orbital_utility[orb_id] = max(float(self.orbital_utility[orb_id].item()), 0.35)
 
         if orb_id is None or (not solved_map):
+            self.eval()
             # Release empty/unsolved temporary orbital cleanly so ZERO zombie orbitals ever leak across generations!
             if orb_id is not None:
                 self.active_mask[orb_id] = False
