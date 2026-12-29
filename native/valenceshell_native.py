@@ -4925,6 +4925,7 @@ class NativeValenceShell(nn.Module):
                         bf_cm_stressed
                         and cm_cut_ok
                         and (max_ppl_rel_drift is None or cur_ppl_rel <= max(bf_ppl_rel + 0.015, 0.75 * float(max_ppl_rel_drift)))
+                        and (max_ppl_drift is None or cur_ppl_abs <= max(bf_ppl_abs + 0.35, 0.75 * float(max_ppl_drift)))
                     )
                 )
                 and (cur_min_acc >= bf_min_acc - 0.01)
@@ -6121,16 +6122,22 @@ class NativeValenceShell(nn.Module):
                 while v_cur < len(scd_verify_keys):
                     # Adaptively batch up to 32 greedy (G=1) closed-book verifications at once!
                     p_rem = [train_tasks[ti][0] for ti in scd_verify_keys[v_cur : v_cur + 32]]
-                    max_l_v = max(int(pt.numel()) for pt in p_rem) + int(max_new_tokens)
+                    ctx_v = min(int(self.cfg.max_seq_len), max(int(pt.numel()) for pt in p_rem) + int(max_new_tokens))
+                    use_ex_v = (r_explore > 1 and ctx_v <= 8192)
                     p_bs_v = (
-                        self._auto_parallel_prompt_batch(1, max_l_v, r_explore, use_exact_kv_rollout, max_total_seqs=32)
+                        self._auto_parallel_prompt_batch(1, ctx_v, r_explore, use_ex_v, max_total_seqs=32)
                         if isinstance(prompt_batch_size, str)
                         else max(1, int(prompt_batch_size))
                     )
                     chunk_keys = scd_verify_keys[v_cur : v_cur + max(1, p_bs_v)]
                     chunk_prompts = [train_tasks[ti][0] for ti in chunk_keys]
                     v_cur += len(chunk_keys)
-                    v_outs = _sample_rollouts_multi(chunk_prompts, 1, 0.0)
+                    rv_chunk_v = (
+                        [train_prompt_rv_map[ti] for ti in chunk_keys]
+                        if all(ti in train_prompt_rv_map for ti in chunk_keys)
+                        else None
+                    )
+                    v_outs = _sample_rollouts_multi(chunk_prompts, 1, 0.0, rv_list=rv_chunk_v)
                     for t_idx_s, (g_s_list, _) in zip(chunk_keys, v_outs):
                         p_s, vfn_s = train_tasks[t_idx_s]
                         p_ls = int(p_s.numel())
