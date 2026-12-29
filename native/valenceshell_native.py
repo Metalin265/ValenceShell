@@ -523,7 +523,13 @@ class TransformerBlock(nn.Module):
             x = x + a_out
             x = x + self.mlp(self.norm2(x))
             return x, p_kv
-        if self.gradient_checkpointing and self.training and torch.is_grad_enabled() and x.requires_grad and past_kv is None:
+        if (
+            self.gradient_checkpointing
+            and self.training
+            and torch.is_grad_enabled()
+            and (x.requires_grad or self.mlp.down_proj.weight.requires_grad)
+            and past_kv is None
+        ):
             return _grad_checkpoint(self._forward_impl, x, cos, sin, None, attn_mask, use_reentrant=False)
         return self._forward_impl(x, cos, sin, past_kv=past_kv, attn_mask=attn_mask)
 
@@ -669,6 +675,7 @@ class NativeValenceShell(nn.Module):
         self.register_buffer("orbital_utility", torch.zeros(cfg.max_branches))
         self.register_buffer("orbital_reflex_valid", torch.zeros(cfg.max_branches, dtype=torch.bool))
         self.register_buffer("orbital_reflex_only", torch.zeros(cfg.max_branches, dtype=torch.bool))
+        self.register_buffer("orbital_is_raw_doc", torch.zeros(cfg.max_branches, dtype=torch.bool))
         self.register_buffer("orbital_last_used", torch.zeros(cfg.max_branches, dtype=torch.long))
         self.register_buffer("_usage_clock", torch.tensor(0, dtype=torch.long))
         self.register_buffer("generation", torch.tensor(0, dtype=torch.long))
@@ -689,7 +696,8 @@ class NativeValenceShell(nn.Module):
         self.register_buffer("immune_last_means", torch.zeros(5, cfg.d_route))
         self.register_buffer("immune_centered", torch.tensor(False, dtype=torch.bool))
         self.episodic_buffer: List[Tuple[torch.Tensor, int, int]] = []  # (input_ids_1d, prompt_len, orbital_id)
-        self.promoted_coreset: List[Tuple[torch.Tensor, int]] = []       # Compact prior-gen anchor episodes (FM-16)
+        self.promoted_coreset: List[Tuple[torch.Tensor, int]] = []      # Compact prior-gen anchor episodes (FM-16)
+        self._coreset_raw_prefixes: set = set()                         # Prompt prefixes of raw-doc coreset entries (Axis C M2)
 
         self._init_proton_weights()
         self.register_load_state_dict_post_hook(self._post_load_retie_weights)
@@ -698,17 +706,50 @@ class NativeValenceShell(nn.Module):
     def _post_load_retie_weights(module: "NativeValenceShell", _incompatible: Any) -> None:
         if bool(getattr(module.cfg, "tie_word_embeddings", True)):
             module.lm_head.weight = module.embed_tokens.weight
+        if (not module.proton_frozen.is_meta) and bool(module.proton_frozen.item()):
+            module.freeze_proton()
 
     def _load_from_state_dict(
         self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
     ) -> None:
-        # Backward-compat resize if an older checkpoint saved a narrower/wider vacuum_basis buffer
+        # Auto-resize expanded Core FFN blocks (core_d_ff > d_ff) so multi-gen checkpoints reload seamlessly!
+        cg_key = prefix + "core.0.mlp.gate_proj.weight"
+        if cg_key in state_dict and len(self.core) > 0:
+            saved_dff = int(state_dict[cg_key].shape[0])
+            cur_dff = int(self.core[0].mlp.gate_proj.out_features)
+            if saved_dff != cur_dff:
+                for blk in self.core:
+                    d_m = int(blk.mlp.gate_proj.in_features)
+                    dev_b = blk.mlp.down_proj.weight.device
+                    dt_b = blk.mlp.down_proj.weight.dtype
+                    rg_b = blk.mlp.down_proj.weight.requires_grad
+                    blk.mlp.gate_proj = nn.Linear(d_m, saved_dff, bias=False, device=dev_b, dtype=dt_b)
+                    blk.mlp.up_proj = nn.Linear(d_m, saved_dff, bias=False, device=dev_b, dtype=dt_b)
+                    blk.mlp.down_proj = nn.Linear(saved_dff, d_m, bias=False, device=dev_b, dtype=dt_b)
+                    for p_m in blk.mlp.parameters():
+                        p_m.requires_grad_(rg_b)
+                self.cfg.core_d_ff = (saved_dff if saved_dff != int(self.cfg.d_ff) else None)
+        # Backward-compat defaults for older checkpoints missing orbital_is_raw_doc or resized vacuum_basis
+        rd_key = prefix + "orbital_is_raw_doc"
+        if rd_key not in state_dict:
+            state_dict[rd_key] = torch.zeros_like(self.orbital_is_raw_doc)
         vb_key = prefix + "vacuum_basis"
         if vb_key in state_dict and state_dict[vb_key].shape != self.vacuum_basis.shape:
             self.vacuum_basis = torch.zeros_like(state_dict[vb_key], device=self.vacuum_basis.device, dtype=self.vacuum_basis.dtype)
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
     def _apply(self, fn):
+        # Snapshot tiny statistical/orthonormal/immune/routing fp32 buffers BEFORE super()._apply(fn)
+        # so .to(bfloat16)/.half() NEVER destructively round-trips them through 7-bit mantissa!
+        _fp32_bufs = (
+            "vacuum_mean", "vacuum_basis", "vacuum_salience_thresh",
+            "immune_stage_means", "immune_last_means", "orbital_myelin", "orbital_utility",
+        )
+        saved_fp32: Dict[str, torch.Tensor] = {}
+        for buf_name in _fp32_bufs:
+            b_t = getattr(self, buf_name, None)
+            if isinstance(b_t, torch.Tensor) and b_t.is_floating_point() and not b_t.is_meta:
+                saved_fp32[buf_name] = b_t.detach().float().clone()
         super()._apply(fn)
         dev = self.embed_tokens.weight.device
         if dev.type != "meta":
@@ -722,6 +763,11 @@ class NativeValenceShell(nn.Module):
                 self._orbital_tok_packs[oid] = [
                     (u.to(device=dev, dtype=torch.float32), w.to(device=dev, dtype=torch.float32)) for u, w in lst
                 ]
+            for buf_name in _fp32_bufs:
+                b_t = getattr(self, buf_name, None)
+                if isinstance(b_t, torch.Tensor) and b_t.is_floating_point() and b_t.dtype != torch.float32:
+                    src = saved_fp32.get(buf_name, b_t)
+                    setattr(self, buf_name, src.to(device=dev, dtype=torch.float32))
             # Keep RoPE buffers strictly in fp32 so .to(bfloat16) never quantizes rotary phases!
             if self.rope_cos.dtype != torch.float32:
                 self._rebuild_rope_cache(int(self.rope_cos.size(2)), dev)
@@ -744,6 +790,7 @@ class NativeValenceShell(nn.Module):
             "vacuum_vecs": self._vacuum_vecs.detach().cpu() if self._vacuum_vecs is not None else None,
             "episodic_buffer": [(ids.detach().cpu(), int(pl), int(oid)) for ids, pl, oid in self.episodic_buffer],
             "promoted_coreset": [(ids.detach().cpu(), int(pl)) for ids, pl in self.promoted_coreset],
+            "coreset_raw_prefixes": [list(pk) for pk in self._coreset_raw_prefixes],
         }
 
     def set_extra_state(self, state: Dict[str, Any]) -> None:
@@ -765,7 +812,8 @@ class NativeValenceShell(nn.Module):
         vv = state.get("vacuum_vecs")
         self._vacuum_vecs = vv.to(device=dev, dtype=torch.float32) if isinstance(vv, torch.Tensor) else None
         self.episodic_buffer = [(ids.detach().cpu(), int(pl), int(oid)) for ids, pl, oid in state.get("episodic_buffer", [])]
-        self.promoted_coreset = [(ids.detach().cpu(), int(pl)) for ids, pl in state.get("promoted_coreset", [])]
+        self.promoted_coreset = [(item[0].detach().cpu(), int(item[1])) for item in state.get("promoted_coreset", [])]
+        self._coreset_raw_prefixes = {tuple(int(x) for x in pk) for pk in state.get("coreset_raw_prefixes", [])}
 
     def set_gradient_checkpointing(self, enabled: bool) -> None:
         self.cfg.gradient_checkpointing = bool(enabled)
@@ -2449,6 +2497,7 @@ class NativeValenceShell(nn.Module):
         self.orbital_utility[idx] = 0.0
         self.orbital_reflex_valid[idx] = False
         self.orbital_reflex_only[idx] = False
+        self.orbital_is_raw_doc[idx] = False
         self._usage_clock.add_(1)
         self.orbital_last_used[idx].copy_(self._usage_clock)
         self.engram.clear_branch(idx)
@@ -2517,6 +2566,7 @@ class NativeValenceShell(nn.Module):
         if evict_prompt_ids is None:
             # Full orbital erasure: zero stale Core `up` residual too so wrong-habit attractors never fight re-learning!
             nn.init.zeros_(orb.up.weight)
+            self.orbital_is_raw_doc[orbital_idx] = False
             self.engram.clear_branch(orbital_idx)
             before_n = len(self.episodic_buffer)
             self.episodic_buffer = [ep for ep in self.episodic_buffer if ep[2] != orbital_idx]
@@ -2563,6 +2613,8 @@ class NativeValenceShell(nn.Module):
         strict_subprotos: bool = False,
         early_stop_loss: float = 0.0,
         seed: int = 42,
+        raw_doc_mode: bool = False,
+        max_per_orbital: int = 512,
     ) -> Dict[str, Any]:
         """Teach a new continual domain into a Native Orbital using R_deep latent resonance."""
         assert bool(self.proton_frozen.item()), "Call freeze_proton() before continual domain learning!"
@@ -2688,7 +2740,9 @@ class NativeValenceShell(nn.Module):
         if engram_dropout < 1.0:
             for rv in route_vecs:
                 self.engram.mark_seen(rv.unsqueeze(0), branch_idx=orb_id)
-        self._record_episodes_dedup(valid_seqs, orb_id)
+        self._record_episodes_dedup(valid_seqs, orb_id, max_per_orbital=max(1, int(max_per_orbital)))
+        if raw_doc_mode:
+            self.orbital_is_raw_doc[orb_id] = True
         self.orbital_utility[orb_id] = max(float(self.orbital_utility[orb_id].item()), 0.35)
         self.orbital_myelin[orb_id] = min(0.50, float(self.orbital_utility[orb_id].item()))
         return {"orbital": orb_id, "loss": round(last_loss, 4), "subprotos": len(self._orbital_subprotos[orb_id])}
@@ -3775,10 +3829,10 @@ class NativeValenceShell(nn.Module):
         # Exclude any prior coreset entries whose prompt prefix is being explicitly REVISED in this promotion!
         promoted_prefixes = {tuple(ids[:pl].detach().cpu().tolist()) for ids, pl, _ in promoted_eps}
         coreset_eps = [
-            (ids.to(dev), int(pl))
+            (ids.to(dev), int(pl), tuple(ids[: int(pl)].detach().cpu().tolist()) in self._coreset_raw_prefixes)
             for ids, pl in self.promoted_coreset
             if 1 <= int(pl) < int(ids.numel()) <= self.cfg.max_seq_len
-            and tuple(ids[:pl].detach().cpu().tolist()) not in promoted_prefixes
+            and tuple(ids[: int(pl)].detach().cpu().tolist()) not in promoted_prefixes
         ]
 
         # 1. Precompute ALL frozen teacher distributions BEFORE touching any Proton weight!
@@ -3860,19 +3914,22 @@ class NativeValenceShell(nn.Module):
             chatml_nll_pre = float(snap_t["chatml_nll_pre"])
             chatml_nll_pre_r1 = float(snap_t["chatml_nll_pre_r1"]) if r_t > 1 else chatml_nll_pre
 
-        teacher_coreset: List[Tuple[torch.Tensor, int, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
+        teacher_coreset: List[Tuple[torch.Tensor, int, bool, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
         with torch.no_grad():
-            for ids_c, pl_c in coreset_eps:
+            for cs_item in coreset_eps:
+                ids_c, pl_c = cs_item[0], int(cs_item[1])
+                is_raw_c = bool(cs_item[2]) if len(cs_item) >= 3 else False
                 xc = ids_c.unsqueeze(0)
                 lg = self.forward(xc, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_c - 1)
                 p_c, idx_c, tail_c = _pack_teacher(lg[0, :-1, :])
-                teacher_coreset.append((xc, pl_c, p_c, idx_c, tail_c))
+                teacher_coreset.append((xc, pl_c, is_raw_c, p_c, idx_c, tail_c))
 
-        teacher_skills: List[Tuple[torch.Tensor, int, int, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]] = []
+        teacher_skills: List[Tuple[torch.Tensor, int, int, bool, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]] = []
         with torch.no_grad():
             for ids_s, pl_s, oid_s in promoted_eps:
                 xs = ids_s.unsqueeze(0)
                 use_r1 = bool(self.orbital_reflex_only[oid_s].item())
+                is_raw_s = bool(self.orbital_is_raw_doc[oid_s].item())
                 r_src = 1 if use_r1 else r_t
                 lg = self.forward(
                     xs,
@@ -3890,7 +3947,7 @@ class NativeValenceShell(nn.Module):
                 ans_lg_t = lg[0, :-1]
                 if n_gt <= 16:
                     t_ok = bool((ans_lg_t.argmax(dim=-1) == y_gt).all().item())
-                elif int(pl_s) <= 24 and n_gt >= 96:
+                elif is_raw_s and n_gt >= 96:
                     k_t = min(5, int(ans_lg_t.size(-1)))
                     t_ok = float((ans_lg_t.topk(k_t, dim=-1).indices == y_gt.unsqueeze(-1)).any(dim=-1).float().mean().item()) >= 0.85
                 else:
@@ -3910,7 +3967,7 @@ class NativeValenceShell(nn.Module):
                     ans_lg_r = lg_ref[0, :-1]
                     if n_gt <= 16:
                         ref_ok = bool((ans_lg_r.argmax(dim=-1) == y_gt).all().item())
-                    elif int(pl_s) <= 24 and n_gt >= 96:
+                    elif is_raw_s and n_gt >= 96:
                         k_r = min(5, int(ans_lg_r.size(-1)))
                         ref_ok = float((ans_lg_r.topk(k_r, dim=-1).indices == y_gt.unsqueeze(-1)).any(dim=-1).float().mean().item()) >= 0.85
                     else:
@@ -3923,12 +3980,9 @@ class NativeValenceShell(nn.Module):
                 else:
                     # Unconverged shell teacher on this episode -> skip contradictory KL, supervise via pure ground-truth CE!
                     p_s, idx_s, tail_s = None, None, None
-                teacher_skills.append((xs, pl_s, oid_s, p_s, idx_s, tail_s))
+                teacher_skills.append((xs, pl_s, oid_s, is_raw_s, p_s, idx_s, tail_s))
 
-        # Helper to snapshot/restore Core + Coda + final_norm + input_adapter + step_embed ONLY
-        def _trainable_proton_modules() -> List[nn.Module]:
-            return [self.core, self.coda, self.final_norm, self.core_in_norm, self.input_adapter]
-
+        # Helper to snapshot/restore Core + Coda + final_norm + core_in_norm + input_adapter ONLY
         def _snapshot_core_coda() -> Dict[str, Any]:
             cur_core_dff = int(self.cfg.core_d_ff) if self.cfg.core_d_ff is not None else int(self.cfg.d_ff)
             return {
@@ -4005,7 +4059,7 @@ class NativeValenceShell(nn.Module):
                     sel_e = idxs_e
                 o_hits = 0.0
                 for idx_i in sel_e:
-                    xs, pl_s, _oid, _ps, _is, _ts = teacher_skills[idx_i]
+                    xs, pl_s, _oid, is_raw_s, _ps, _is, _ts = teacher_skills[idx_i]
                     lg = self.forward(xs, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_s - 1)
                     ans_lg = lg[0, :-1]
                     y_s = xs[0, pl_s:]
@@ -4013,8 +4067,8 @@ class NativeValenceShell(nn.Module):
                     if n_y <= 16:
                         # Strict exact match for short QA/DSL (<=16 tok)
                         o_hits += float((ans_lg.argmax(dim=-1) == y_s).all().item())
-                    elif int(pl_s) <= 24 and n_y >= 96:
-                        # Long third-party textbook chapters (raw docs): top-5 absorption (avoids forcing verbatim overfit!)
+                    elif is_raw_s and n_y >= 96:
+                        # Explicitly-tagged long raw textbooks: top-5 absorption (never weakens ChatML/Code/Math RLVR!)
                         k_top = min(5, int(ans_lg.size(-1)))
                         top_idx = ans_lg.topk(k_top, dim=-1).indices
                         o_hits += float((top_idx == y_s.unsqueeze(-1)).any(dim=-1).float().mean().item())
@@ -4036,14 +4090,14 @@ class NativeValenceShell(nn.Module):
             else:
                 cs_eval_set = teacher_coreset
             c_hits = 0.0
-            for xc, pl_c, _pc, _ic, _tc in cs_eval_set:
+            for xc, pl_c, is_raw_c, _pc, _ic, _tc in cs_eval_set:
                 lg = self.forward(xc, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_c - 1)
                 ans_lg_c = lg[0, :-1]
                 y_c = xc[0, pl_c:]
                 n_yc = int(y_c.numel())
                 if n_yc <= 16:
                     c_hits += float((ans_lg_c.argmax(dim=-1) == y_c).all().item())
-                elif int(pl_c) <= 24 and n_yc >= 96:
+                elif is_raw_c and n_yc >= 96:
                     k_top_c = min(5, int(ans_lg_c.size(-1)))
                     top_idx_c = ans_lg_c.topk(k_top_c, dim=-1).indices
                     c_hits += float((top_idx_c == y_c.unsqueeze(-1)).any(dim=-1).float().mean().item())
@@ -4158,7 +4212,7 @@ class NativeValenceShell(nn.Module):
                     mb_s.append(teacher_skills[bkt[cur_i]])
                     orb_cursors[ok_k] = cur_i + 1
                 eff_skill_ce = (skill_ce_weight * 1.5) if (expanded_old_dff is not None) else skill_ce_weight
-                for xs, pl_s, _oid, p_t, idx_t, tail_t in mb_s:
+                for xs, pl_s, _oid, _is_raw_s, p_t, idx_t, tail_t in mb_s:
                     lg = self.forward(xs, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_s - 1)
                     ans_lg = lg[0, :-1, :].float()
                     y_ans = xs[0, pl_s:]
@@ -4175,7 +4229,7 @@ class NativeValenceShell(nn.Module):
                     if st_i % max(1, (len(c_order) + c_mb_sz - 1) // c_mb_sz) == 0:
                         rng.shuffle(c_order)
                     mb_c = [teacher_coreset[c_order[(st_i * c_mb_sz + j) % len(c_order)]] for j in range(c_mb_sz)]
-                    for xc, pl_c, p_c, idx_c, tail_c in mb_c:
+                    for xc, pl_c, _is_raw_c, p_c, idx_c, tail_c in mb_c:
                         lg = self.forward(xc, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_c - 1)
                         ans_lg = lg[0, :-1, :].float()
                         y_ans = xc[0, pl_c:]
@@ -4207,10 +4261,11 @@ class NativeValenceShell(nn.Module):
 
                 # (d) Dedicated Assistant-Only ChatML CoT/Code/MCQ/Format KL anchor EVERY step (zero prompt dilution!)
                 if teacher_chatml and chatml_kl_weight > 0.0:
+                    w_cm_rt = 0.55 if (r_t > 1 and teacher_chatml_r1) else 1.0
                     xcm, pl_cm, p_cm, idx_cm, tail_cm = teacher_chatml[st_i % len(teacher_chatml)]
                     lg_cm = self.forward(xcm, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_cm - 1)
                     kl_cm = _kl_against_packed(lg_cm[0, :-1, :], p_cm, idx_cm, tail_cm)
-                    (0.55 * chatml_kl_weight * kl_cm).backward()
+                    (w_cm_rt * chatml_kl_weight * kl_cm).backward()
                     if r_t > 1 and teacher_chatml_r1:
                         xcm1, pl_cm1, p_cm1, idx_cm1, tail_cm1 = teacher_chatml_r1[(st_i + 4) % len(teacher_chatml_r1)]
                         lg_cm1 = self.forward(xcm1, recurrence_steps=1, adaptive_halt=False, use_shell=False, logit_start=pl_cm1 - 1)
@@ -4283,7 +4338,30 @@ class NativeValenceShell(nn.Module):
                         and s_chk >= min_skill_acc
                         and c_chk >= min_coreset_acc
                     ):
-                        return _eval_pure_proton(eval_cap=96)
+                        # Verify full eval_cap=96 STILL clears ALL acceptance gates before exiting early (Axis C H1!)
+                        res_96 = _eval_pure_proton(eval_cap=96)
+                        p96, p1_96, cm96, cm1_96, s96, c96 = res_96
+                        d96 = max(
+                            (p96 - base_ppl_pre) if base_chunks else 0.0,
+                            (p1_96 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0,
+                        )
+                        drel96 = max(
+                            (p96 / max(base_ppl_pre, 1e-6) - 1.0) if base_chunks else 0.0,
+                            (p1_96 / max(base_ppl_pre_r1, 1e-6) - 1.0) if (base_chunks and r_t > 1) else 0.0,
+                        )
+                        dcm96 = max(
+                            (cm96 - chatml_nll_pre) if chatml_seqs else 0.0,
+                            (cm1_96 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
+                        )
+                        ok96 = (
+                            (max_ppl_drift is None or d96 <= float(max_ppl_drift))
+                            and (max_ppl_rel_drift is None or drel96 <= float(max_ppl_rel_drift))
+                            and (dcm96 <= max_chatml_nll_drift)
+                            and (s96 >= min_skill_acc)
+                            and (c96 >= min_coreset_acc)
+                        )
+                        if ok96:
+                            return res_96
                     self.train()
             return _eval_pure_proton(eval_cap=96)
 
@@ -4409,6 +4487,9 @@ class NativeValenceShell(nn.Module):
 
         if not accepted:
             _restore_core_coda(snap_pre)
+            gc.collect()
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
             self.freeze_proton()
             return {
                 "promoted": False,
@@ -4428,7 +4509,7 @@ class NativeValenceShell(nn.Module):
                 "skill_acc": round(skill_acc, 3),
                 "coreset_acc": round(coreset_acc, 3),
                 "effective_steps": eff_steps,
-                "expanded": expanded_info,
+                "expanded": None,
                 "growth_attempts": growth_attempts,
             }
 
@@ -4441,6 +4522,7 @@ class NativeValenceShell(nn.Module):
                 tuple(ids_c[:pl_c].tolist()): idx_cs for idx_cs, (ids_c, pl_c) in enumerate(self.promoted_coreset)
             }
             for oid_t in targets:
+                oid_is_raw = bool(self.orbital_is_raw_doc[oid_t].item())
                 oid_eps_cpu = [(ids.detach().cpu(), pl) for ids, pl, bid in self.episodic_buffer if bid == oid_t]
                 n_ep_o = len(oid_eps_cpu)
                 if n_ep_o == 0:
@@ -4462,6 +4544,10 @@ class NativeValenceShell(nn.Module):
                     else:
                         cs_prefix_to_idx[pk] = len(self.promoted_coreset)
                         self.promoted_coreset.append((ids_c, pl_c))
+                    if oid_is_raw:
+                        self._coreset_raw_prefixes.add(pk)
+                    else:
+                        self._coreset_raw_prefixes.discard(pk)
 
             recycled_count = 0
             if recycle_shells:
@@ -4472,6 +4558,7 @@ class NativeValenceShell(nn.Module):
                     self.orbital_utility[oid_t] = 0.0
                     self.orbital_reflex_valid[oid_t] = False
                     self.orbital_reflex_only[oid_t] = False
+                    self.orbital_is_raw_doc[oid_t] = False
                     self.orbital_last_used[oid_t] = 0
                     self.engram.clear_branch(oid_t)
                     self._orbital_subprotos.pop(oid_t, None)
@@ -4535,8 +4622,8 @@ class NativeValenceShell(nn.Module):
         ]
         self.immune_gate.calibrate(imm_recs)
         self.immune_gate.reset_anchors_and_quarantine()
-        for ids_a, _pl_a in self.promoted_coreset:
-            self.register_hygiene_anchor(ids_a)
+        for item_a in self.promoted_coreset:
+            self.register_hygiene_anchor(item_a[0])
         for ids_e, _pl_e, _bid_e in self.episodic_buffer:
             self.register_hygiene_anchor(ids_e)
         return True
@@ -4640,6 +4727,7 @@ class NativeValenceShell(nn.Module):
         scd_rescued = 0
         scd_promoted_closed = 0
         scd_task_attempts: Dict[int, int] = {}
+        scd_train_counts: Dict[int, int] = {}
         scd_prompt_cache: Dict[int, Optional[torch.Tensor]] = {}
         orb_id: Optional[int] = None
         grpo_opt: Optional[torch.optim.Optimizer] = None
@@ -5090,8 +5178,8 @@ class NativeValenceShell(nn.Module):
                     if kl_stopped:
                         break
 
-            # 1b) Closed-Book Full-Vocab KL-Tethered Self-Context Distillation (dedicated scd_opt, reference already discarded!)
-            if scd_buffer and scd_opt is not None and (not kl_stopped) and float(context_distill_weight) > 0.0:
+            # 1b) Closed-Book Full-Vocab KL-Tethered Self-Context Distillation (independent of GRPO PPO kl_stopped; prioritizes least-trained rescues!)
+            if scd_buffer and scd_opt is not None and float(context_distill_weight) > 0.0:
                 for i in range(self.cfg.max_branches):
                     for p in self.orbitals[i].parameters():
                         p.requires_grad_(False)
@@ -5099,9 +5187,10 @@ class NativeValenceShell(nn.Module):
                     p.requires_grad_(True)
                 self.engram.tables.requires_grad_(False)
 
-                scd_items = list(scd_buffer.values())
-                if len(scd_items) > 16:
-                    scd_items = rng_py.sample(scd_items, 16)
+                scd_keys = sorted(scd_buffer.keys(), key=lambda k_s: (scd_train_counts.get(k_s, 0), rng_py.random()))[:16]
+                scd_items = [scd_buffer[k_s] for k_s in scd_keys]
+                for k_s in scd_keys:
+                    scd_train_counts[k_s] = scd_train_counts.get(k_s, 0) + 1
                 beta_scd_kl = max(0.05, 5.0 * float(beta_kl))
                 total_scd_toks = sum(max(0, int(c_seq.numel()) - int(c_pl)) for c_seq, c_pl in scd_items)
                 if total_scd_toks > 0:
@@ -5158,6 +5247,7 @@ class NativeValenceShell(nn.Module):
                         skill_mode=skill_mode,
                         early_stop_loss=early_stop_loss,
                         seed=seed + rd * 101,
+                        max_per_orbital=max(512, len(train_tasks)),
                     )
                     orb_id = int(learn_res["orbital"])
                     last_sft_loss = learn_res["loss"]
@@ -5168,6 +5258,10 @@ class NativeValenceShell(nn.Module):
             # Update skill prototype across rounds so subsequent dynamic evaluations route cleanly
             if skill_mode and train_prompt_rvs and len(solved_map) >= max(2, min(16, len(train_tasks) // 2)):
                 self._add_multi_prototypes(orb_id, train_prompt_rvs, skill_mode=True, resonant_proto=skill_res_proto)
+            elif skill_mode and solved_map:
+                sol_rvs = [train_prompt_rv_map[i] for i in solved_map if i in train_prompt_rv_map]
+                if sol_rvs:
+                    self._add_multi_prototypes(orb_id, sol_rvs, skill_mode=True, resonant_proto=skill_res_proto)
 
             if len(solved_map) >= len(train_tasks) and len(mean_reward_by_round) >= 2 and mean_reward_by_round[-1] >= 0.90:
                 break
@@ -5206,7 +5300,10 @@ class NativeValenceShell(nn.Module):
                 self.orbital_utility[orb_id] = 0.0
                 self.orbital_reflex_valid[orb_id] = False
                 self.orbital_reflex_only[orb_id] = False
+                self.orbital_is_raw_doc[orb_id] = False
                 self.orbital_last_used[orb_id] = 0
+                for p_rel in self.orbitals[orb_id].parameters():
+                    p_rel.requires_grad_(False)
                 self.engram.clear_branch(orb_id)
                 self._orbital_subprotos.pop(orb_id, None)
                 self._orbital_samples.pop(orb_id, None)
