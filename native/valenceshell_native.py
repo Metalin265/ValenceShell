@@ -467,12 +467,19 @@ class CausalGQAAttention(nn.Module):
         elif seq_len == 1:
             out = F.scaled_dot_product_attention(q, k_att, v_att, is_causal=False)
         else:
-            # Chunked prefill with past_kv: exact bottom-right causal mask (k_pos <= q_pos)
+            # Chunked prefill with past_kv: exact bottom-right causal mask (k_pos <= q_pos).
+            # 8-aligned float additive bias unlocks CUDA mem_efficient_sdp (5-8x faster & O(1) memory vs bool math_sdp!)
             total_len = k_att.size(2)
             past_len = total_len - seq_len
             q_pos = torch.arange(past_len, total_len, device=x.device).unsqueeze(1)
             k_pos = torch.arange(0, total_len, device=x.device).unsqueeze(0)
-            c_mask = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)
+            if x.device.type == "cuda" and q.dtype in (torch.bfloat16, torch.float16):
+                pad_k = (8 - (total_len % 8)) % 8
+                c_bias = torch.zeros((1, 1, seq_len, total_len + pad_k), dtype=q.dtype, device=x.device)
+                c_bias[:, :, :, :total_len].masked_fill_(k_pos > q_pos, torch.finfo(q.dtype).min)
+                c_mask = c_bias[:, :, :, :total_len]
+            else:
+                c_mask = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)
             out = F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=c_mask, is_causal=False)
 
         out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
@@ -1150,6 +1157,8 @@ class NativeValenceShell(nn.Module):
         p_cap = max(1, int(max_total_seqs) // g)
         try:
             free_vram, _tot_vram = torch.cuda.mem_get_info(dev)
+            # Include idle PyTorch CUDA caching-allocator blocks (otherwise post-promotion reserved cache starves p_bs->1!)
+            free_vram += max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
         except Exception:
             return 1
         ram_cands: List[int] = []
@@ -1177,14 +1186,10 @@ class NativeValenceShell(nn.Module):
         ctx_t = max(64, int(max_total_len))
         eff_dff = max(int(self.cfg.d_ff), int(self.cfg.core_d_ff or self.cfg.d_ff))
         kv_bytes_seq = n_kv_slots * 2 * int(self.cfg.n_kv_heads) * hd * ctx_t * elem_b
-        # Account for fp32 logits/log_softmax + attention workspace + SwiGLU prefill intermediates (3 * L * eff_dff)
-        act_bytes_seq = (
-            int(self.cfg.vocab_size) * 16
-            + int(self.cfg.d_model) * ctx_t * 8
-            + eff_dff * ctx_t * 3 * elem_b
-            + (4 * 1024 * 1024)
-        )
-        bytes_per_prompt = int(1.35 * g * (kv_bytes_seq + act_bytes_seq))
+        # Prefill MLP activations are per-prompt (1x), NOT per-rollout (g x)! Decode activations are per-rollout.
+        prefill_mlp_bytes = eff_dff * ctx_t * 3 * elem_b
+        decode_act_bytes_seq = int(self.cfg.vocab_size) * 16 + int(self.cfg.d_model) * ctx_t * 8 + (4 * 1024 * 1024)
+        bytes_per_prompt = int(1.35 * (prefill_mlp_bytes + g * (kv_bytes_seq + decode_act_bytes_seq)))
         usable_vram = int(float(vram_frac) * float(free_vram))
         if bytes_per_prompt <= 0 or usable_vram <= 0:
             return 1
@@ -1434,16 +1439,17 @@ class NativeValenceShell(nn.Module):
             ent_mean = float(ents.mean().item())
             ent_std = float(ents.std(unbiased=False).item())
             # FM-11: Quadratic periodic bigram redundancy weighted by lexical diversity (no fragile CV division!).
-            # Strictly 0.0 on structured JSON/CSV (raw_rep^2 * (1-uniq) <= 0.126) while catching ALL periodic spam/floods (>= 0.405)!
+            # Move 1D token vector to CPU once to avoid O(T) GPU->CPU .item() syncs across 128+250 anchors!
+            x0_cpu = x[0].detach().cpu()
             max_lag = max(2, seq_len - max(4, seq_len // 4) + 1) if seq_len >= 8 else seq_len
             if seq_len >= 4:
                 raw_rep = max(
-                    float(((x[0, k:-1] == x[0, : -k - 1]) & (x[0, k + 1 :] == x[0, 1:-k])).float().mean().item())
+                    float(((x0_cpu[k:-1] == x0_cpu[: -k - 1]) & (x0_cpu[k + 1 :] == x0_cpu[1:-k])).float().mean().item())
                     for k in range(1, max(2, max_lag - 1))
                 )
             else:
-                raw_rep = float((x[0, 1:] == x[0, :-1]).float().mean().item())
-            uniq_ratio = float(x[0].unique().numel()) / float(seq_len)
+                raw_rep = float((x0_cpu[1:] == x0_cpu[:-1]).float().mean().item())
+            uniq_ratio = float(x0_cpu.unique().numel()) / float(seq_len)
             adj_rep = max(0.0, (raw_rep * raw_rep) * (1.0 - uniq_ratio) - 0.24)
             pred_stats = torch.tensor(
                 [
@@ -4448,6 +4454,7 @@ class NativeValenceShell(nn.Module):
             es_min_skill: Optional[float] = None,
             es_min_coreset: Optional[float] = None,
             track_best_out: Optional[Dict[str, Any]] = None,
+            es_extra_ok_fn: Optional[Callable[[float, float, float, float, float], bool]] = None,
         ) -> Tuple[float, float, float, float, float, float]:
             eff_es_skill = float(min_skill_acc if es_min_skill is None else es_min_skill)
             eff_es_coreset = float(min_coreset_acc if es_min_coreset is None else es_min_coreset)
@@ -4677,6 +4684,7 @@ class NativeValenceShell(nn.Module):
                         and (max_ppl_rel_drift is None or drel_chk <= (0.60 * max_ppl_rel_drift if max_ppl_rel_drift > 0 else max_ppl_rel_drift))
                     )
                     # Track best intermediate passing fixed-cap snapshot so later steps can NEVER erode the safety net!
+                    res_96_cached: Optional[Tuple[float, float, float, float, float, float]] = None
                     if track_best_out is not None:
                         base_ok_chk = (
                             (max_ppl_drift is None or d_chk <= float(max_ppl_drift))
@@ -4687,6 +4695,7 @@ class NativeValenceShell(nn.Module):
                         )
                         if base_ok_chk and min(s_chk, c_chk) > float(track_best_out.get("best_min_acc", -1.0)):
                             res_mid = _eval_pure_proton(eval_cap=96)
+                            res_96_cached = res_mid
                             pm, pm1, cmm, cmm1, sm, cm_acc = res_mid
                             dm_rt = (pm - base_ppl_pre) if base_chunks else 0.0
                             dm_r1 = (pm1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
@@ -4717,9 +4726,10 @@ class NativeValenceShell(nn.Module):
                         and dcm_chk <= (0.60 * max_chatml_nll_drift if max_chatml_nll_drift > 0 else max_chatml_nll_drift)
                         and s_chk >= eff_es_skill
                         and c_chk >= eff_es_coreset
+                        and (es_extra_ok_fn is None or es_extra_ok_fn(d_chk, drel_chk, dcm_chk, s_chk, c_chk))
                     ):
-                        # Verify full eval_cap=96 STILL clears ALL acceptance gates before exiting early (Axis C H1!)
-                        res_96 = _eval_pure_proton(eval_cap=96)
+                        # Reuse eval_cap=96 if track_best_out just computed it on identical weights (saves 320 fwds!)
+                        res_96 = res_96_cached if res_96_cached is not None else _eval_pure_proton(eval_cap=96)
                         p96, p1_96, cm96, cm1_96, s96, c96 = res_96
                         d96 = max(
                             (p96 - base_ppl_pre) if base_chunks else 0.0,
@@ -4739,6 +4749,7 @@ class NativeValenceShell(nn.Module):
                             and (dcm96 <= max_chatml_nll_drift)
                             and (s96 >= eff_es_skill)
                             and (c96 >= eff_es_coreset)
+                            and (es_extra_ok_fn is None or es_extra_ok_fn(d96, drel96, dcm96, s96, c96))
                         )
                         if ok96:
                             return res_96
@@ -4858,6 +4869,69 @@ class NativeValenceShell(nn.Module):
                 accepted = False
             mid_fixed_tracker = None
 
+        def _expansion_pareto_ok(
+            cur_ppl_abs: float,
+            cur_ppl_rel: float,
+            cur_chatml: float,
+            cur_skill: float,
+            cur_coreset: float,
+        ) -> bool:
+            """Pareto / squeeze-relief gate shared by BOTH expansion early-stop AND final acceptance (zero self-sabotage!)."""
+            if best_fixed_metrics is None:
+                return True
+            bf_skill, bf_coreset = best_fixed_metrics[4], best_fixed_metrics[5]
+            bf_ppl_abs, bf_ppl_rel, bf_chatml = best_fixed_metrics[6], best_fixed_metrics[8], best_fixed_metrics[11]
+            bf_min_acc = min(bf_skill, bf_coreset)
+            bf_mean_acc = 0.5 * (bf_skill + bf_coreset)
+            cur_min_acc = min(cur_skill, cur_coreset)
+            cur_mean_acc = 0.5 * (cur_skill + cur_coreset)
+            ppl_abs_safe = (
+                True if max_ppl_drift is None
+                else (cur_ppl_abs <= max(bf_ppl_abs + 0.35, 0.60 * float(max_ppl_drift)))
+            )
+            ppl_rel_safe = (
+                True if max_ppl_rel_drift is None
+                else (cur_ppl_rel <= max(bf_ppl_rel + 0.02, 0.60 * float(max_ppl_rel_drift)))
+            )
+            cm_safe = (cur_chatml <= max(bf_chatml + 0.05, 0.60 * float(max_chatml_nll_drift)))
+            acc_improved = (
+                (
+                    (cur_min_acc >= bf_min_acc + 0.015)
+                    or (
+                        bf_min_acc < min(eff_fixed_min_skill, eff_fixed_min_coreset)
+                        and cur_skill >= eff_fixed_min_skill
+                        and cur_coreset >= eff_fixed_min_coreset
+                    )
+                )
+                and (cur_mean_acc >= bf_mean_acc)
+                and ppl_abs_safe
+                and ppl_rel_safe
+                and cm_safe
+            )
+            bf_ppl_stressed = (
+                (max_ppl_rel_drift is not None and bf_ppl_rel > 0.60 * float(max_ppl_rel_drift))
+                or (max_ppl_drift is not None and max_ppl_drift > 0 and bf_ppl_abs > 0.60 * float(max_ppl_drift))
+            )
+            bf_cm_stressed = (max_chatml_nll_drift > 0 and bf_chatml > 0.60 * float(max_chatml_nll_drift))
+            ppl_cut_ok = (
+                (max_ppl_rel_drift is not None and bf_ppl_rel > 0 and cur_ppl_rel <= 0.75 * bf_ppl_rel)
+                or (max_ppl_drift is not None and bf_ppl_abs > 0 and cur_ppl_abs <= 0.75 * bf_ppl_abs)
+            )
+            cm_cut_ok = (bf_chatml > 0 and cur_chatml <= 0.75 * bf_chatml)
+            drift_relieved = (
+                (
+                    (bf_ppl_stressed and ppl_cut_ok and cur_chatml <= max(bf_chatml + 0.03, 0.75 * max_chatml_nll_drift))
+                    or (
+                        bf_cm_stressed
+                        and cm_cut_ok
+                        and (max_ppl_rel_drift is None or cur_ppl_rel <= max(bf_ppl_rel + 0.015, 0.75 * float(max_ppl_rel_drift)))
+                    )
+                )
+                and (cur_min_acc >= bf_min_acc - 0.01)
+                and (cur_mean_acc >= bf_mean_acc - 0.01)
+            )
+            return bool(acc_improved or drift_relieved)
+
         if (not accepted) and can_expand:
             seen_deltas: set[int] = set()
             for g_stage, delta_dff in enumerate(eff_schedule):
@@ -4880,18 +4954,12 @@ class NativeValenceShell(nn.Module):
                     stage_steps = int(eff_steps * (1.2 + 0.25 * g_stage))
                 else:
                     stage_steps = int(eff_steps * (1.5 + 0.25 * g_stage))
-                if best_fixed_metrics is not None:
-                    bf_min_es = min(best_fixed_metrics[4], best_fixed_metrics[5])
-                    es_exp_skill = min(eff_fixed_min_skill, max(min_skill_acc, bf_min_es + 0.03))
-                    es_exp_coreset = min(eff_fixed_min_coreset, max(min_coreset_acc, bf_min_es + 0.03))
-                else:
-                    es_exp_skill = min_skill_acc
-                    es_exp_coreset = min_coreset_acc
                 ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
                     stage_steps, lr, seed + 77 + g_stage * 31,
                     expanded_old_dff=int(expanded_info["old_d_ff"]),
-                    es_min_skill=es_exp_skill,
-                    es_min_coreset=es_exp_coreset,
+                    es_min_skill=min_skill_acc,
+                    es_min_coreset=min_coreset_acc,
+                    es_extra_ok_fn=_expansion_pareto_ok if best_fixed_metrics is not None else None,
                 )
                 ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
                 ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
@@ -4909,63 +4977,7 @@ class NativeValenceShell(nn.Module):
                     and (skill_acc >= min_skill_acc)
                     and (coreset_acc >= min_coreset_acc)
                 )
-                if best_fixed_metrics is not None:
-                    # Pareto / squeeze-relief gate: spend permanent +FFN params ONLY for genuine accuracy gain
-                    # (without drift blowup) OR material >=25% drift relief on a drift-squeezed fixed-cap fit!
-                    bf_skill, bf_coreset = best_fixed_metrics[4], best_fixed_metrics[5]
-                    bf_ppl_abs, bf_ppl_rel, bf_chatml = best_fixed_metrics[6], best_fixed_metrics[8], best_fixed_metrics[11]
-                    bf_min_acc = min(bf_skill, bf_coreset)
-                    bf_mean_acc = 0.5 * (bf_skill + bf_coreset)
-                    cur_min_acc = min(skill_acc, coreset_acc)
-                    cur_mean_acc = 0.5 * (skill_acc + coreset_acc)
-                    ppl_abs_safe = (
-                        True if max_ppl_drift is None
-                        else (ppl_drift <= max(bf_ppl_abs + 0.35, 0.60 * float(max_ppl_drift)))
-                    )
-                    ppl_rel_safe = (
-                        True if max_ppl_rel_drift is None
-                        else (ppl_rel_drift <= max(bf_ppl_rel + 0.02, 0.60 * float(max_ppl_rel_drift)))
-                    )
-                    cm_safe = (chatml_drift <= max(bf_chatml + 0.05, 0.60 * float(max_chatml_nll_drift)))
-                    acc_improved = (
-                        (
-                            (cur_min_acc >= bf_min_acc + 0.015)
-                            or (
-                                bf_min_acc < min(eff_fixed_min_skill, eff_fixed_min_coreset)
-                                and skill_acc >= eff_fixed_min_skill
-                                and coreset_acc >= eff_fixed_min_coreset
-                            )
-                        )
-                        and (cur_mean_acc >= bf_mean_acc)
-                        and ppl_abs_safe
-                        and ppl_rel_safe
-                        and cm_safe
-                    )
-                    bf_ppl_stressed = (
-                        (max_ppl_rel_drift is not None and bf_ppl_rel > 0.60 * float(max_ppl_rel_drift))
-                        or (max_ppl_drift is not None and max_ppl_drift > 0 and bf_ppl_abs > 0.60 * float(max_ppl_drift))
-                    )
-                    bf_cm_stressed = (max_chatml_nll_drift > 0 and bf_chatml > 0.60 * float(max_chatml_nll_drift))
-                    ppl_cut_ok = (
-                        (max_ppl_rel_drift is not None and bf_ppl_rel > 0 and ppl_rel_drift <= 0.75 * bf_ppl_rel)
-                        or (max_ppl_drift is not None and bf_ppl_abs > 0 and ppl_drift <= 0.75 * bf_ppl_abs)
-                    )
-                    cm_cut_ok = (bf_chatml > 0 and chatml_drift <= 0.75 * bf_chatml)
-                    drift_relieved = (
-                        (
-                            (bf_ppl_stressed and ppl_cut_ok and chatml_drift <= max(bf_chatml + 0.03, 0.75 * max_chatml_nll_drift))
-                            or (
-                                bf_cm_stressed
-                                and cm_cut_ok
-                                and (max_ppl_rel_drift is None or ppl_rel_drift <= max(bf_ppl_rel + 0.015, 0.75 * float(max_ppl_rel_drift)))
-                            )
-                        )
-                        and (cur_min_acc >= bf_min_acc - 0.01)
-                        and (cur_mean_acc >= bf_mean_acc - 0.01)
-                    )
-                    accepted = exp_base_ok and (acc_improved or drift_relieved)
-                else:
-                    accepted = exp_base_ok
+                accepted = exp_base_ok and _expansion_pareto_ok(ppl_drift, ppl_rel_drift, chatml_drift, skill_acc, coreset_acc)
                 growth_attempts.append(
                     {
                         "stage": g_stage + 1,
@@ -5086,6 +5098,12 @@ class NativeValenceShell(nn.Module):
 
             # FM-14: Re-calibrate immune_gate on new Core/Coda (Prelude + vacuum_basis stay untouched!)
             immune_recalibrated = self.recalibrate_immune_gate_only(neutral_cal_ids)
+
+        # Release FP32MasterAdamW reserved CUDA cache on happy path so subsequent parallel batching stays full-width!
+        snap_pre = None
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
         return {
             "promoted": True,
@@ -6011,22 +6029,30 @@ class NativeValenceShell(nn.Module):
                 beta_scd_kl = max(0.05, 5.0 * float(beta_kl))
                 total_scd_toks = sum(max(0, int(c_seq.numel()) - int(c_pl)) for c_seq, c_pl in scd_items)
                 if total_scd_toks > 0:
+                    # Pre-compute frozen Proton ref log-probs ONCE (cached compactly as bf16 on CPU -> 50% fewer 44L fwds!)
+                    scd_ref_cache: List[Tuple[torch.Tensor, int, torch.Tensor]] = []
+                    self.eval()
+                    with torch.no_grad():
+                        for c_seq, c_pl in scd_items:
+                            xg_c = c_seq.unsqueeze(0).to(dev)
+                            if int(xg_c.size(1)) - int(c_pl) <= 0:
+                                continue
+                            lg_ref_c = self.forward(
+                                xg_c, recurrence_steps=r_explore, adaptive_halt=False, use_shell=False, logit_start=c_pl - 1
+                            )
+                            ref_lp_cpu = F.log_softmax(lg_ref_c[0, :-1, :].float(), dim=-1).to(dtype=torch.bfloat16, device="cpu")
+                            del lg_ref_c
+                            scd_ref_cache.append((c_seq, int(c_pl), ref_lp_cpu))
                     for _scd_ep in range(2):
                         scd_opt.zero_grad(set_to_none=True)
-                        for c_seq, c_pl in scd_items:
+                        self.train()
+                        for c_seq, c_pl, ref_lp_cpu in scd_ref_cache:
                             xg_c = c_seq.unsqueeze(0).to(dev)
                             yc_c = xg_c[0, c_pl:]
                             n_tc = int(yc_c.numel())
                             if n_tc <= 0:
                                 continue
-                            self.eval()
-                            with torch.no_grad():
-                                lg_ref_c = self.forward(
-                                    xg_c, recurrence_steps=r_explore, adaptive_halt=False, use_shell=False, logit_start=c_pl - 1
-                                )
-                                ref_logp_all = F.log_softmax(lg_ref_c[0, :-1, :].float(), dim=-1)
-                                del lg_ref_c
-                            self.train()
+                            ref_logp_all = ref_lp_cpu.to(device=dev, dtype=torch.float32)
                             lg_new_c = self.forward(
                                 xg_c, recurrence_steps=r_explore, adaptive_halt=False, prompt_end=c_pl,
                                 forced_orbital=orb_id, use_shell=True, engram_dropout_override=eff_rlvr_edrop,
@@ -6047,6 +6073,7 @@ class NativeValenceShell(nn.Module):
                             del new_logp_all, ref_logp_all, kl_full_c
                         torch.nn.utils.clip_grad_norm_(orb_params, 1.0)
                         scd_opt.step()
+                    del scd_ref_cache
 
             # 2) Mild optional verified-positive SFT anchor (preserves GRPO KL tether; records episodes!)
             eff_sft = int(sft_anchor_steps) if sft_anchor_steps is not None else max(8, min(18, train_steps // 3))
@@ -6083,26 +6110,40 @@ class NativeValenceShell(nn.Module):
             if len(solved_map) >= len(train_tasks) and len(mean_reward_by_round) >= 2 and mean_reward_by_round[-1] >= 0.90:
                 break
 
-        # Final closed-book greedy verification of remaining scd_buffer rescues:
+        # Final closed-book greedy verification of remaining scd_buffer rescues (batched via _sample_rollouts_multi -> 10-15x faster!):
         # ONLY rescues that now pass STRICTLY CLOSED-BOOK promote into solved_map & episodic_buffer!
         if orb_id is not None and scd_buffer:
             self.eval()
             newly_promoted: List[Tuple[torch.Tensor, int]] = []
+            scd_verify_keys = sorted(scd_buffer.keys(), key=lambda ti: int(train_tasks[ti][0].numel()))
             with torch.no_grad():
-                for t_idx_s in list(scd_buffer.keys()):
-                    p_s, vfn_s = train_tasks[t_idx_s]
-                    p_ls = int(p_s.numel())
-                    g_s_list, _ = _sample_rollouts_batched(p_s, 1, 0.0)
-                    comp_s = g_s_list[0][p_ls:]
-                    if comp_s.numel() >= 1:
-                        ok_s, _, end_s = _call_verifier(vfn_s, comp_s)
-                        if ok_s:
-                            span_s = end_s if end_s is not None else verified_span_tokens
-                            cl_s = _cap_closed_seq(p_s.detach().cpu(), comp_s, span_s)
-                            solved_map[t_idx_s] = (cl_s, p_ls)
-                            newly_promoted.append((cl_s, p_ls))
-                            scd_buffer.pop(t_idx_s, None)
-                            scd_promoted_closed += 1
+                v_cur = 0
+                while v_cur < len(scd_verify_keys):
+                    # Adaptively batch up to 32 greedy (G=1) closed-book verifications at once!
+                    p_rem = [train_tasks[ti][0] for ti in scd_verify_keys[v_cur : v_cur + 32]]
+                    max_l_v = max(int(pt.numel()) for pt in p_rem) + int(max_new_tokens)
+                    p_bs_v = (
+                        self._auto_parallel_prompt_batch(1, max_l_v, r_explore, use_exact_kv_rollout, max_total_seqs=32)
+                        if isinstance(prompt_batch_size, str)
+                        else max(1, int(prompt_batch_size))
+                    )
+                    chunk_keys = scd_verify_keys[v_cur : v_cur + max(1, p_bs_v)]
+                    chunk_prompts = [train_tasks[ti][0] for ti in chunk_keys]
+                    v_cur += len(chunk_keys)
+                    v_outs = _sample_rollouts_multi(chunk_prompts, 1, 0.0)
+                    for t_idx_s, (g_s_list, _) in zip(chunk_keys, v_outs):
+                        p_s, vfn_s = train_tasks[t_idx_s]
+                        p_ls = int(p_s.numel())
+                        comp_s = g_s_list[0][p_ls:]
+                        if comp_s.numel() >= 1:
+                            ok_s, _, end_s = _call_verifier(vfn_s, comp_s)
+                            if ok_s:
+                                span_s = end_s if end_s is not None else verified_span_tokens
+                                cl_s = _cap_closed_seq(p_s.detach().cpu(), comp_s, span_s)
+                                solved_map[t_idx_s] = (cl_s, p_ls)
+                                newly_promoted.append((cl_s, p_ls))
+                                scd_buffer.pop(t_idx_s, None)
+                                scd_promoted_closed += 1
             if newly_promoted:
                 self._record_episodes_dedup(newly_promoted, orb_id, max_per_orbital=max(512, len(train_tasks)))
                 self.orbital_utility[orb_id] = max(float(self.orbital_utility[orb_id].item()), 0.35)

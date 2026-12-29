@@ -68,14 +68,15 @@ Verified on our `53.9M` **Gen-0 Proton** (`native_50m_proton_v3_latest.pt`, pers
        - **Gen-1 (Math & Logic — 296):** `GSM8K-Train` (256) + `Boolean Logic` (40)
        - **Gen-2 (Core Code — 374):** FULL `MBPP-Train` (374)
        - **Gen-3 (Natural Sciences — 467):** `ARC-Challenge-Train` (240) + `SciQ-Train` (160) + `SciCode` (60) + 7 STEM reference docs
-       - **Gen-4 (Constraints, Epistemic Calibration, Agentic Tools & Isolated Audits — 157):** `IFEval` (60) + 50/50 `Epistemic Calibration` (60) + `SQLite/JSON Tools` (24) + Real STEM+Python `Compositional` (12) + Isolated Wiped Audits
-     - **Seamless Fast-Resume Continuation (`TARGET_GEN = 10`, `~2.15B → ~2.75B`, ~6.5–8 hr total):**
+       - **Gen-4 (Constraints, Epistemic Calibration, Agentic Tools & Isolated Audits — 157):** `IFEval` (60) + 60/40 Medium-Hard `Epistemic Calibration` (60) + `SQLite/JSON Tools` (24) + Real STEM+Python `Compositional` (12) + Isolated Wiped Audits
+     - **Seamless Fast-Resume Continuation (`TARGET_GEN = 11`, Pareto/Drift Organic Growth `fixed_cap_min_acc=0.87`, `1.75B → ~2.06B–2.36B`):**
        - **Gen-5 (SWE Debugging & Algo — 246):** `HumanEvalFix` (120) + pre-2024 `LeetCode-Train` (120) + Multi-Skill (6)
        - **Gen-6 (ML & Finance — 139):** `TAT-QA-Train` (120) + ML/Finance/Stdin Algo code (16) + Docs
-       - **Gen-7 (2D Spatial & Planning — 167):** Programmatic `2D Grid` (80) + `Blocks-World Planning` (80) + Grid Code (5) + Docs
+       - **Gen-7 (2D Spatial & Planning — 167):** Programmatic `2D Grid` (80, 60% hint-free) + `Blocks-World Planning` (80) + Grid Code (5) + Docs
        - **Gen-8 (Law & Causality — 267):** `CaseHOLD-Train` (160) + `SuperGLUE COPA-Train` (100) + Defeasible/Game Code (5) + Docs
        - **Gen-9 (Medicine, Psych/ToM & Multilingual — 379):** `MedQA-USMLE-Train` (160) + `SocialIQA-Train` (120) + disjoint-language `Belebele` (80) + DSM/Clinical/Lang (15) + Docs
-       - **Gen-10 (Pragmatics, Irony, Creative & Visual UI — 179):** `Sarcasm-Train` (120) + `Pragmatics` (16) + `Creative Anti-Slop` (24) + `Visual SVG/HTML` (16) + Docs
+       - **Gen-10 (Pragmatics, Irony, Creative & Visual UI — 179):** `Sarcasm-Train` (120, CoT) + `Pragmatics` (16, CoT) + `Creative Anti-Slop` (24) + `Visual SVG/HTML` (16) + Docs
+       - **Gen-11 (Pure Deep Reasoning Amplifier — 295):** `qwedsacf/competition_math` Level 1–4 exact-rational `\boxed{}` (160, `768 tok/8`) + `WildEval/ZebraLogic` CSP deduction (120, `768 tok/8`) + 12 Deep Algorithmic Solvers + OpenStax Calculus/Algebra Handbook
 
 ### Step 3D — ValenceShell v2 / Native Paper & Release Freeze Gate
 Freeze scope and publish the **ValenceShell v2 (Native)** technical report & open-source release once all three empirical pillars are complete with persisted artifacts:
@@ -95,3 +96,9 @@ High-value scaling and deployment upgrades intentionally deferred until v2's den
 - **Low-VRAM / Edge Sleep Consolidation & Multimodal Prelude Extension:** Memory-efficient (quantized / LoRA-factored) sleep promotion for consumer GPUs plus **Full Multimodal (Vision/Audio) Text-JEPA Side-Router** (Balestriero & LeCun, 2026) and extensible modality adapters without breaking `FM-14` text coordinate invariance.
 - **Portable Shells via Procrustes Conjugation (*Plato's Key* Migration):** Cross-backbone warm-start (`h_B ≈ mu_B + s * R @ (h_A - mu_A)` with rectangular semi-orthogonal / pseudoinverse $R^+$ when $d_A \neq d_B$, `W_down_B = (1/s) W_down_A R^+`, mean-shift bias compensation `b_B = b_A + W_down_A mu_A - W_down_B mu_B`, and `W_up_B = s R W_up_A`).
 - **Asynchronous Multi-Tenant KV-Cache Serving** (versioned S-LoRA / Punica-style batched shell inference decoupled from background `sleep_consolidate`) & **`10^4+` Domain HNSW/NVMe Offloading with Provenance-Tagged GDPR Unlearning.**
+- **Post-Gen-11 Held-Out External Benchmarks & Personality Alignment Backlog:**
+  - **`MATH-500` (Strictly Held-Out Post-Gen-11 Eval):** Evaluate finished `Gen-11` Proton on the official 500-problem `MATH-500` test subset (never trained on; Gen-11 trains strictly on `competition_math` `split="train"`).
+  - **Custom Brand Personality Profile (`AA-PersonalityBench`, Post-Gen-11 Style Layer):** After deterministic RLVR finishes, add an optional lightweight DPO / Shell style layer shaping the 8 AA-PersonalityBench axes (*High Transparency, High Organization, High Conviction / Low Sycophancy, Ultra-Low Slop, Crisp Concision*).
+  - **Multi-Turn Stateful Enterprise Operations (`EnterpriseOps-Gym-AA`, v3):** Extend RLVR from single-turn verifiers to containerized multi-turn stateful tool-use episodes (164 SQL tables, 512 enterprise tools across ITSM/HR/CSM/Email/Drive with outcome-based DB state verification).
+  - **Research-Grade Frontier Physics (`CritPt`, v3 `14B–32B+` Scale):** Reserve unpublished research-level physics problems (`CritPt`) for larger `14B–32B+` ValenceShell backbones where `pass@8 > 0` provides real GRPO signal.
+  - **Next Fresh Scratch Run (4B/8B/Paper Reproduction) Gen-1..Gen-3 Polish:** Bump `Gen-3` `arc_grpo` / `sciq_grpo` (`384/6 -> 512/8`) and `Gen-2` `mbpp_grpo` (`256 -> 320`) on future from-scratch runs (unnecessary to re-run on the active 1.7B run where `Gen-3` is already banked at `ARC 75% / CoT ARC 73.3% / MBPP 43.8% / PPL 17.015`).
