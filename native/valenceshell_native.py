@@ -758,19 +758,36 @@ class NativeValenceShell(nn.Module):
             self.vacuum_basis = torch.zeros_like(state_dict[vb_key], device=self.vacuum_basis.device, dtype=self.vacuum_basis.dtype)
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
-    def _apply(self, fn):
-        # Snapshot tiny statistical/orthonormal/immune/routing fp32 buffers BEFORE super()._apply(fn)
+    def _apply(self, fn, recurse: bool = True):
+        # Snapshot tiny statistical/orthonormal/immune/routing/shell fp32 tensors BEFORE super()._apply(fn)
         # so .to(bfloat16)/.half() NEVER destructively round-trips them through 7-bit mantissa!
         _fp32_bufs = (
             "vacuum_mean", "vacuum_basis", "vacuum_salience_thresh",
             "immune_stage_means", "immune_last_means", "orbital_myelin", "orbital_utility",
         )
+        _fp32_mods = ("orbitals", "engram", "engram_to_model", "router")
+        cur_dev = self.embed_tokens.weight.device
+        changes_dtype = False
+        if cur_dev.type != "meta":
+            probe = fn(torch.zeros(1, device=cur_dev, dtype=torch.float32))
+            changes_dtype = isinstance(probe, torch.Tensor) and probe.is_floating_point() and (probe.dtype != torch.float32)
         saved_fp32: Dict[str, torch.Tensor] = {}
-        for buf_name in _fp32_bufs:
-            b_t = getattr(self, buf_name, None)
-            if isinstance(b_t, torch.Tensor) and b_t.is_floating_point() and not b_t.is_meta:
-                saved_fp32[buf_name] = b_t.detach().float().clone()
-        super()._apply(fn)
+        saved_mod_fp32: Dict[str, Dict[str, torch.Tensor]] = {}
+        if changes_dtype:
+            for buf_name in _fp32_bufs:
+                b_t = getattr(self, buf_name, None)
+                if isinstance(b_t, torch.Tensor) and b_t.is_floating_point() and not b_t.is_meta:
+                    saved_fp32[buf_name] = b_t.detach().float().clone()
+            if recurse:
+                for m_name in _fp32_mods:
+                    mod_m = getattr(self, m_name, None)
+                    if isinstance(mod_m, nn.Module):
+                        saved_mod_fp32[m_name] = {
+                            k: v.detach().float().clone()
+                            for k, v in mod_m.state_dict().items()
+                            if isinstance(v, torch.Tensor) and v.is_floating_point() and not v.is_meta
+                        }
+        super()._apply(fn, recurse=recurse)
         dev = self.embed_tokens.weight.device
         if dev.type != "meta":
             if self._vacuum_vecs is not None:
@@ -788,6 +805,22 @@ class NativeValenceShell(nn.Module):
                 if isinstance(b_t, torch.Tensor) and b_t.is_floating_point() and b_t.dtype != torch.float32:
                     src = saved_fp32.get(buf_name, b_t)
                     setattr(self, buf_name, src.to(device=dev, dtype=torch.float32))
+            if recurse:
+                for m_name in _fp32_mods:
+                    mod_m = getattr(self, m_name, None)
+                    if isinstance(mod_m, nn.Module) and any(
+                        t.is_floating_point() and t.dtype != torch.float32
+                        for t in list(mod_m.parameters()) + list(mod_m.buffers())
+                    ):
+                        mod_m.to(device=dev, dtype=torch.float32)
+                        snap_m = saved_mod_fp32.get(m_name)
+                        if snap_m:
+                            with torch.no_grad():
+                                sd_m = mod_m.state_dict()
+                                for k_s, v_s in snap_m.items():
+                                    if k_s in sd_m and sd_m[k_s].shape == v_s.shape:
+                                        sd_m[k_s].copy_(v_s.to(device=dev, dtype=torch.float32))
+                self.router._invalidate_cache()
             # Keep RoPE buffers strictly in fp32 so .to(bfloat16) never quantizes rotary phases!
             if self.rope_cos.dtype != torch.float32:
                 self._rebuild_rope_cache(int(self.rope_cos.size(2)), dev)
@@ -4814,7 +4847,8 @@ class NativeValenceShell(nn.Module):
             )
             ppl_drift, ppl_drift_r1, ppl_rel_drift, chatml_drift_rt, chatml_drift_r1, chatml_drift = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         else:
-            mid_fixed_tracker: Optional[Dict[str, Any]] = {} if (fixed_cap_min_acc is not None and can_expand) else None
+            # Always track best intermediate passing fixed-cap snapshot (protects both can_expand=True & VRAM-capped late gens!)
+            mid_fixed_tracker: Dict[str, Any] = {}
             ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
                 eff_steps, lr, seed,
                 es_min_skill=eff_fixed_min_skill,
@@ -4849,12 +4883,12 @@ class NativeValenceShell(nn.Module):
             )
             if fixed_base_ok and fixed_squeeze_ok:
                 accepted = True
-            elif can_expand and (fixed_base_ok or (mid_fixed_tracker is not None and "snap" in mid_fixed_tracker)):
+            elif can_expand and (fixed_base_ok or ("snap" in mid_fixed_tracker)):
                 # Two-tier squeeze trigger: passed base gate (either at final step or intermediate sweet-spot),
                 # but accuracy (< fixed_cap_min_acc) or drift pressure (> 75% gate) indicates FFN squeeze.
                 # Keep the stronger passing fixed-cap snapshot as 0%-rollback-risk fallback, then escalate!
-                mid_snap = mid_fixed_tracker.get("snap") if mid_fixed_tracker is not None else None
-                mid_metrics = mid_fixed_tracker.get("metrics") if mid_fixed_tracker is not None else None
+                mid_snap = mid_fixed_tracker.get("snap")
+                mid_metrics = mid_fixed_tracker.get("metrics")
                 if fixed_base_ok and (mid_metrics is None or min(skill_acc, coreset_acc) >= min(mid_metrics[4], mid_metrics[5])):
                     best_fixed_snap = _snapshot_core_coda()
                     best_fixed_metrics = (
@@ -4864,6 +4898,11 @@ class NativeValenceShell(nn.Module):
                 else:
                     best_fixed_snap = mid_snap
                     best_fixed_metrics = mid_metrics
+                accepted = False
+            elif (not can_expand) and ("snap" in mid_fixed_tracker):
+                # Late-gen / VRAM-capped sweet-spot recovery: final step drifted past gate, restore best passing intermediate!
+                best_fixed_snap = mid_fixed_tracker.get("snap")
+                best_fixed_metrics = mid_fixed_tracker.get("metrics")
                 accepted = False
             else:
                 accepted = False
@@ -5056,6 +5095,15 @@ class NativeValenceShell(nn.Module):
                 n_ep_o = len(oid_eps_cpu)
                 if n_ep_o == 0:
                     continue
+                # Always update any existing coreset entries explicitly revised by this orbital (even if skipped by strided sel_cs!)
+                for ids_rev, pl_rev in oid_eps_cpu:
+                    pk_rev = tuple(ids_rev[:pl_rev].tolist())
+                    if pk_rev in cs_prefix_to_idx:
+                        self.promoted_coreset[cs_prefix_to_idx[pk_rev]] = (ids_rev, pl_rev)
+                        if oid_is_raw:
+                            self._coreset_raw_prefixes.add(pk_rev)
+                        else:
+                            self._coreset_raw_prefixes.discard(pk_rev)
                 if isinstance(coreset_per_orbital, str):
                     assert coreset_per_orbital.lower() == "auto", f"Unknown coreset_per_orbital={coreset_per_orbital!r}"
                     k_cs = min(n_ep_o, max(4, min(16, int(round(math.sqrt(n_ep_o))))))
@@ -5129,7 +5177,7 @@ class NativeValenceShell(nn.Module):
             "effective_steps": eff_steps,
             "expanded": expanded_info,
             "growth_attempts": growth_attempts,
-            "fixed_cap_squeeze_triggered": bool(best_fixed_metrics is not None),
+            "fixed_cap_squeeze_triggered": bool(can_expand and best_fixed_metrics is not None),
             "fixed_cap_fallback": fixed_cap_fallback,
             "immune_recalibrated": immune_recalibrated,
         }
