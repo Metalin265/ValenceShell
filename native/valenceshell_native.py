@@ -4447,6 +4447,7 @@ class NativeValenceShell(nn.Module):
             expanded_old_dff: Optional[int] = None,
             es_min_skill: Optional[float] = None,
             es_min_coreset: Optional[float] = None,
+            track_best_out: Optional[Dict[str, Any]] = None,
         ) -> Tuple[float, float, float, float, float, float]:
             eff_es_skill = float(min_skill_acc if es_min_skill is None else es_min_skill)
             eff_es_coreset = float(min_coreset_acc if es_min_coreset is None else es_min_coreset)
@@ -4675,6 +4676,42 @@ class NativeValenceShell(nn.Module):
                         (max_ppl_drift is None or d_chk <= (0.60 * max_ppl_drift if max_ppl_drift > 0 else max_ppl_drift))
                         and (max_ppl_rel_drift is None or drel_chk <= (0.60 * max_ppl_rel_drift if max_ppl_rel_drift > 0 else max_ppl_rel_drift))
                     )
+                    # Track best intermediate passing fixed-cap snapshot so later steps can NEVER erode the safety net!
+                    if track_best_out is not None:
+                        base_ok_chk = (
+                            (max_ppl_drift is None or d_chk <= float(max_ppl_drift))
+                            and (max_ppl_rel_drift is None or drel_chk <= float(max_ppl_rel_drift))
+                            and (dcm_chk <= max_chatml_nll_drift)
+                            and (s_chk >= min_skill_acc)
+                            and (c_chk >= min_coreset_acc)
+                        )
+                        if base_ok_chk and min(s_chk, c_chk) > float(track_best_out.get("best_min_acc", -1.0)):
+                            res_mid = _eval_pure_proton(eval_cap=96)
+                            pm, pm1, cmm, cmm1, sm, cm_acc = res_mid
+                            dm_rt = (pm - base_ppl_pre) if base_chunks else 0.0
+                            dm_r1 = (pm1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
+                            dm = max(dm_rt, dm_r1)
+                            dm_rel = max(
+                                (pm / max(base_ppl_pre, 1e-6) - 1.0) if base_chunks else 0.0,
+                                (pm1 / max(base_ppl_pre_r1, 1e-6) - 1.0) if (base_chunks and r_t > 1) else 0.0,
+                            )
+                            dcm_rt_m = (cmm - chatml_nll_pre) if chatml_seqs else 0.0
+                            dcm_r1_m = (cmm1 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0
+                            dcm_m = max(dcm_rt_m, dcm_r1_m)
+                            mid_ok96 = (
+                                (max_ppl_drift is None or dm <= float(max_ppl_drift))
+                                and (max_ppl_rel_drift is None or dm_rel <= float(max_ppl_rel_drift))
+                                and (dcm_m <= max_chatml_nll_drift)
+                                and (sm >= min_skill_acc)
+                                and (cm_acc >= min_coreset_acc)
+                            )
+                            if mid_ok96 and min(sm, cm_acc) > float(track_best_out.get("best_min_acc", -1.0)):
+                                track_best_out["best_min_acc"] = min(sm, cm_acc)
+                                track_best_out["snap"] = _snapshot_core_coda()
+                                track_best_out["metrics"] = (
+                                    pm, pm1, cmm, cmm1, sm, cm_acc,
+                                    dm, dm_r1, dm_rel, dcm_rt_m, dcm_r1_m, dcm_m,
+                                )
                     if (
                         ppl_ok_es
                         and dcm_chk <= (0.60 * max_chatml_nll_drift if max_chatml_nll_drift > 0 else max_chatml_nll_drift)
@@ -4747,6 +4784,10 @@ class NativeValenceShell(nn.Module):
             ok_rel = True if max_ppl_rel_drift is None else (p_rel <= float(max_ppl_rel_drift))
             return ok_abs and ok_rel
 
+        if fixed_cap_min_acc is not None:
+            assert 0.0 <= float(fixed_cap_min_acc) <= 1.0, (
+                f"fixed_cap_min_acc must be in [0.0, 1.0], got {fixed_cap_min_acc}"
+            )
         eff_fixed_min_skill = max(min_skill_acc, float(fixed_cap_min_acc)) if (fixed_cap_min_acc is not None and can_expand) else min_skill_acc
         eff_fixed_min_coreset = max(min_coreset_acc, float(fixed_cap_min_acc)) if (fixed_cap_min_acc is not None and can_expand) else min_coreset_acc
         best_fixed_snap: Optional[Dict[str, Any]] = None
@@ -4762,10 +4803,12 @@ class NativeValenceShell(nn.Module):
             )
             ppl_drift, ppl_drift_r1, ppl_rel_drift, chatml_drift_rt, chatml_drift_r1, chatml_drift = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         else:
+            mid_fixed_tracker: Optional[Dict[str, Any]] = {} if (fixed_cap_min_acc is not None and can_expand) else None
             ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
                 eff_steps, lr, seed,
                 es_min_skill=eff_fixed_min_skill,
                 es_min_coreset=eff_fixed_min_coreset,
+                track_best_out=mid_fixed_tracker,
             )
             ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
             ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
@@ -4783,20 +4826,37 @@ class NativeValenceShell(nn.Module):
                 and (skill_acc >= min_skill_acc)
                 and (coreset_acc >= min_coreset_acc)
             )
-            fixed_squeeze_ok = (skill_acc >= eff_fixed_min_skill) and (coreset_acc >= eff_fixed_min_coreset)
+            fixed_drift_ok = (
+                (max_ppl_drift is None or ppl_drift <= (0.75 * max_ppl_drift if max_ppl_drift > 0 else max_ppl_drift))
+                and (max_ppl_rel_drift is None or ppl_rel_drift <= (0.75 * max_ppl_rel_drift if max_ppl_rel_drift > 0 else max_ppl_rel_drift))
+                and (chatml_drift <= (0.75 * max_chatml_nll_drift if max_chatml_nll_drift > 0 else max_chatml_nll_drift))
+            )
+            fixed_squeeze_ok = (
+                (skill_acc >= eff_fixed_min_skill)
+                and (coreset_acc >= eff_fixed_min_coreset)
+                and (fixed_drift_ok if (fixed_cap_min_acc is not None and can_expand) else True)
+            )
             if fixed_base_ok and fixed_squeeze_ok:
                 accepted = True
-            elif fixed_base_ok and can_expand:
-                # Two-tier squeeze trigger: passed base gate (e.g. >=0.80) but below fixed_cap_min_acc (e.g. 0.92).
-                # Snapshot safe fixed-cap state as fallback, then escalate to zero-init FFN expansion!
-                best_fixed_snap = _snapshot_core_coda()
-                best_fixed_metrics = (
-                    ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc,
-                    ppl_drift, ppl_drift_r1, ppl_rel_drift, chatml_drift_rt, chatml_drift_r1, chatml_drift,
-                )
+            elif can_expand and (fixed_base_ok or (mid_fixed_tracker is not None and "snap" in mid_fixed_tracker)):
+                # Two-tier squeeze trigger: passed base gate (either at final step or intermediate sweet-spot),
+                # but accuracy (< fixed_cap_min_acc) or drift pressure (> 75% gate) indicates FFN squeeze.
+                # Keep the stronger passing fixed-cap snapshot as 0%-rollback-risk fallback, then escalate!
+                mid_snap = mid_fixed_tracker.get("snap") if mid_fixed_tracker is not None else None
+                mid_metrics = mid_fixed_tracker.get("metrics") if mid_fixed_tracker is not None else None
+                if fixed_base_ok and (mid_metrics is None or min(skill_acc, coreset_acc) >= min(mid_metrics[4], mid_metrics[5])):
+                    best_fixed_snap = _snapshot_core_coda()
+                    best_fixed_metrics = (
+                        ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc,
+                        ppl_drift, ppl_drift_r1, ppl_rel_drift, chatml_drift_rt, chatml_drift_r1, chatml_drift,
+                    )
+                else:
+                    best_fixed_snap = mid_snap
+                    best_fixed_metrics = mid_metrics
                 accepted = False
             else:
                 accepted = False
+            mid_fixed_tracker = None
 
         if (not accepted) and can_expand:
             seen_deltas: set[int] = set()
@@ -4814,12 +4874,24 @@ class NativeValenceShell(nn.Module):
                 if dev.type == "cuda":
                     torch.cuda.empty_cache()
                 expanded_info = self.expand_proton_ffn_width(delta_dff)
-                stage_steps = int(eff_steps * (1.2 + 0.30 * g_stage)) if always_expand_on_promote else int(eff_steps * (1.5 + 0.25 * g_stage))
+                if always_expand_on_promote:
+                    stage_steps = int(eff_steps * (1.2 + 0.30 * g_stage))
+                elif best_fixed_metrics is not None:
+                    stage_steps = int(eff_steps * (1.2 + 0.25 * g_stage))
+                else:
+                    stage_steps = int(eff_steps * (1.5 + 0.25 * g_stage))
+                if best_fixed_metrics is not None:
+                    bf_min_es = min(best_fixed_metrics[4], best_fixed_metrics[5])
+                    es_exp_skill = min(eff_fixed_min_skill, max(min_skill_acc, bf_min_es + 0.03))
+                    es_exp_coreset = min(eff_fixed_min_coreset, max(min_coreset_acc, bf_min_es + 0.03))
+                else:
+                    es_exp_skill = min_skill_acc
+                    es_exp_coreset = min_coreset_acc
                 ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
                     stage_steps, lr, seed + 77 + g_stage * 31,
                     expanded_old_dff=int(expanded_info["old_d_ff"]),
-                    es_min_skill=eff_fixed_min_skill if best_fixed_metrics is not None else min_skill_acc,
-                    es_min_coreset=eff_fixed_min_coreset if best_fixed_metrics is not None else min_coreset_acc,
+                    es_min_skill=es_exp_skill,
+                    es_min_coreset=es_exp_coreset,
                 )
                 ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
                 ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
@@ -4838,8 +4910,60 @@ class NativeValenceShell(nn.Module):
                     and (coreset_acc >= min_coreset_acc)
                 )
                 if best_fixed_metrics is not None:
-                    bf_min_acc = min(best_fixed_metrics[4], best_fixed_metrics[5])
-                    accepted = exp_base_ok and (min(skill_acc, coreset_acc) >= bf_min_acc - 0.01)
+                    # Pareto / squeeze-relief gate: spend permanent +FFN params ONLY for genuine accuracy gain
+                    # (without drift blowup) OR material >=25% drift relief on a drift-squeezed fixed-cap fit!
+                    bf_skill, bf_coreset = best_fixed_metrics[4], best_fixed_metrics[5]
+                    bf_ppl_abs, bf_ppl_rel, bf_chatml = best_fixed_metrics[6], best_fixed_metrics[8], best_fixed_metrics[11]
+                    bf_min_acc = min(bf_skill, bf_coreset)
+                    bf_mean_acc = 0.5 * (bf_skill + bf_coreset)
+                    cur_min_acc = min(skill_acc, coreset_acc)
+                    cur_mean_acc = 0.5 * (skill_acc + coreset_acc)
+                    ppl_abs_safe = (
+                        True if max_ppl_drift is None
+                        else (ppl_drift <= max(bf_ppl_abs + 0.35, 0.60 * float(max_ppl_drift)))
+                    )
+                    ppl_rel_safe = (
+                        True if max_ppl_rel_drift is None
+                        else (ppl_rel_drift <= max(bf_ppl_rel + 0.02, 0.60 * float(max_ppl_rel_drift)))
+                    )
+                    cm_safe = (chatml_drift <= max(bf_chatml + 0.05, 0.60 * float(max_chatml_nll_drift)))
+                    acc_improved = (
+                        (
+                            (cur_min_acc >= bf_min_acc + 0.015)
+                            or (
+                                bf_min_acc < min(eff_fixed_min_skill, eff_fixed_min_coreset)
+                                and skill_acc >= eff_fixed_min_skill
+                                and coreset_acc >= eff_fixed_min_coreset
+                            )
+                        )
+                        and (cur_mean_acc >= bf_mean_acc)
+                        and ppl_abs_safe
+                        and ppl_rel_safe
+                        and cm_safe
+                    )
+                    bf_ppl_stressed = (
+                        (max_ppl_rel_drift is not None and bf_ppl_rel > 0.60 * float(max_ppl_rel_drift))
+                        or (max_ppl_drift is not None and max_ppl_drift > 0 and bf_ppl_abs > 0.60 * float(max_ppl_drift))
+                    )
+                    bf_cm_stressed = (max_chatml_nll_drift > 0 and bf_chatml > 0.60 * float(max_chatml_nll_drift))
+                    ppl_cut_ok = (
+                        (max_ppl_rel_drift is not None and bf_ppl_rel > 0 and ppl_rel_drift <= 0.75 * bf_ppl_rel)
+                        or (max_ppl_drift is not None and bf_ppl_abs > 0 and ppl_drift <= 0.75 * bf_ppl_abs)
+                    )
+                    cm_cut_ok = (bf_chatml > 0 and chatml_drift <= 0.75 * bf_chatml)
+                    drift_relieved = (
+                        (
+                            (bf_ppl_stressed and ppl_cut_ok and chatml_drift <= max(bf_chatml + 0.03, 0.75 * max_chatml_nll_drift))
+                            or (
+                                bf_cm_stressed
+                                and cm_cut_ok
+                                and (max_ppl_rel_drift is None or ppl_rel_drift <= max(bf_ppl_rel + 0.015, 0.75 * float(max_ppl_rel_drift)))
+                            )
+                        )
+                        and (cur_min_acc >= bf_min_acc - 0.01)
+                        and (cur_mean_acc >= bf_mean_acc - 0.01)
+                    )
+                    accepted = exp_base_ok and (acc_improved or drift_relieved)
                 else:
                     accepted = exp_base_ok
                 growth_attempts.append(
@@ -4901,6 +5025,8 @@ class NativeValenceShell(nn.Module):
                 "effective_steps": eff_steps,
                 "expanded": None,
                 "growth_attempts": growth_attempts,
+                "fixed_cap_squeeze_triggered": False,
+                "fixed_cap_fallback": False,
             }
 
         # Promotion ACCEPTED -> freeze Gen-(g+1) Proton, save/replace coreset, recycle Shells, recalibrate immune_gate!
