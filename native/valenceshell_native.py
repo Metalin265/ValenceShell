@@ -4571,6 +4571,12 @@ class NativeValenceShell(nn.Module):
         max_val_tasks: int = 24,
         tasks_per_round: Union[int, str, None] = None,
         seed: int = 42,
+        context_distill_fn: Optional[Callable[[int, torch.Tensor], Optional[torch.Tensor]]] = None,
+        context_distill_rollouts: int = 4,
+        context_distill_min_consensus: int = 1,
+        context_distill_filter_fn: Optional[Callable[[torch.Tensor], bool]] = None,
+        context_distill_weight: float = 0.35,
+        context_distill_max_per_round: int = 16,
     ) -> Dict[str, Any]:
         """Production GRPO Verifiable RLVR on Native ValenceShell Orbitals (FM-19).
 
@@ -4589,7 +4595,11 @@ class NativeValenceShell(nn.Module):
         dev = self.embed_tokens.weight.device
         n_all = len(tasks)
         if n_all == 0:
-            return {"tasks": 0, "train_tasks": 0, "val_tasks": 0, "effective_tasks_per_round": None, "solved_tasks": 0, "orbital": None, "myelinated": False}
+            return {
+                "tasks": 0, "train_tasks": 0, "val_tasks": 0, "effective_tasks_per_round": None,
+                "solved_tasks": 0, "scd_attempted": 0, "scd_rescued": 0, "scd_promoted_closed": 0,
+                "scd_rescue_rate": 0.0, "orbital": None, "myelinated": False,
+            }
 
         # Internal held-out validation split (when >= 5 tasks; capped at max_val_tasks so large datasets keep 90%+ for train!)
         if val_fraction > 0.0 and n_all >= 5:
@@ -4622,11 +4632,18 @@ class NativeValenceShell(nn.Module):
 
         eff_rlvr_edrop = (1.0 if skill_mode else 0.50) if engram_dropout is None else float(engram_dropout)
         solved_map: Dict[int, Tuple[torch.Tensor, int]] = {}
+        scd_buffer: Dict[int, Tuple[torch.Tensor, int]] = {}
         total_rollouts = 0
         passed_rollouts = 0
         effective_groups = 0
+        scd_attempted = 0
+        scd_rescued = 0
+        scd_promoted_closed = 0
+        scd_task_attempts: Dict[int, int] = {}
+        scd_prompt_cache: Dict[int, Optional[torch.Tensor]] = {}
         orb_id: Optional[int] = None
         grpo_opt: Optional[torch.optim.Optimizer] = None
+        scd_opt: Optional[torch.optim.Optimizer] = None
         orb_params: List[nn.Parameter] = []
         last_grpo_loss = 0.0
         last_sft_loss = None
@@ -4647,10 +4664,13 @@ class NativeValenceShell(nn.Module):
         eos_primary = eos_list[0] if eos_list else -1
         eos_set = set(eos_list)
 
-        def _sample_rollouts_batched(p_ids: torch.Tensor, g_cnt: int, temp: float) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        def _sample_rollouts_batched(
+            p_ids: torch.Tensor, g_cnt: int, temp: float, use_shell_override: Optional[bool] = None
+        ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
             """FM-17: Prefill-once (B=1) + zero-copy expand_batch(G) KV-cached parallel rollouts (10x-30x faster!)."""
-            p_1d = p_ids.to(dev)
+            p_1d = p_ids.reshape(-1).to(dev)
             p_l = int(p_1d.numel())
+            eff_use_shell = (orb_id is not None) if use_shell_override is None else bool(use_shell_override)
             cur = p_1d.unsqueeze(0).expand(g_cnt, -1).clone()  # (G, p_l)
             finished = torch.zeros(g_cnt, dtype=torch.bool, device=dev)
             lps_steps: List[torch.Tensor] = []
@@ -4658,7 +4678,7 @@ class NativeValenceShell(nn.Module):
 
             roll_ctx_hint = min(int(self.cfg.max_seq_len), p_l + int(max_new_tokens))
             use_exact_roll_kv = (r_explore > 1 and roll_ctx_hint <= 8192)
-            cache_1 = RecurrentKVCache.empty(self.cfg, exact_r_slots=(r_explore if use_exact_roll_kv else 1))
+            cache_1: Optional[RecurrentKVCache] = RecurrentKVCache.empty(self.cfg, exact_r_slots=(r_explore if use_exact_roll_kv else 1))
             cache_g: Optional[RecurrentKVCache] = None
             pre_rt_g: Optional[Dict[str, Any]] = None
             prev_nt: Optional[torch.Tensor] = None
@@ -4673,8 +4693,8 @@ class NativeValenceShell(nn.Module):
                         adaptive_halt=False,
                         prompt_start=0,
                         prompt_end=p_l,
-                        forced_orbital=orb_id if (orb_id is not None) else None,
-                        use_shell=(orb_id is not None),
+                        forced_orbital=orb_id if (eff_use_shell and orb_id is not None) else None,
+                        use_shell=eff_use_shell,
                         engram_dropout_override=eff_rlvr_edrop,
                         use_reflex_override=False,
                         return_telemetry=True,
@@ -4693,8 +4713,9 @@ class NativeValenceShell(nn.Module):
                         else:
                             nt[1:] = nt[0]
                     step_lp = logp0[nt]
-                    if max_new_tokens > 1:
+                    if max_new_tokens > 1 and cache_1 is not None:
                         cache_g = cache_1.expand_batch(g_cnt)
+                        cache_1 = None
                         pre_rt_g = {
                             "route": {
                                 "alpha": tel0["alpha"].expand(g_cnt, -1),
@@ -4715,7 +4736,7 @@ class NativeValenceShell(nn.Module):
                         adaptive_halt=False,
                         prompt_start=0,
                         prompt_end=p_l,
-                        use_shell=(orb_id is not None),
+                        use_shell=eff_use_shell,
                         use_reflex_override=False,
                         kv_cache=cache_g,
                         last_token_only=True,
@@ -4768,11 +4789,27 @@ class NativeValenceShell(nn.Module):
         else:
             eff_tasks_per_round = int(tasks_per_round) if tasks_per_round is not None else None
 
+        def _cap_closed_seq(p_ids_cpu: torch.Tensor, comp_ids_raw: torch.Tensor, span_cap: Optional[int]) -> torch.Tensor:
+            """Guarantee closed-book (prompt + completion) never exceeds self.cfg.max_seq_len even with EOS appended."""
+            p_l_loc = int(p_ids_cpu.numel())
+            max_comp = max(1, int(self.cfg.max_seq_len) - p_l_loc)
+            if span_cap is not None:
+                kept = comp_ids_raw[: min(max_comp, max(1, int(span_cap)))].detach().cpu()
+                if eos_primary >= 0 and (kept.numel() == 0 or int(kept[-1].item()) not in eos_set):
+                    if kept.numel() >= max_comp and max_comp > 1:
+                        kept = kept[: max_comp - 1]
+                    if kept.numel() < max_comp:
+                        kept = torch.cat([kept, torch.tensor([eos_primary], dtype=torch.long)])
+            else:
+                kept = comp_ids_raw[:max_comp].detach().cpu()
+            return torch.cat([p_ids_cpu, kept], dim=0)
+
         visit_counts = [0] * len(train_tasks)
         for rd in range(r_total):
             self.eval()
             # Keep records grouped by prompt so every minibatch preserves exact zero-mean group advantage cancellation!
             prompt_groups: List[List[Tuple[torch.Tensor, int, torch.Tensor, float]]] = []
+            scd_round_used = 0
             rd_rews: List[float] = []
             rd_passes = 0
 
@@ -4794,6 +4831,7 @@ class NativeValenceShell(nn.Module):
                 rng_py.shuffle(rd_task_indices)
             else:
                 rd_task_indices = list(range(len(train_tasks)))
+                rng_py.shuffle(rd_task_indices)
 
             with torch.no_grad():
                 for t_idx in rd_task_indices:
@@ -4826,24 +4864,73 @@ class NativeValenceShell(nn.Module):
                     for k_i, (ps_k, rw_k) in enumerate(zip(roll_passed, roll_rews)):
                         if ps_k and rw_k > best_r:
                             best_r, best_k = rw_k, k_i
+                    scd_rescued_this_task = False
                     if best_k >= 0:
                         g_best = roll_seqs[best_k]
-                        comp_b = g_best[p_len:]
                         span_cap = roll_ends[best_k] if roll_ends[best_k] is not None else verified_span_tokens
-                        if span_cap is not None:
-                            kept_c = comp_b[: max(1, int(span_cap))].detach().cpu()
-                            if eos_primary >= 0 and (kept_c.numel() == 0 or int(kept_c[-1].item()) not in eos_set):
-                                kept_c = torch.cat([kept_c, torch.tensor([eos_primary], dtype=torch.long)])
-                            trimmed = torch.cat([prompt_ids.detach().cpu(), kept_c], dim=0)
-                        else:
-                            trimmed = g_best
+                        trimmed = _cap_closed_seq(prompt_ids.detach().cpu(), g_best[p_len:], span_cap)
                         solved_map[t_idx] = (trimmed, p_len)
+                        if t_idx in scd_buffer:
+                            scd_buffer.pop(t_idx, None)
+                            scd_promoted_closed += 1
+                    elif (
+                        context_distill_fn is not None
+                        and float(context_distill_weight) > 0.0
+                        and int(context_distill_max_per_round) > 0
+                        and (t_idx not in solved_map)
+                        and (t_idx not in scd_buffer)
+                        and (scd_round_used < int(context_distill_max_per_round))
+                        and (scd_task_attempts.get(t_idx, 0) < 2)
+                    ):
+                        # Fallback-Only Self-Context Distillation (zero external teacher!):
+                        # Fires strictly on 0/K closed-book dead questions using pure Frozen Proton open-book reading.
+                        if t_idx not in scd_prompt_cache:
+                            raw_op = context_distill_fn(t_idx, prompt_ids)
+                            scd_prompt_cache[t_idx] = (
+                                None if raw_op is None else raw_op.reshape(-1).detach().cpu().long()
+                            )
+                        open_p = scd_prompt_cache[t_idx]
+                        min_gen_room = min(int(max_new_tokens), 64)
+                        if open_p is not None and 1 <= int(open_p.numel()) and (int(open_p.numel()) + min_gen_room <= self.cfg.max_seq_len):
+                            scd_round_used += 1
+                            scd_attempted += 1
+                            scd_task_attempts[t_idx] = scd_task_attempts.get(t_idx, 0) + 1
+                            open_pl = int(open_p.numel())
+                            g_cd = max(2, int(context_distill_rollouts))
+                            eff_min_cons = min(max(1, int(context_distill_min_consensus)), g_cd)
+                            cd_temp = max(float(temperature), 0.45) if eff_min_cons > 1 else float(temperature)
+                            cd_seqs, _ = _sample_rollouts_batched(open_p, g_cd, cd_temp, use_shell_override=False)
+                            cd_pass_cnt = 0
+                            best_cd_rw = -1e9
+                            best_cd_comp: Optional[torch.Tensor] = None
+                            best_cd_end: Optional[int] = None
+                            for g_cd_seq in cd_seqs:
+                                comp_cd = g_cd_seq[open_pl:]
+                                if comp_cd.numel() < 1:
+                                    continue
+                                ok_cd, rw_cd, end_cd = _call_verifier(verify_fn, comp_cd)
+                                if not ok_cd:
+                                    continue
+                                if context_distill_filter_fn is not None and (not bool(context_distill_filter_fn(comp_cd))):
+                                    continue
+                                cd_pass_cnt += 1
+                                if rw_cd > best_cd_rw:
+                                    best_cd_rw = rw_cd
+                                    best_cd_comp = comp_cd
+                                    best_cd_end = end_cd
+                            if cd_pass_cnt >= eff_min_cons and best_cd_comp is not None:
+                                span_cd = best_cd_end if best_cd_end is not None else verified_span_tokens
+                                # DISCARD open-book reference excerpt completely; store closed-book distillation target!
+                                closed_rescued = _cap_closed_seq(prompt_ids.detach().cpu(), best_cd_comp, span_cd)
+                                scd_buffer[t_idx] = (closed_rescued, p_len)
+                                scd_rescued += 1
+                                scd_rescued_this_task = True
 
                     # GRPO group-relative advantages A_k = (r_k - mu) / (std + 1e-4)
-                    # Damp partial-only groups (no passing rollout) by 0.25x so format bonus never reinforces wrong answers!
+                    # Damp partial-only groups (no passing rollout) by 0.25x; skip if SCD just rescued this task!
                     r_t = torch.tensor(roll_rews, dtype=torch.float32)
                     r_std = float(r_t.std(unbiased=False).item())
-                    if r_std > 1e-5:
+                    if r_std > 1e-5 and (not scd_rescued_this_task):
                         effective_groups += 1
                         advs = (r_t - r_t.mean()) / (r_std + 1e-4)
                         if not any(roll_passed):
@@ -4864,16 +4951,20 @@ class NativeValenceShell(nn.Module):
                 mean_reward_by_round.append(round(sum(rd_rews) / float(len(rd_rews)), 4))
                 pass_rate_by_round.append(round(rd_passes / float(len(rd_rews)), 4))
 
-            if not solved_map and not prompt_groups:
+            if not solved_map and not prompt_groups and not scd_buffer:
                 continue
 
-            # Spawn orbital & persistent GRPO optimizer ONCE (never reset Adam moments between rounds!)
+            # Spawn orbital & dedicated GRPO/SCD optimizers ONCE (isolated Adam moments + true LR scaling for SCD!)
             if orb_id is None:
-                init_rvs = [train_prompt_rv_map[i] for i in sorted(solved_map.keys()) if i in train_prompt_rv_map] or train_prompt_rvs
+                init_keys = sorted(solved_map.keys()) or sorted(scd_buffer.keys())
+                init_rvs = [train_prompt_rv_map[i] for i in init_keys if i in train_prompt_rv_map] or train_prompt_rvs
                 orb_id = self.spawn_orbital(init_rvs, skill_mode=skill_mode, resonant_proto=skill_res_proto)
                 orb_params = list(self.orbitals[orb_id].down.parameters()) + list(self.orbitals[orb_id].up.parameters())
                 grpo_opt = torch.optim.AdamW(orb_params, lr=lr, weight_decay=1e-3 if skill_mode else 1e-4)
+                scd_lr = max(1e-6, float(lr) * max(0.05, float(context_distill_weight)))
+                scd_opt = torch.optim.AdamW(orb_params, lr=scd_lr, weight_decay=1e-3 if skill_mode else 1e-4)
 
+            kl_stopped = False
             # 1) Production GRPO Clipped Policy Gradient + Bounded Schulman k3 KL Tether
             if prompt_groups and grpo_opt is not None:
                 # Skip redundant old_lp recompute when exact_r_slots already produced bit-exact rollout log-probs!
@@ -4998,6 +5089,58 @@ class NativeValenceShell(nn.Module):
                     if kl_stopped:
                         break
 
+            # 1b) Closed-Book Full-Vocab KL-Tethered Self-Context Distillation (dedicated scd_opt, reference already discarded!)
+            if scd_buffer and scd_opt is not None and (not kl_stopped) and float(context_distill_weight) > 0.0:
+                for i in range(self.cfg.max_branches):
+                    for p in self.orbitals[i].parameters():
+                        p.requires_grad_(False)
+                for p in orb_params:
+                    p.requires_grad_(True)
+                self.engram.tables.requires_grad_(False)
+
+                scd_items = list(scd_buffer.values())
+                if len(scd_items) > 16:
+                    scd_items = rng_py.sample(scd_items, 16)
+                beta_scd_kl = max(0.05, 5.0 * float(beta_kl))
+                total_scd_toks = sum(max(0, int(c_seq.numel()) - int(c_pl)) for c_seq, c_pl in scd_items)
+                if total_scd_toks > 0:
+                    for _scd_ep in range(2):
+                        scd_opt.zero_grad(set_to_none=True)
+                        for c_seq, c_pl in scd_items:
+                            xg_c = c_seq.unsqueeze(0).to(dev)
+                            yc_c = xg_c[0, c_pl:]
+                            n_tc = int(yc_c.numel())
+                            if n_tc <= 0:
+                                continue
+                            self.eval()
+                            with torch.no_grad():
+                                lg_ref_c = self.forward(
+                                    xg_c, recurrence_steps=r_explore, adaptive_halt=False, use_shell=False, logit_start=c_pl - 1
+                                )
+                                ref_logp_all = F.log_softmax(lg_ref_c[0, :-1, :].float(), dim=-1)
+                                del lg_ref_c
+                            self.train()
+                            lg_new_c = self.forward(
+                                xg_c, recurrence_steps=r_explore, adaptive_halt=False, prompt_end=c_pl,
+                                forced_orbital=orb_id, use_shell=True, engram_dropout_override=eff_rlvr_edrop,
+                                use_reflex_override=False, logit_start=c_pl - 1,
+                            )
+                            new_logp_all = F.log_softmax(lg_new_c[0, :-1, :].float(), dim=-1)
+                            del lg_new_c
+                            new_lp_c = new_logp_all.gather(1, yc_c.unsqueeze(1)).squeeze(1)
+                            # Exact full-vocab reverse KL D_KL(pi_shell || pi_ref), chunked to bound peak VRAM!
+                            kl_slices = []
+                            for st_k in range(0, n_tc, 128):
+                                nl_sl = new_logp_all[st_k : st_k + 128]
+                                rl_sl = ref_logp_all[st_k : st_k + 128]
+                                kl_slices.append((nl_sl.exp() * (nl_sl - rl_sl)).sum(dim=-1))
+                            kl_full_c = torch.cat(kl_slices, dim=0)
+                            tok_loss_c = (-new_lp_c) + beta_scd_kl * kl_full_c
+                            (tok_loss_c.sum() / float(total_scd_toks)).backward()
+                            del new_logp_all, ref_logp_all, kl_full_c
+                        torch.nn.utils.clip_grad_norm_(orb_params, 1.0)
+                        scd_opt.step()
+
             # 2) Mild optional verified-positive SFT anchor (preserves GRPO KL tether; records episodes!)
             eff_sft = int(sft_anchor_steps) if sft_anchor_steps is not None else max(8, min(18, train_steps // 3))
             if solved_map:
@@ -5028,6 +5171,30 @@ class NativeValenceShell(nn.Module):
             if len(solved_map) >= len(train_tasks) and len(mean_reward_by_round) >= 2 and mean_reward_by_round[-1] >= 0.90:
                 break
 
+        # Final closed-book greedy verification of remaining scd_buffer rescues:
+        # ONLY rescues that now pass STRICTLY CLOSED-BOOK promote into solved_map & episodic_buffer!
+        if orb_id is not None and scd_buffer:
+            self.eval()
+            newly_promoted: List[Tuple[torch.Tensor, int]] = []
+            with torch.no_grad():
+                for t_idx_s in list(scd_buffer.keys()):
+                    p_s, vfn_s = train_tasks[t_idx_s]
+                    p_ls = int(p_s.numel())
+                    g_s_list, _ = _sample_rollouts_batched(p_s, 1, 0.0)
+                    comp_s = g_s_list[0][p_ls:]
+                    if comp_s.numel() >= 1:
+                        ok_s, _, end_s = _call_verifier(vfn_s, comp_s)
+                        if ok_s:
+                            span_s = end_s if end_s is not None else verified_span_tokens
+                            cl_s = _cap_closed_seq(p_s.detach().cpu(), comp_s, span_s)
+                            solved_map[t_idx_s] = (cl_s, p_ls)
+                            newly_promoted.append((cl_s, p_ls))
+                            scd_buffer.pop(t_idx_s, None)
+                            scd_promoted_closed += 1
+            if newly_promoted:
+                self._record_episodes_dedup(newly_promoted, orb_id, max_per_orbital=max(512, len(train_tasks)))
+                self.orbital_utility[orb_id] = max(float(self.orbital_utility[orb_id].item()), 0.35)
+
         if orb_id is None or (not solved_map):
             # Release empty/unsolved temporary orbital cleanly so ZERO zombie orbitals ever leak across generations!
             if orb_id is not None:
@@ -5055,6 +5222,10 @@ class NativeValenceShell(nn.Module):
                 "total_rollouts": total_rollouts,
                 "passed_rollouts": passed_rollouts,
                 "effective_groups": effective_groups,
+                "scd_attempted": scd_attempted,
+                "scd_rescued": scd_rescued,
+                "scd_promoted_closed": scd_promoted_closed,
+                "scd_rescue_rate": round(scd_rescued / max(1, scd_attempted), 3),
                 "mean_reward_by_round": mean_reward_by_round,
                 "pass_rate_by_round": pass_rate_by_round,
                 "orbital": None,
@@ -5102,6 +5273,10 @@ class NativeValenceShell(nn.Module):
             "total_rollouts": total_rollouts,
             "passed_rollouts": passed_rollouts,
             "effective_groups": effective_groups,
+            "scd_attempted": scd_attempted,
+            "scd_rescued": scd_rescued,
+            "scd_promoted_closed": scd_promoted_closed,
+            "scd_rescue_rate": round(scd_rescued / max(1, scd_attempted), 3),
             "mean_reward_by_round": mean_reward_by_round,
             "pass_rate_by_round": pass_rate_by_round,
             "mean_kl": round(mean_kl_last, 4),
