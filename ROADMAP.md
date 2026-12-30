@@ -58,12 +58,12 @@ Verified on our `53.9M` **Gen-0 Proton** (`native_50m_proton_v3_latest.pt`, pers
 4. **Pure Production GRPO RLVR (`sft_anchor_steps=0`, `FM-19`):** `7,392` rollouts with `0` gold labels & `0` SFT steps on recycled Gen-2 Orbital 0 lifted `pass_rate: 22.0% -> 38.2%`, `val_ratio = 68.4% (13/19)`, strictly unseen `7/20 -> 11/20` (`61.5%` pooled unseen), `20/20` routed, `+0.0000` PPL drift.
 5. **Hygiene (`FM-11/12/13`):** `3/3` junk blocked, `2/2` JSON/CSV spared, 1-shot lie blocked, textbook 3-shot shift (`0.400 -> 0.637 -> 0.750`). *(Short-Q&A `clean_novel = 0/4` vs. `L=96` FineWeb calibration logged for Pre-3C length-matched anchor LOO.)*
 
-### Step 3C — Systems Hardening & `Qwen3-1.7B` 10-Generation Pure Real-World Self-Growth (Code Complete — Ready for A100-80GB)
+### Step 3C — Systems Hardening & `Qwen3-1.7B` 11-Generation Pure Real-World Self-Growth (+ Post-`Gen-11` TR `Gen-12/13`)
 1. **Pre-1.7B Systems, 128K YaRN & Scale-Invariant Adaptation (Complete — Verified `7/7` in `bench_pre3c_hardening.py`):**
    - Exact-`R` `RecurrentKVCache` (`FM-17`), `O(d)` latent-state convergence halting (`FM-18`), official HF `128K` Dynamic YaRN + 4096-tok chunked prefill, streaming `O(d²)` vacuum + `M=1` merge + `FM-09` strided scan + `FM-11..13` Sybil-proof hygiene.
    - Zero model-size cherry-picking: `from_hf_qwen3()` auto-derives layer split & `branch_rank = d_model // 16`; `GROWTH_SCHEDULE`, OOM-safe `MAX_CORE_DFF`, μP width-scaled `PROMOTE_LR`, scale-invariant relative PPL gate (`max_ppl_rel_drift = 0.08`), `tasks_per_round="auto"`, `steps="auto"`, `coreset_per_orbital="auto"`, and `max_eps_per_orbital=None`.
-2. **`Qwen/Qwen3-1.7B` 10-Generation Pedagogically Scaffolded Pure Real-World Curriculum ([`native/colab_a100_step3c_qwen3_1_7b.ipynb`](native/colab_a100_step3c_qwen3_1_7b.ipynb)):**
-   - **~2,680 pure real-world tasks** across 10 generations (**0% fictional data promoted into Proton weights**; all `FM-11..13` Hygiene, `demyelinate_orbital()` Live Revision, and All-6-Primitives audits run in cleanly wiped isolated shells!), evaluated on **27 strictly held-out axes** at every generation:
+2. **`Qwen/Qwen3-1.7B` 11-Generation Pedagogically Scaffolded Pure Real-World Curriculum ([`native/colab_a100_step3c_qwen3_1_7b.ipynb`](native/colab_a100_step3c_qwen3_1_7b.ipynb)):**
+   - **~2,975 pure real-world tasks** across 11 generations (plus optional post-`Gen-11` Turkish `Gen-12/13` continuation adding ~1,004 tasks; **0% fictional data promoted into Proton weights**; all `FM-11..13` Hygiene, `demyelinate_orbital()` Live Revision, and All-6-Primitives audits run in cleanly wiped isolated shells!), evaluated on **27 strictly held-out axes** at every generation:
      - **Deep-First Default Milestone (`TARGET_GEN = 4`, `1.75B → ~2.15B`, ~2.5–3.5 hr on A100-80GB):**
        - **Gen-1 (Math & Logic — 296):** `GSM8K-Train` (256) + `Boolean Logic` (40)
        - **Gen-2 (Core Code — 374):** FULL `MBPP-Train` (374)
@@ -77,12 +77,17 @@ Verified on our `53.9M` **Gen-0 Proton** (`native_50m_proton_v3_latest.pt`, pers
        - **Gen-9 (Medicine, Psych/ToM & Multilingual — 379):** `MedQA-USMLE-Train` (160) + `SocialIQA-Train` (120) + disjoint-language `Belebele` (80) + DSM/Clinical/Lang (15) + Docs
        - **Gen-10 (Pragmatics, Irony, Creative & Visual UI — 179):** `Sarcasm-Train` (120, CoT) + `Pragmatics` (16, CoT) + `Creative Anti-Slop` (24) + `Visual SVG/HTML` (16) + Docs
        - **Gen-11 (Pure Deep Reasoning Amplifier — 295):** `qwedsacf/competition_math` Level 1–4 exact-rational `\boxed{}` (160, `768 tok/8`) + `WildEval/ZebraLogic` CSP deduction (120, `768 tok/8`) + 12 Deep Algorithmic Solvers + OpenStax Calculus/Algebra Handbook
+     - **Turkish Specialization & Official TÜBİTAK `BILGEM-AI` Held-Out Evaluation (`TARGET_GEN = 12..13`, Cell 10 — implemented for post-`Gen-11` continuation; results pending A100 run):**
+       - **Turkish-aware BM25 & Verifiers:** Locale-exact `İ/ı` casing, Unicode + 5-char agglutinative stemming (`DomainHandbook(..., lang="tr")`), bilingual `verify_mcq_letter` (`Cevap:`/`Yanıt:`), Turkish `1.250,50 TL` numeric parser (`parse_tr_number`/`grade_tr_number`), `run_tr_ifeval_verifier` (Turkish abbreviations + anti-slop), and `grade_tr_omniscience` (anti-hallucination for fake statutes).
+       - **Gen-12 (Turkish Core, History & Reasoning — ~516 tasks):** `Alaeddin/wikipedia-turkish` + Turkish History/Grammar Handbook + `turkish-db/turkish-grammar-mmlu` (140) + `malhajar/mmlu_tr-v0.2` `validation` (120) + curated Türk Tarihi MCQ (36) + `ituperceptron/turkish-math-186k` exact-rational (120) + `TR-IFEval-Train` (60) + official double-negation/exception logic (40).
+       - **Gen-13 (Expanded Turkish Applied — ~488 tasks):** `hasankursun/turkish-legislation-corpus` (`mevzuat.gov.tr`) + `Alaeddin/wikipedia-turkish` + `Turkish-NLI/legal_nli_TR_V1` (120) + `malhajar/mmlu_tr-v0.2` Law/Medicine/Finance/Management `validation` (140) + Turkish→Python & Law/Tax/Finance *Rules-as-Code* (48) + Turkish Enterprise `1.250,50 TL` Financials / SQLite / JSON Tools (48) + `TR-Epistemic` 60/40 fake-statute traps (60) + Turkish Idioms/Irony/Cultural Context (48) + `LongCtx-TR` contracts (24).
+       - **Zero-Contamination Held-Out Turkish Eval (`eval_turkish_suite`, 10 axes alongside all 27 English axes):** `BILGEM-AI/ARC-Challenge-TR`, `BILGEM-AI/GSM8K-TR`, `BILGEM-AI/Hellaswag-TR`, `BILGEM-AI/PIQA-TR`, `AYueksel/TurkishMMLU` (`All/test` + separate `History`), disjoint `facebook/belebele` `tur_Latn`, `TR-IFEval-Unseen` (24), `TR-Omniscience-Unseen` (30), `TR-Fin/SQL/Tool-Unseen` (20), and `TR-Wiki-PPL` (`skip_rows=55000`).
 
 ### Step 3D — ValenceShell v2 / Native Paper & Release Freeze Gate
 Freeze scope and publish the **ValenceShell v2 (Native)** technical report & open-source release once all three empirical pillars are complete with persisted artifacts:
 1. **53.9M From-Scratch 6-Axis Proof** *(Complete — Step 3A)*,
 2. **Multi-Generation Self-Growth (`Gen-0 -> Gen-1 -> Gen-2`) + Reversible Demyelination + Production GRPO RLVR** *(Complete — Step 3B)*,
-3. **`Qwen3-1.7B` 10-Generation Real-World Self-Growth across 27 Held-Out Axes (A100-80GB)** *(Step 3C — Running Next)*.
+3. **`Qwen3-1.7B` 11-Generation Real-World Self-Growth across 27 Held-Out Axes (A100-80GB; plus optional post-`Gen-11` Turkish `Gen-12/13` continuation)** *(Step 3C — Running Next)*.
 
 ---
 
