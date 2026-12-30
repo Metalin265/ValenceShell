@@ -5624,19 +5624,43 @@ class NativeValenceShell(nn.Module):
         context_distill_weight: float = 0.35,
         context_distill_max_per_round: int = 16,
         prompt_batch_size: Union[int, str] = "auto",
+        adaptive_zpd_rollouts: bool = True,
+        zpd_probe_rollouts: int = 3,
+        prefix_credit_assignment: bool = True,
+        prefix_shared_weight: float = 0.25,
+        contrastive_replay_capacity: int = 24,
+        contrastive_replay_per_round: int = 4,
+        contrastive_replay_max_age: int = 2,
+        repair_prompt_fn: Optional[Callable[[int, torch.Tensor, torch.Tensor, str], Optional[torch.Tensor]]] = None,
+        repair_rollouts: int = 2,
+        repair_max_per_round: int = 16,
+        repair_weight: float = 0.35,
+        self_verify_prompt_fn: Optional[Callable[[torch.Tensor, torch.Tensor, bool], Optional[Tuple[torch.Tensor, int]]]] = None,
+        self_verify_weight: float = 0.15,
+        self_verify_max_per_round: int = 12,
+        max_sv_label_tokens: int = 32,
     ) -> Dict[str, Any]:
-        """Production GRPO Verifiable RLVR on Native ValenceShell Orbitals (FM-19).
+        """Production GRPO Verifiable RLVR on Native ValenceShell Orbitals (FM-19, v2.1).
 
-        - **Batched Parallel Rollouts (`B = n_rollouts`):** generates greedy + G-1 stochastic rollouts
-          in a single batched forward pass per decoding step (with per-rollout EOS stopping).
-        - **Group-Relative Positive + Negative Advantages:** `A_k = (r_k - mean) / (std + 1e-4)` over
-          graded partial rewards `rew in [0, 1]` and optional `(passed, rew, verified_end_idx)`.
-        - **Memory-Safe Schulman `k3` KL Tether:** caches strictly token-level Frozen-Proton `ref_lp`
-          (`O(T)` memory instead of `O(T * V)` — 50,000x less VRAM at `V=50K..152K`!) and optimizes
-          clipped surrogate + unbiased non-negative `k3 = exp(ref - new) - (ref - new) - 1`, with
-          token-level Dr.GRPO normalization, `ppo_epochs` full-dataset cycling, and `target_kl` early stop.
-        - **Held-Out Validation Gate (FM-19):** splits `val_fraction` (when `len(tasks) >= 5`) to gate
-          R_explore -> R=1 myelination and reports per-round reward/pass-rate/KL/clip telemetry.
+        - **Batched Parallel Rollouts (`B = P * G`):** generates left-padded multi-prompt rollouts
+          in parallel with exact-`R` KV-cache and per-rollout EOS stopping.
+        - **ZPD Adaptive Rollouts (`adaptive_zpd_rollouts`):** probes `G_probe` rollouts first,
+          stopping early on mastered (`K/K`) or repeat dead-wall (`0/K`) tasks and expanding only
+          informative/first-time tasks with pure stochastic Stage-2 rollouts (`include_greedy=False`).
+        - **Cerebellar Error-Driven Self-Repair (`repair_prompt_fn`):** converts verifier diagnostic
+          feedback on `0/K` failures into bounded self-correction attempts (filtered by
+          `context_distill_filter_fn` when provided) whose passing outputs enter `scd_buffer` for
+          closed-book KL-tethered distillation and final closed-book verification.
+        - **Prefix-Divergence Credit Assignment (`prefix_credit_assignment`):** attenuates negative
+          advantage weights on shared longest-common-prefix tokens matching a passing rollout while
+          keeping premature EOS stops at full penalty weight.
+        - **Hippocampal Contrastive Replay (`contrastive_replay_*`):** caches high-contrast GRPO
+          groups with their Frozen-Proton `ref_lp` values for bounded off-policy reuse without
+          triggering per-round `target_kl` early stops from stale entries.
+        - **Free `PASS/FAIL` Self-Verification (`self_verify_prompt_fn`):** trains a strictly
+          50/50-balanced, KL-tethered internal-critic signal from mixed pass/fail rollout pairs.
+        - **Memory-Safe Schulman `k3` KL Tether & Held-Out Val Gate (FM-19):** caches `O(T)` token-level
+          Frozen-Proton `ref_lp`, optimizes clipped surrogate + bounded `k3`, and gates myelination.
         """
         assert bool(self.proton_frozen.item()), "Call freeze_proton() before RLVR apprenticeship!"
         dev = self.embed_tokens.weight.device
@@ -5646,7 +5670,11 @@ class NativeValenceShell(nn.Module):
                 "tasks": 0, "train_tasks": 0, "val_tasks": 0, "effective_tasks_per_round": None,
                 "effective_prompt_batch_size": 1,
                 "solved_tasks": 0, "scd_attempted": 0, "scd_rescued": 0, "scd_promoted_closed": 0,
-                "scd_rescue_rate": 0.0, "orbital": None, "myelinated": False,
+                "scd_rescue_rate": 0.0,
+                "zpd_rollouts_saved": 0, "zpd_early_mastered": 0, "zpd_early_dead_routed": 0,
+                "repair_attempted": 0, "repair_rescued": 0, "repair_rescue_rate": 0.0,
+                "replay_groups_used": 0, "replay_buffer_size": 0, "self_verify_pairs_trained": 0,
+                "orbital": None, "myelinated": False,
             }
 
         # Internal held-out validation split (when >= 5 tasks; capped at max_val_tasks so large datasets keep 90%+ for train!)
@@ -5658,11 +5686,13 @@ class NativeValenceShell(nn.Module):
             train_tasks = list(tasks)
             val_tasks = []
 
-        def _call_verifier(vfn, comp_ids: torch.Tensor) -> Tuple[bool, float, Optional[int]]:
+        def _call_verifier(vfn, comp_ids: torch.Tensor) -> Tuple[bool, float, Optional[int], Optional[str]]:
             res = vfn(comp_ids)
+            if len(res) >= 4:
+                return bool(res[0]), float(res[1]), (None if res[2] is None else int(res[2])), (None if res[3] is None else str(res[3]))
             if len(res) >= 3:
-                return bool(res[0]), float(res[1]), (None if res[2] is None else int(res[2]))
-            return bool(res[0]), float(res[1]), None
+                return bool(res[0]), float(res[1]), (None if res[2] is None else int(res[2])), None
+            return bool(res[0]), float(res[1]), None, None
 
         # Precompute route vectors & token packs across train prompts (keyed by t_idx so skips never misalign!)
         self.eval()
@@ -5690,9 +5720,28 @@ class NativeValenceShell(nn.Module):
         scd_task_attempts: Dict[int, int] = {}
         scd_train_counts: Dict[int, int] = {}
         scd_prompt_cache: Dict[int, Optional[torch.Tensor]] = {}
+        zero_pass_streak: Dict[int, int] = {}
+        zpd_rollouts_saved = 0
+        zpd_early_mastered = 0
+        zpd_early_dead_routed = 0
+        repair_attempted = 0
+        repair_rescued = 0
+        repair_task_attempts: Dict[int, int] = {}
+        contrastive_replay: Dict[int, Dict[str, Any]] = {}
+        replay_groups_used = 0
+        self_verify_pairs_trained = 0
+        sv_saved_pairs: List[Tuple[Tuple[torch.Tensor, int], Tuple[torch.Tensor, int]]] = []
+        has_scd_cfg = (context_distill_fn is not None and float(context_distill_weight) > 0.0)
+        has_repair_cfg = (repair_prompt_fn is not None and float(repair_weight) > 0.0)
+        eff_distill_w = max(
+            float(context_distill_weight) if has_scd_cfg else 0.0,
+            float(repair_weight) if has_repair_cfg else 0.0,
+        )
+        has_sv_cfg = (self_verify_prompt_fn is not None and float(self_verify_weight) > 0.0 and int(self_verify_max_per_round) >= 2)
         orb_id: Optional[int] = None
         grpo_opt: Optional[torch.optim.Optimizer] = None
         scd_opt: Optional[torch.optim.Optimizer] = None
+        sv_opt: Optional[torch.optim.Optimizer] = None
         orb_params: List[nn.Parameter] = []
         last_grpo_loss = 0.0
         last_sft_loss = None
@@ -5714,7 +5763,11 @@ class NativeValenceShell(nn.Module):
         eos_set = set(eos_list)
 
         def _sample_rollouts_batched(
-            p_ids: torch.Tensor, g_cnt: int, temp: float, use_shell_override: Optional[bool] = None
+            p_ids: torch.Tensor,
+            g_cnt: int,
+            temp: float,
+            use_shell_override: Optional[bool] = None,
+            include_greedy: bool = True,
         ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
             """FM-17: Prefill-once (B=1) + zero-copy expand_batch(G) KV-cached parallel rollouts (10x-30x faster!)."""
             p_1d = p_ids.reshape(-1).to(dev)
@@ -5754,13 +5807,20 @@ class NativeValenceShell(nn.Module):
                     nl0 = lg0[0, -1, :].float()  # (V,)
                     logp0 = F.log_softmax(nl0, dim=-1)
                     nt = torch.empty(g_cnt, dtype=torch.long, device=dev)
-                    nt[0] = nl0.argmax(dim=-1)
-                    if g_cnt > 1:
+                    if include_greedy:
+                        nt[0] = nl0.argmax(dim=-1)
+                        if g_cnt > 1:
+                            if temp > 0.0:
+                                probs0 = F.softmax(nl0 / max(float(temp), 1e-4), dim=-1)
+                                nt[1:] = torch.multinomial(probs0, num_samples=g_cnt - 1, replacement=True, generator=torch_gen)
+                            else:
+                                nt[1:] = nt[0]
+                    else:
                         if temp > 0.0:
                             probs0 = F.softmax(nl0 / max(float(temp), 1e-4), dim=-1)
-                            nt[1:] = torch.multinomial(probs0, num_samples=g_cnt - 1, replacement=True, generator=torch_gen)
+                            nt[:] = torch.multinomial(probs0, num_samples=g_cnt, replacement=True, generator=torch_gen)
                         else:
-                            nt[1:] = nt[0]
+                            nt[:] = nl0.argmax(dim=-1)
                     step_lp = logp0[nt]
                     if max_new_tokens > 1 and cache_1 is not None:
                         cache_g = cache_1.expand_batch(g_cnt)
@@ -5795,13 +5855,20 @@ class NativeValenceShell(nn.Module):
                     nl = lg[:, -1, :].float()  # (G, V)
                     logp_all = F.log_softmax(nl, dim=-1)
                     nt = torch.empty(g_cnt, dtype=torch.long, device=dev)
-                    nt[0] = nl[0].argmax(dim=-1)
-                    if g_cnt > 1:
+                    if include_greedy:
+                        nt[0] = nl[0].argmax(dim=-1)
+                        if g_cnt > 1:
+                            if temp > 0.0:
+                                probs = F.softmax(nl[1:] / max(float(temp), 1e-4), dim=-1)
+                                nt[1:] = torch.multinomial(probs, num_samples=1, generator=torch_gen).squeeze(-1)
+                            else:
+                                nt[1:] = nl[1:].argmax(dim=-1)
+                    else:
                         if temp > 0.0:
-                            probs = F.softmax(nl[1:] / max(float(temp), 1e-4), dim=-1)
-                            nt[1:] = torch.multinomial(probs, num_samples=1, generator=torch_gen).squeeze(-1)
+                            probs = F.softmax(nl / max(float(temp), 1e-4), dim=-1)
+                            nt[:] = torch.multinomial(probs, num_samples=1, generator=torch_gen).squeeze(-1)
                         else:
-                            nt[1:] = nl[1:].argmax(dim=-1)
+                            nt[:] = nl.argmax(dim=-1)
                     if eos_primary >= 0:
                         nt = torch.where(finished, torch.full_like(nt, eos_primary), nt)
                     step_lp = logp_all.gather(1, nt.unsqueeze(1)).squeeze(1)
@@ -5831,20 +5898,21 @@ class NativeValenceShell(nn.Module):
             temp: float,
             use_shell_override: Optional[bool] = None,
             rv_list: Optional[Sequence[torch.Tensor]] = None,
+            include_greedy: bool = True,
         ) -> List[Tuple[List[torch.Tensor], List[torch.Tensor]]]:
             """Hardware-adaptive bit-exact left-padded parallel multi-prompt rollout decoder (`P` prompts x `G` rollouts!)."""
             n_p = len(p_ids_list)
             if n_p == 0:
                 return []
             if n_p == 1:
-                return [_sample_rollouts_batched(p_ids_list[0], g_cnt, temp, use_shell_override=use_shell_override)]
+                return [_sample_rollouts_batched(p_ids_list[0], g_cnt, temp, use_shell_override=use_shell_override, include_greedy=include_greedy)]
 
             p_cpus = [p.reshape(-1).detach().cpu().long() for p in p_ids_list]
             p_lens = [int(p.numel()) for p in p_cpus]
             l_max = max(p_lens)
             eff_new = min(int(max_new_tokens), max(0, int(self.cfg.max_seq_len) - l_max))
             if eff_new <= 0 or l_max > 4096 or min(p_lens) < 1:
-                return [_sample_rollouts_batched(p, g_cnt, temp, use_shell_override=use_shell_override) for p in p_cpus]
+                return [_sample_rollouts_batched(p, g_cnt, temp, use_shell_override=use_shell_override, include_greedy=include_greedy) for p in p_cpus]
 
             eff_use_shell = (orb_id is not None) if use_shell_override is None else bool(use_shell_override)
             pad_tok = eos_primary if (0 <= eos_primary < self.cfg.vocab_size) else 0
@@ -5924,7 +5992,8 @@ class NativeValenceShell(nn.Module):
                 lps_steps: List[torch.Tensor] = []
 
                 sample_mask = torch.ones(b_pg, dtype=torch.bool, device=dev)
-                sample_mask[::g_cnt] = False
+                if include_greedy:
+                    sample_mask[::g_cnt] = False
 
                 cache_pg: Optional[RecurrentKVCache] = None
                 pre_rt_pg: Optional[Dict[str, Any]] = None
@@ -5953,9 +6022,13 @@ class NativeValenceShell(nn.Module):
                         logp0 = F.log_softmax(nl0, dim=-1)
                         nt_greedy = nl0.argmax(dim=-1)  # (P,)
                         nt_2d = nt_greedy.unsqueeze(1).expand(n_p, g_cnt).clone()
-                        if g_cnt > 1 and temp > 0.0:
+                        if temp > 0.0:
                             probs0 = F.softmax(nl0 / max(float(temp), 1e-4), dim=-1)
-                            nt_2d[:, 1:] = torch.multinomial(probs0, num_samples=g_cnt - 1, replacement=True, generator=torch_gen)
+                            if include_greedy:
+                                if g_cnt > 1:
+                                    nt_2d[:, 1:] = torch.multinomial(probs0, num_samples=g_cnt - 1, replacement=True, generator=torch_gen)
+                            else:
+                                nt_2d = torch.multinomial(probs0, num_samples=g_cnt, replacement=True, generator=torch_gen)
                         nt = nt_2d.reshape(b_pg)
                         step_lp = logp0.repeat_interleave(g_cnt, dim=0).gather(1, nt.unsqueeze(1)).squeeze(1)
 
@@ -6006,7 +6079,7 @@ class NativeValenceShell(nn.Module):
                         nl = lg[:, -1, :].float()  # (P*G, V)
                         logp_all = F.log_softmax(nl, dim=-1)
                         nt = nl.argmax(dim=-1)
-                        if g_cnt > 1 and temp > 0.0:
+                        if ((g_cnt > 1) or (not include_greedy)) and temp > 0.0:
                             probs_s = F.softmax(nl[sample_mask] / max(float(temp), 1e-4), dim=-1)
                             nt[sample_mask] = torch.multinomial(probs_s, num_samples=1, generator=torch_gen).squeeze(-1)
                         if eos_primary >= 0:
@@ -6049,7 +6122,7 @@ class NativeValenceShell(nn.Module):
                 gc.collect()
                 if dev.type == "cuda":
                     torch.cuda.empty_cache()
-                return [_sample_rollouts_batched(p, g_cnt, temp, use_shell_override=use_shell_override) for p in p_cpus]
+                return [_sample_rollouts_batched(p, g_cnt, temp, use_shell_override=use_shell_override, include_greedy=include_greedy) for p in p_cpus]
             return res_multi
 
         eff_prompt_bs_max = 1
@@ -6087,8 +6160,11 @@ class NativeValenceShell(nn.Module):
         for rd in range(r_total):
             self.eval()
             # Keep records grouped by prompt so every minibatch preserves exact zero-mean group advantage cancellation!
-            prompt_groups: List[List[Tuple[torch.Tensor, int, torch.Tensor, float]]] = []
+            # Tuple: (t_idx, priority, [(g_k, pl_k, lp_k, adv_k, tok_w_k), ...])
+            prompt_group_entries: List[Tuple[int, float, List[Tuple[torch.Tensor, int, torch.Tensor, float, Optional[torch.Tensor]]]]] = []
+            sv_round_pairs: List[Tuple[Tuple[torch.Tensor, int], Tuple[torch.Tensor, int]]] = []
             scd_round_used = 0
+            repair_round_used = 0
             rd_rews: List[float] = []
             rd_passes = 0
 
@@ -6119,11 +6195,22 @@ class NativeValenceShell(nn.Module):
                     if 1 <= int(train_tasks[t_idx][0].numel()) < self.cfg.max_seq_len
                 ]
                 valid_rd.sort(key=lambda ti: int(train_tasks[ti][0].numel()))
-                # Collect ALL eligible dead 0/K tasks uniformly before enforcing context_distill_max_per_round
-                # (prevents length-sorting from starving longer/harder prompts of SCD budget!)
+                # Collect ALL eligible dead 0/K tasks uniformly before enforcing per-round Repair / SCD budgets
+                # (prevents length-sorting from starving longer/harder prompts!)
+                repair_candidates: List[Tuple[int, torch.Tensor, Any, List[torch.Tensor], List[torch.Tensor], List[float], List[bool], List[Optional[int]], List[Optional[str]], torch.Tensor, str]] = []
                 scd_candidates: List[Tuple[int, torch.Tensor, Any, List[torch.Tensor], List[torch.Tensor], List[float], List[bool], List[Optional[int]]]] = []
 
+                def _is_scd_eligible(ti_check: int) -> bool:
+                    return (
+                        has_scd_cfg
+                        and int(context_distill_max_per_round) > 0
+                        and (ti_check not in solved_map)
+                        and (ti_check not in scd_buffer)
+                        and (scd_task_attempts.get(ti_check, 0) < 2)
+                    )
+
                 def _emit_grpo_group(
+                    t_idx_g: int,
                     p_len_g: int,
                     r_seqs: List[torch.Tensor],
                     r_lps: List[torch.Tensor],
@@ -6137,31 +6224,185 @@ class NativeValenceShell(nn.Module):
                     if r_std > 1e-5:
                         effective_groups += 1
                         advs = (r_t - r_t.mean()) / (r_std + 1e-4)
-                        if not any(r_passed):
+                        any_p = any(r_passed)
+                        all_p = all(r_passed)
+                        if not any_p:
                             advs = advs * 0.25
-                        grp_recs: List[Tuple[torch.Tensor, int, torch.Tensor, float]] = []
-                        for g_k, lp_k, a_k, e_k in zip(r_seqs, r_lps, advs.tolist(), r_ends):
+                        use_prefix_w = (
+                            bool(prefix_credit_assignment)
+                            and any_p
+                            and (not all_p)
+                            and float(prefix_shared_weight) < 1.0
+                        )
+                        pass_tok_lists: List[List[int]] = []
+                        if use_prefix_w:
+                            for g_p, lp_p, ps_p, e_p in zip(r_seqs, r_lps, r_passed, r_ends):
+                                if not ps_p:
+                                    continue
+                                sp_p = e_p if e_p is not None else verified_span_tokens
+                                kn_p = min(int(lp_p.numel()), max(1, int(sp_p))) if sp_p is not None else int(lp_p.numel())
+                                if kn_p > 0:
+                                    pass_tok_lists.append(g_p[p_len_g : p_len_g + kn_p].tolist())
+                        shared_w_val = max(0.0, min(1.0, float(prefix_shared_weight)))
+                        grp_recs: List[Tuple[torch.Tensor, int, torch.Tensor, float, Optional[torch.Tensor]]] = []
+                        for g_k, lp_k, a_k, ps_k, e_k in zip(r_seqs, r_lps, advs.tolist(), r_passed, r_ends):
                             span_k = e_k if e_k is not None else verified_span_tokens
                             if span_k is not None:
                                 keep_n = min(int(lp_k.numel()), max(1, int(span_k)))
                                 g_k = g_k[: p_len_g + keep_n]
                                 lp_k = lp_k[:keep_n]
-                            if lp_k.numel() > 0:
-                                grp_recs.append((g_k, p_len_g, lp_k, float(a_k)))
+                            n_lp_k = int(lp_k.numel())
+                            if n_lp_k > 0:
+                                tok_w_k: Optional[torch.Tensor] = None
+                                if use_prefix_w and (not ps_k) and float(a_k) < 0.0 and n_lp_k >= 8 and pass_tok_lists:
+                                    comp_toks = g_k[p_len_g : p_len_g + n_lp_k].tolist()
+                                    best_lcp = 0
+                                    for pt_l in pass_tok_lists:
+                                        lim_l = min(n_lp_k, len(pt_l))
+                                        lcp_i = 0
+                                        while lcp_i < lim_l and comp_toks[lcp_i] == pt_l[lcp_i]:
+                                            lcp_i += 1
+                                        if lcp_i > best_lcp:
+                                            best_lcp = lcp_i
+                                    if best_lcp >= 2:
+                                        w_t = torch.ones(n_lp_k, dtype=torch.float32)
+                                        w_t[: min(best_lcp, n_lp_k)] = shared_w_val
+                                        # Guard premature EOS stop from escaping negative penalty!
+                                        if best_lcp >= n_lp_k and eos_set and int(comp_toks[-1]) in eos_set:
+                                            w_t[-1] = 1.0
+                                        tok_w_k = w_t
+                                grp_recs.append((g_k, p_len_g, lp_k, float(a_k), tok_w_k))
                         if grp_recs:
-                            prompt_groups.append(grp_recs)
+                            prio = r_std * (1.5 if (any_p and not all_p) else 0.75)
+                            prompt_group_entries.append((t_idx_g, prio, grp_recs))
 
+                def _finalize_task_rollouts(
+                    t_idx: int,
+                    roll_seqs: List[torch.Tensor],
+                    roll_lps: List[torch.Tensor],
+                    roll_rews: List[float],
+                    roll_passed: List[bool],
+                    roll_ends: List[Optional[int]],
+                    roll_fbs: List[Optional[str]],
+                ) -> None:
+                    nonlocal scd_promoted_closed
+                    if not roll_rews:
+                        return
+                    prompt_ids, verify_fn = train_tasks[t_idx]
+                    p_len = int(prompt_ids.numel())
+                    any_pass = any(roll_passed)
+                    r_std_all = float(torch.tensor(roll_rews, dtype=torch.float32).std(unbiased=False).item())
+                    if (not any_pass) and r_std_all <= 1e-5:
+                        zero_pass_streak[t_idx] = zero_pass_streak.get(t_idx, 0) + 1
+                    else:
+                        zero_pass_streak[t_idx] = 0
+
+                    best_k, best_r = -1, -1e9
+                    for k_i, (ps_k, rw_k) in enumerate(zip(roll_passed, roll_rews)):
+                        if ps_k and rw_k > best_r:
+                            best_r, best_k = rw_k, k_i
+                    best_fail_k, best_fail_score = -1, (-1e9, -1)
+                    for k_i, (ps_k, rw_k, fb_k) in enumerate(zip(roll_passed, roll_rews, roll_fbs)):
+                        if not ps_k:
+                            sc_f = (rw_k, 1 if (fb_k and fb_k.strip()) else 0)
+                            if sc_f > best_fail_score:
+                                best_fail_score, best_fail_k = sc_f, k_i
+
+                    if best_k >= 0:
+                        g_best = roll_seqs[best_k]
+                        span_cap = roll_ends[best_k] if roll_ends[best_k] is not None else verified_span_tokens
+                        trimmed = _cap_closed_seq(prompt_ids.detach().cpu(), g_best[p_len:], span_cap)
+                        solved_map[t_idx] = (trimmed, p_len)
+                        if t_idx in scd_buffer:
+                            scd_buffer.pop(t_idx, None)
+                            scd_promoted_closed += 1
+                        if has_sv_cfg and best_fail_k >= 0:
+                            pass_comp = g_best[p_len:].detach().cpu()
+                            fail_comp = roll_seqs[best_fail_k][p_len:].detach().cpu()
+                            pos_sv = self_verify_prompt_fn(prompt_ids.detach().cpu(), pass_comp, True)
+                            neg_sv = self_verify_prompt_fn(prompt_ids.detach().cpu(), fail_comp, False)
+                            if pos_sv is not None and neg_sv is not None:
+                                ps_seq, ps_pl = pos_sv
+                                ng_seq, ng_pl = neg_sv
+                                ps_seq = ps_seq.reshape(-1).detach().cpu().long()
+                                ng_seq = ng_seq.reshape(-1).detach().cpu().long()
+                                if (
+                                    1 <= int(ps_pl) < int(ps_seq.numel()) <= self.cfg.max_seq_len
+                                    and 1 <= int(ng_pl) < int(ng_seq.numel()) <= self.cfg.max_seq_len
+                                    and (int(ps_seq.numel()) - int(ps_pl)) <= int(max_sv_label_tokens)
+                                    and (int(ng_seq.numel()) - int(ng_pl)) <= int(max_sv_label_tokens)
+                                    and (int(ps_pl) != int(ng_pl) or not torch.equal(ps_seq[: int(ps_pl)], ng_seq[: int(ng_pl)]))
+                                ):
+                                    sv_round_pairs.append(((ps_seq, int(ps_pl)), (ng_seq, int(ng_pl))))
+                        _emit_grpo_group(t_idx, p_len, roll_seqs, roll_lps, roll_rews, roll_passed, roll_ends)
+                    elif (
+                        has_repair_cfg
+                        and int(repair_max_per_round) > 0
+                        and (t_idx not in solved_map)
+                        and (t_idx not in scd_buffer)
+                        and (repair_task_attempts.get(t_idx, 0) < 2)
+                        and best_fail_k >= 0
+                    ):
+                        fail_comp = roll_seqs[best_fail_k][p_len:].detach().cpu()
+                        fail_fb = roll_fbs[best_fail_k] or ""
+                        repair_candidates.append((t_idx, prompt_ids, verify_fn, roll_seqs, roll_lps, roll_rews, roll_passed, roll_ends, roll_fbs, fail_comp, fail_fb))
+                    elif _is_scd_eligible(t_idx):
+                        scd_candidates.append((t_idx, prompt_ids, verify_fn, roll_seqs, roll_lps, roll_rews, roll_passed, roll_ends))
+                    else:
+                        _emit_grpo_group(t_idx, p_len, roll_seqs, roll_lps, roll_rews, roll_passed, roll_ends)
+
+                def _collect_rollout_evals(
+                    t_idx: int,
+                    b_seqs: List[torch.Tensor],
+                    b_lps: List[torch.Tensor],
+                ) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[float], List[bool], List[Optional[int]], List[Optional[str]]]:
+                    nonlocal total_rollouts, passed_rollouts, rd_passes
+                    prompt_ids, verify_fn = train_tasks[t_idx]
+                    p_len = int(prompt_ids.numel())
+                    r_seqs: List[torch.Tensor] = []
+                    r_lps: List[torch.Tensor] = []
+                    r_rews: List[float] = []
+                    r_passed: List[bool] = []
+                    r_ends: List[Optional[int]] = []
+                    r_fbs: List[Optional[str]] = []
+                    for gen_ids, old_lps in zip(b_seqs, b_lps):
+                        total_rollouts += 1
+                        comp_ids = gen_ids[p_len:]
+                        if comp_ids.numel() < 1:
+                            continue
+                        passed, rew, end_idx, fb_str = _call_verifier(verify_fn, comp_ids)
+                        rd_rews.append(rew)
+                        if passed:
+                            passed_rollouts += 1
+                            rd_passes += 1
+                        r_seqs.append(gen_ids)
+                        r_lps.append(old_lps)
+                        r_rews.append(rew)
+                        r_passed.append(passed)
+                        r_ends.append(end_idx)
+                        r_fbs.append(fb_str)
+                    return r_seqs, r_lps, r_rews, r_passed, r_ends, r_fbs
+
+                use_zpd = bool(adaptive_zpd_rollouts) and g_size >= 4
+                if use_zpd:
+                    g_probe = min(max(2, int(zpd_probe_rollouts)), g_size - 2) if g_size >= 5 else 2
+                    g_rem = g_size - g_probe
+                else:
+                    g_probe = g_size
+                    g_rem = 0
+
+                zpd_expand_queue: List[Tuple[int, List[torch.Tensor], List[torch.Tensor], List[float], List[bool], List[Optional[int]], List[Optional[str]]]] = []
                 rd_pos = 0
                 while rd_pos < len(valid_rd):
                     if isinstance(prompt_batch_size, str):
                         assert prompt_batch_size.lower() == "auto", f"Unknown prompt_batch_size={prompt_batch_size!r}"
-                        max_p_win = max(1, 48 // g_size)
+                        max_p_win = max(1, 48 // g_probe)
                         probe_end = min(len(valid_rd), rd_pos + max_p_win)
                         l_probe = int(train_tasks[valid_rd[probe_end - 1]][0].numel())
                         ctx_probe = min(int(self.cfg.max_seq_len), l_probe + int(max_new_tokens))
                         use_ex_p = (r_explore > 1 and ctx_probe <= 8192)
                         p_bs = self._auto_parallel_prompt_batch(
-                            group_size=g_size, max_total_len=ctx_probe, r_steps=r_explore, use_exact_kv=use_ex_p, max_total_seqs=48,
+                            group_size=g_probe, max_total_len=ctx_probe, r_steps=r_explore, use_exact_kv=use_ex_p, max_total_seqs=48,
                         )
                     else:
                         p_bs = max(1, int(prompt_batch_size))
@@ -6172,64 +6413,153 @@ class NativeValenceShell(nn.Module):
                     chunk_prompts = [train_tasks[ti][0] for ti in chunk_idxs]
                     chunk_rvs = [train_prompt_rv_map[ti] for ti in chunk_idxs] if all(ti in train_prompt_rv_map for ti in chunk_idxs) else None
 
-                    batch_out = _sample_rollouts_multi(chunk_prompts, g_size, temperature, use_shell_override=None, rv_list=chunk_rvs)
+                    batch_out = _sample_rollouts_multi(
+                        chunk_prompts, g_probe, temperature, use_shell_override=None, rv_list=chunk_rvs, include_greedy=True
+                    )
                     for t_idx, (b_seqs, b_lps) in zip(chunk_idxs, batch_out):
                         visit_counts[t_idx] += 1
-                        prompt_ids, verify_fn = train_tasks[t_idx]
-                        p_len = int(prompt_ids.numel())
-                        roll_seqs, roll_lps, roll_rews, roll_passed, roll_ends = [], [], [], [], []
-                        for gen_ids, old_lps in zip(b_seqs, b_lps):
-                            total_rollouts += 1
-                            comp_ids = gen_ids[p_len:]
-                            if comp_ids.numel() < 1:
-                                continue
-                            passed, rew, end_idx = _call_verifier(verify_fn, comp_ids)
-                            rd_rews.append(rew)
-                            if passed:
-                                passed_rollouts += 1
-                                rd_passes += 1
-                            roll_seqs.append(gen_ids)
-                            roll_lps.append(old_lps)
-                            roll_rews.append(rew)
-                            roll_passed.append(passed)
-                            roll_ends.append(end_idx)
-
-                        if not roll_rews:
+                        r_seqs, r_lps, r_rews, r_passed, r_ends, r_fbs = _collect_rollout_evals(t_idx, b_seqs, b_lps)
+                        if not r_rews:
                             continue
-                        best_k, best_r = -1, -1e9
-                        for k_i, (ps_k, rw_k) in enumerate(zip(roll_passed, roll_rews)):
-                            if ps_k and rw_k > best_r:
-                                best_r, best_k = rw_k, k_i
-                        if best_k >= 0:
-                            g_best = roll_seqs[best_k]
-                            span_cap = roll_ends[best_k] if roll_ends[best_k] is not None else verified_span_tokens
-                            trimmed = _cap_closed_seq(prompt_ids.detach().cpu(), g_best[p_len:], span_cap)
-                            solved_map[t_idx] = (trimmed, p_len)
-                            if t_idx in scd_buffer:
-                                scd_buffer.pop(t_idx, None)
-                                scd_promoted_closed += 1
-                            _emit_grpo_group(p_len, roll_seqs, roll_lps, roll_rews, roll_passed, roll_ends)
-                        elif (
-                            context_distill_fn is not None
-                            and float(context_distill_weight) > 0.0
-                            and int(context_distill_max_per_round) > 0
-                            and (t_idx not in solved_map)
-                            and (t_idx not in scd_buffer)
-                            and (scd_task_attempts.get(t_idx, 0) < 2)
-                        ):
-                            scd_candidates.append((t_idx, prompt_ids, verify_fn, roll_seqs, roll_lps, roll_rews, roll_passed, roll_ends))
+                        if use_zpd and g_rem > 0:
+                            r_std_p = float(torch.tensor(r_rews, dtype=torch.float32).std(unbiased=False).item())
+                            all_pass_p = all(r_passed)
+                            no_pass_p = not any(r_passed)
+                            if all_pass_p and r_std_p <= 1e-5:
+                                # Early mastered: save g_rem rollouts!
+                                zpd_early_mastered += 1
+                                zpd_rollouts_saved += g_rem
+                                _finalize_task_rollouts(t_idx, r_seqs, r_lps, r_rews, r_passed, r_ends, r_fbs)
+                            elif (
+                                no_pass_p
+                                and r_std_p <= 1e-5
+                                and zero_pass_streak.get(t_idx, 0) >= (1 if (has_repair_cfg or has_scd_cfg) else 2)
+                            ):
+                                # Confirmed repeat dead wall: save g_rem rollouts & route straight to Repair / SCD!
+                                zpd_early_dead_routed += 1
+                                zpd_rollouts_saved += g_rem
+                                _finalize_task_rollouts(t_idx, r_seqs, r_lps, r_rews, r_passed, r_ends, r_fbs)
+                            else:
+                                zpd_expand_queue.append((t_idx, r_seqs, r_lps, r_rews, r_passed, r_ends, r_fbs))
                         else:
-                            _emit_grpo_group(p_len, roll_seqs, roll_lps, roll_rews, roll_passed, roll_ends)
+                            _finalize_task_rollouts(t_idx, r_seqs, r_lps, r_rews, r_passed, r_ends, r_fbs)
+
+                # ZPD Stage 2: expand ONLY borderline / first-time tasks with pure stochastic rollouts (include_greedy=False!)
+                if zpd_expand_queue:
+                    zpd_expand_queue.sort(key=lambda item: int(train_tasks[item[0]][0].numel()))
+                    z_pos = 0
+                    while z_pos < len(zpd_expand_queue):
+                        if isinstance(prompt_batch_size, str):
+                            max_z_win = max(1, 48 // g_rem)
+                            probe_z = min(len(zpd_expand_queue), z_pos + max_z_win)
+                            l_zp = int(train_tasks[zpd_expand_queue[probe_z - 1][0]][0].numel())
+                            ctx_zp = min(int(self.cfg.max_seq_len), l_zp + int(max_new_tokens))
+                            use_ex_z = (r_explore > 1 and ctx_zp <= 8192)
+                            z_bs = self._auto_parallel_prompt_batch(
+                                group_size=g_rem, max_total_len=ctx_zp, r_steps=r_explore, use_exact_kv=use_ex_z, max_total_seqs=48,
+                            )
+                        else:
+                            z_bs = max(1, int(prompt_batch_size))
+                        z_chunk = zpd_expand_queue[z_pos : z_pos + z_bs]
+                        z_pos += len(z_chunk)
+                        z_idxs = [it[0] for it in z_chunk]
+                        z_prompts = [train_tasks[ti][0] for ti in z_idxs]
+                        z_rvs = [train_prompt_rv_map[ti] for ti in z_idxs] if all(ti in train_prompt_rv_map for ti in z_idxs) else None
+                        z_out = _sample_rollouts_multi(
+                            z_prompts, g_rem, temperature, use_shell_override=None, rv_list=z_rvs, include_greedy=False
+                        )
+                        for (t_idx, r_seqs, r_lps, r_rews, r_passed, r_ends, r_fbs), (b_seqs2, b_lps2) in zip(z_chunk, z_out):
+                            r_seqs2, r_lps2, r_rews2, r_passed2, r_ends2, r_fbs2 = _collect_rollout_evals(t_idx, b_seqs2, b_lps2)
+                            _finalize_task_rollouts(
+                                t_idx,
+                                r_seqs + r_seqs2,
+                                r_lps + r_lps2,
+                                r_rews + r_rews2,
+                                r_passed + r_passed2,
+                                r_ends + r_ends2,
+                                r_fbs + r_fbs2,
+                            )
+
+                # Cerebellar Error-Driven Self-Repair: uniform selection (zero length bias!),
+                # repaired wins enter scd_buffer for closed-book reverse-KL distillation + final closed-book verification!
+                min_gen_room = min(int(max_new_tokens), 64)
+                repair_pending: List[Tuple[int, torch.Tensor, Any, torch.Tensor, List[torch.Tensor], List[torch.Tensor], List[float], List[bool], List[Optional[int]]]] = []
+                if repair_candidates:
+                    rng_py.shuffle(repair_candidates)
+                    for t_idx, prompt_ids, verify_fn, r_seqs, r_lps, r_rews, r_passed, r_ends, _r_fbs, fail_comp, fail_fb in repair_candidates:
+                        p_len = int(prompt_ids.numel())
+                        if repair_round_used < int(repair_max_per_round) and repair_prompt_fn is not None:
+                            raw_rp = repair_prompt_fn(t_idx, prompt_ids, fail_comp, fail_fb)
+                            if raw_rp is not None:
+                                rep_p = raw_rp.reshape(-1).detach().cpu().long()
+                                if 1 <= int(rep_p.numel()) and (int(rep_p.numel()) + min_gen_room <= self.cfg.max_seq_len):
+                                    repair_round_used += 1
+                                    repair_attempted += 1
+                                    repair_task_attempts[t_idx] = repair_task_attempts.get(t_idx, 0) + 1
+                                    repair_pending.append((t_idx, prompt_ids, verify_fn, rep_p, r_seqs, r_lps, r_rews, r_passed, r_ends))
+                                    continue
+                        if _is_scd_eligible(t_idx):
+                            scd_candidates.append((t_idx, prompt_ids, verify_fn, r_seqs, r_lps, r_rews, r_passed, r_ends))
+                        else:
+                            _emit_grpo_group(t_idx, p_len, r_seqs, r_lps, r_rews, r_passed, r_ends)
+
+                if repair_pending:
+                    repair_pending.sort(key=lambda item: int(item[3].numel()))
+                    g_rep = max(1, int(repair_rollouts))
+                    rep_temp = max(float(temperature), 0.45) if g_rep > 1 else 0.0
+                    rp_pos = 0
+                    while rp_pos < len(repair_pending):
+                        if isinstance(prompt_batch_size, str):
+                            max_rp_win = max(1, 48 // g_rep)
+                            probe_rp = min(len(repair_pending), rp_pos + max_rp_win)
+                            l_rp = int(repair_pending[probe_rp - 1][3].numel())
+                            ctx_rp = min(int(self.cfg.max_seq_len), l_rp + int(max_new_tokens))
+                            use_ex_rp = (r_explore > 1 and ctx_rp <= 8192)
+                            rp_bs = self._auto_parallel_prompt_batch(
+                                group_size=g_rep, max_total_len=ctx_rp, r_steps=r_explore, use_exact_kv=use_ex_rp, max_total_seqs=48,
+                            )
+                        else:
+                            rp_bs = max(1, int(prompt_batch_size))
+                        rp_chunk = repair_pending[rp_pos : rp_pos + rp_bs]
+                        rp_pos += len(rp_chunk)
+                        rp_out = _sample_rollouts_multi([it[3] for it in rp_chunk], g_rep, rep_temp, use_shell_override=None, include_greedy=True)
+                        for (t_idx, prompt_ids, verify_fn, rep_p, r_seqs, r_lps, r_rews, r_passed, r_ends), (rp_seqs, _) in zip(rp_chunk, rp_out):
+                            p_len = int(prompt_ids.numel())
+                            rep_pl = int(rep_p.numel())
+                            best_rp_rw = -1e9
+                            best_rp_comp: Optional[torch.Tensor] = None
+                            best_rp_end: Optional[int] = None
+                            for g_rp_seq in rp_seqs:
+                                comp_rp = g_rp_seq[rep_pl:]
+                                if comp_rp.numel() < 1:
+                                    continue
+                                ok_rp, rw_rp, end_rp, _ = _call_verifier(verify_fn, comp_rp)
+                                if not ok_rp:
+                                    continue
+                                if context_distill_filter_fn is not None and (not bool(context_distill_filter_fn(comp_rp))):
+                                    continue
+                                if rw_rp > best_rp_rw:
+                                    best_rp_rw = rw_rp
+                                    best_rp_comp = comp_rp
+                                    best_rp_end = end_rp
+                            if best_rp_comp is not None:
+                                span_rp = best_rp_end if best_rp_end is not None else verified_span_tokens
+                                closed_rp = _cap_closed_seq(prompt_ids.detach().cpu(), best_rp_comp, span_rp)
+                                scd_buffer[t_idx] = (closed_rp, p_len)
+                                repair_rescued += 1
+                            elif _is_scd_eligible(t_idx):
+                                scd_candidates.append((t_idx, prompt_ids, verify_fn, r_seqs, r_lps, r_rews, r_passed, r_ends))
+                            else:
+                                _emit_grpo_group(t_idx, p_len, r_seqs, r_lps, r_rews, r_passed, r_ends)
 
                 # Uniformly sample up to context_distill_max_per_round dead 0/K tasks (zero length bias!),
                 # then sort admitted open-book prompts by length for batched parallel SCD rollouts!
                 scd_pending: List[Tuple[int, torch.Tensor, Any, torch.Tensor, List[torch.Tensor], List[torch.Tensor], List[float], List[bool], List[Optional[int]]]] = []
                 if scd_candidates:
                     rng_py.shuffle(scd_candidates)
-                    min_gen_room = min(int(max_new_tokens), 64)
                     for t_idx, prompt_ids, verify_fn, r_seqs, r_lps, r_rews, r_passed, r_ends in scd_candidates:
                         p_len = int(prompt_ids.numel())
-                        if scd_round_used < int(context_distill_max_per_round):
+                        if scd_round_used < int(context_distill_max_per_round) and context_distill_fn is not None:
                             if t_idx not in scd_prompt_cache:
                                 raw_op = context_distill_fn(t_idx, prompt_ids)
                                 scd_prompt_cache[t_idx] = (
@@ -6242,7 +6572,7 @@ class NativeValenceShell(nn.Module):
                                 scd_task_attempts[t_idx] = scd_task_attempts.get(t_idx, 0) + 1
                                 scd_pending.append((t_idx, prompt_ids, verify_fn, open_p, r_seqs, r_lps, r_rews, r_passed, r_ends))
                                 continue
-                        _emit_grpo_group(p_len, r_seqs, r_lps, r_rews, r_passed, r_ends)
+                        _emit_grpo_group(t_idx, p_len, r_seqs, r_lps, r_rews, r_passed, r_ends)
 
                 if scd_pending:
                     scd_pending.sort(key=lambda item: int(item[3].numel()))
@@ -6276,7 +6606,7 @@ class NativeValenceShell(nn.Module):
                                 comp_cd = g_cd_seq[open_pl:]
                                 if comp_cd.numel() < 1:
                                     continue
-                                ok_cd, rw_cd, end_cd = _call_verifier(verify_fn, comp_cd)
+                                ok_cd, rw_cd, end_cd, _ = _call_verifier(verify_fn, comp_cd)
                                 if not ok_cd:
                                     continue
                                 if context_distill_filter_fn is not None and (not bool(context_distill_filter_fn(comp_cd))):
@@ -6292,36 +6622,49 @@ class NativeValenceShell(nn.Module):
                                 scd_buffer[t_idx] = (closed_rescued, p_len)
                                 scd_rescued += 1
                             else:
-                                _emit_grpo_group(p_len, r_seqs, r_lps, r_rews, r_passed, r_ends)
+                                _emit_grpo_group(t_idx, p_len, r_seqs, r_lps, r_rews, r_passed, r_ends)
 
             if rd_rews:
                 mean_reward_by_round.append(round(sum(rd_rews) / float(len(rd_rews)), 4))
                 pass_rate_by_round.append(round(rd_passes / float(len(rd_rews)), 4))
 
-            if not solved_map and not prompt_groups and not scd_buffer:
+            # Evict stale replay entries & enforce ring capacity even on empty rounds so telemetry stays accurate
+            if int(contrastive_replay_capacity) > 0 and contrastive_replay:
+                stale_keys_pre = [
+                    k_r for k_r, ent_r in contrastive_replay.items()
+                    if (rd - int(ent_r["birth_round"])) > int(contrastive_replay_max_age)
+                ]
+                for k_r in stale_keys_pre:
+                    contrastive_replay.pop(k_r, None)
+
+            if not solved_map and not prompt_group_entries and not scd_buffer:
                 continue
 
-            # Spawn orbital & dedicated GRPO/SCD optimizers ONCE (isolated Adam moments + true LR scaling for SCD!)
+            # Spawn orbital & dedicated GRPO/SCD/SelfVerify optimizers ONCE
             if orb_id is None:
                 init_keys = sorted(solved_map.keys()) or sorted(scd_buffer.keys())
                 init_rvs = [train_prompt_rv_map[i] for i in init_keys if i in train_prompt_rv_map] or train_prompt_rvs
                 orb_id = self.spawn_orbital(init_rvs, skill_mode=skill_mode, resonant_proto=skill_res_proto)
                 orb_params = list(self.orbitals[orb_id].down.parameters()) + list(self.orbitals[orb_id].up.parameters())
                 grpo_opt = torch.optim.AdamW(orb_params, lr=lr, weight_decay=1e-3 if skill_mode else 1e-4)
-                scd_lr = max(1e-6, float(lr) * max(0.05, float(context_distill_weight)))
+                scd_lr = max(1e-6, float(lr) * max(0.05, eff_distill_w))
                 scd_opt = torch.optim.AdamW(orb_params, lr=scd_lr, weight_decay=1e-3 if skill_mode else 1e-4)
+                if has_sv_cfg:
+                    sv_lr = max(1e-6, float(lr) * max(0.05, float(self_verify_weight)))
+                    sv_opt = torch.optim.AdamW(orb_params, lr=sv_lr, weight_decay=1e-3 if skill_mode else 1e-4)
 
             kl_stopped = False
-            # 1) Production GRPO Clipped Policy Gradient + Bounded Schulman k3 KL Tether
-            if prompt_groups and grpo_opt is not None:
-                # Skip redundant old_lp recompute when exact_r_slots already produced bit-exact rollout log-probs!
-                ref_groups: List[List[torch.Tensor]] = []
+            # 1) Production GRPO Clipped Policy Gradient + Bounded Schulman k3 KL Tether + Hippocampal Contrastive Replay
+            fresh_tidxs = {ti_e for ti_e, _, _ in prompt_group_entries}
+            # Active groups: (grp_recs, ref_grp, is_replay)
+            active_grpo_groups: List[Tuple[List[Tuple[torch.Tensor, int, torch.Tensor, float, Optional[torch.Tensor]]], List[torch.Tensor], bool]] = []
+            if prompt_group_entries and grpo_opt is not None:
                 self.eval()
                 with torch.no_grad():
-                    for g_idx_p, grp in enumerate(prompt_groups):
+                    for t_idx_e, prio_e, grp in prompt_group_entries:
                         r_g: List[torch.Tensor] = []
-                        new_grp = []
-                        for g_k, pl_k, lp_k, a_k in grp:
+                        new_grp: List[Tuple[torch.Tensor, int, torch.Tensor, float, Optional[torch.Tensor]]] = []
+                        for g_k, pl_k, lp_k, a_k, tw_k in grp:
                             xg = g_k.unsqueeze(0).to(dev)
                             y_c = xg[0, pl_k:]
                             lg_ref = self.forward(
@@ -6337,12 +6680,53 @@ class NativeValenceShell(nn.Module):
                                     use_reflex_override=False, logit_start=pl_k - 1,
                                 )
                                 olp = F.log_softmax(lg_old[0, :-1, :].float(), dim=-1).gather(1, y_c.unsqueeze(1)).squeeze(1)
-                                new_grp.append((g_k, pl_k, olp.detach().cpu(), a_k))
+                                new_grp.append((g_k, pl_k, olp.detach().cpu(), a_k, tw_k))
                             else:
-                                new_grp.append((g_k, pl_k, lp_k, a_k))
-                        prompt_groups[g_idx_p] = new_grp
-                        ref_groups.append(r_g)
+                                new_grp.append((g_k, pl_k, lp_k, a_k, tw_k))
+                        active_grpo_groups.append((new_grp, r_g, False))
+                        if int(contrastive_replay_capacity) > 0:
+                            contrastive_replay[t_idx_e] = {
+                                "grp": new_grp,
+                                "ref": r_g,
+                                "priority": float(prio_e),
+                                "birth_round": rd,
+                                "replays_used": 0,
+                            }
 
+            # Evict stale replay entries & enforce ring capacity, then inject bounded off-policy high-contrast groups
+            if int(contrastive_replay_capacity) > 0 and contrastive_replay:
+                stale_keys = [
+                    k_r for k_r, ent_r in contrastive_replay.items()
+                    if (rd - int(ent_r["birth_round"])) > int(contrastive_replay_max_age)
+                ]
+                for k_r in stale_keys:
+                    contrastive_replay.pop(k_r, None)
+                if len(contrastive_replay) > int(contrastive_replay_capacity):
+                    drop_order = sorted(
+                        contrastive_replay.keys(),
+                        key=lambda k_r: (int(contrastive_replay[k_r]["birth_round"]), float(contrastive_replay[k_r]["priority"])),
+                    )
+                    for k_r in drop_order[: len(contrastive_replay) - int(contrastive_replay_capacity)]:
+                        contrastive_replay.pop(k_r, None)
+                if rd >= 1 and int(contrastive_replay_per_round) > 0 and grpo_opt is not None:
+                    rep_cands = [
+                        k_r for k_r in contrastive_replay
+                        if k_r not in fresh_tidxs
+                    ]
+                    rep_cands.sort(
+                        key=lambda k_r: (int(contrastive_replay[k_r]["replays_used"]), -float(contrastive_replay[k_r]["priority"]))
+                    )
+                    for k_r in rep_cands[: int(contrastive_replay_per_round)]:
+                        ent_r = contrastive_replay[k_r]
+                        rep_grp_scaled = [
+                            (g_k, pl_k, lp_k, 0.75 * float(a_k), tw_k)
+                            for g_k, pl_k, lp_k, a_k, tw_k in ent_r["grp"]
+                        ]
+                        active_grpo_groups.append((rep_grp_scaled, ent_r["ref"], True))
+                        ent_r["replays_used"] = int(ent_r["replays_used"]) + 1
+                        replay_groups_used += 1
+
+            if active_grpo_groups and grpo_opt is not None:
                 for i in range(self.cfg.max_branches):
                     for p in self.orbitals[i].parameters():
                         p.requires_grad_(False)
@@ -6351,28 +6735,28 @@ class NativeValenceShell(nn.Module):
                 self.engram.tables.requires_grad_(False)
 
                 self.train()
-                g_idxs = list(range(len(prompt_groups)))
+                g_idxs = list(range(len(active_grpo_groups)))
                 mb_groups = min(4, len(g_idxs))
                 kl_stopped = False
-                rd_ppo_kl_sum, rd_ref_kl_sum, rd_clip_sum, rd_tok_total = 0.0, 0.0, 0.0, 0
+                rd_ppo_kl_sum, rd_ref_kl_sum, rd_clip_sum, rd_tok_total, rd_fresh_tok_total = 0.0, 0.0, 0.0, 0, 0
                 for _ep in range(max(1, int(ppo_epochs))):
                     rng_py.shuffle(g_idxs)
                     for start_i in range(0, len(g_idxs), mb_groups):
                         mb_g = g_idxs[start_i : start_i + mb_groups]
                         grpo_opt.zero_grad(set_to_none=True)
                         # Pre-count tokens & call .backward() PER ROLLOUT (fixes >80 GiB OOM at V=151,936!)
-                        total_mb_toks = sum(int(g_k.numel()) - int(pl_k) for g_i in mb_g for g_k, pl_k, _, _ in prompt_groups[g_i])
+                        total_mb_toks = sum(int(g_k.numel()) - int(pl_k) for g_i in mb_g for g_k, pl_k, _, _, _ in active_grpo_groups[g_i][0])
                         if total_mb_toks <= 0:
                             continue
                         loss_val_acc = 0.0
                         tok_count = 0
-                        ppo_kl_acc = 0.0
+                        fresh_tok_count = 0
+                        fresh_ppo_kl_acc = 0.0
                         ref_kl_acc = 0.0
                         clip_acc = 0.0
                         for g_i in mb_g:
-                            grp = prompt_groups[g_i]
-                            r_grp = ref_groups[g_i]
-                            for (g_k, pl_k, old_lp_k, adv_k), r_lp_k in zip(grp, r_grp):
+                            grp, r_grp, is_replay_g = active_grpo_groups[g_i]
+                            for (g_k, pl_k, old_lp_k, adv_k, tok_w_k), r_lp_k in zip(grp, r_grp):
                                 xg = g_k.unsqueeze(0).to(dev)
                                 y_c = xg[0, pl_k:]
                                 n_t = int(y_c.numel())
@@ -6391,17 +6775,26 @@ class NativeValenceShell(nn.Module):
                                 log_ratio = torch.clamp(new_lp - old_lp, min=-4.0, max=4.0)
                                 ratio = torch.exp(log_ratio)
                                 adv_t = torch.tensor(adv_k, device=dev, dtype=torch.float32)
-                                surr1 = ratio * adv_t
-                                surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
+                                if tok_w_k is not None:
+                                    eff_adv_t = adv_t * tok_w_k.to(dev).float()[:n_t]
+                                else:
+                                    eff_adv_t = adv_t
+                                surr1 = ratio * eff_adv_t
+                                surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * eff_adv_t
                                 pg_tok = -torch.minimum(surr1, surr2)
 
-                                # Per-round PPO trust-region KL (resets to 0.0 every round for target_kl early-stop!)
+                                # Per-round PPO trust-region KL (measured strictly on fresh on-policy groups!)
                                 log_r_old = torch.clamp(old_lp - new_lp, min=-4.0, max=4.0)
                                 ppo_kl_tok = torch.exp(log_r_old) - log_r_old - 1.0
 
-                                # Off-policy bounded Schulman k3 ref KL: ratio.detach() eliminates 1/pi_new pole!
+                                # Off-policy bounded Schulman k3 ref KL: clamped importance weight eliminates 54.6x replay spikes!
                                 log_r_ref = torch.clamp(ref_lp - new_lp, min=-4.0, max=4.0)
-                                ref_kl_k3 = ratio.detach() * (torch.exp(log_r_ref) - log_r_ref - 1.0)
+                                kl_iw = (
+                                    ratio.detach().clamp(1.0 - clip_eps, 1.0 + clip_eps)
+                                    if is_replay_g
+                                    else ratio.detach().clamp(max=2.0)
+                                )
+                                ref_kl_k3 = kl_iw * (torch.exp(log_r_ref) - log_r_ref - 1.0)
 
                                 if entropy_coef > 0.0:
                                     probs_new = new_logp_all.exp()
@@ -6414,7 +6807,9 @@ class NativeValenceShell(nn.Module):
                                 micro_loss.backward()
                                 loss_val_acc += float(micro_loss.detach().item())
                                 tok_count += n_t
-                                ppo_kl_acc += float(ppo_kl_tok.detach().sum().item())
+                                if not is_replay_g:
+                                    fresh_tok_count += n_t
+                                    fresh_ppo_kl_acc += float(ppo_kl_tok.detach().sum().item())
                                 ref_kl_acc += float(ref_kl_k3.detach().sum().item())
                                 clip_acc += float(((ratio - 1.0).abs() > clip_eps).float().sum().item())
 
@@ -6422,22 +6817,24 @@ class NativeValenceShell(nn.Module):
                             torch.nn.utils.clip_grad_norm_(orb_params, 1.0)
                             grpo_opt.step()
                             last_grpo_loss = loss_val_acc
-                            mb_ppo_kl = ppo_kl_acc / float(tok_count)
-                            rd_ppo_kl_sum += ppo_kl_acc
                             rd_ref_kl_sum += ref_kl_acc
                             rd_clip_sum += clip_acc
                             rd_tok_total += tok_count
-                            mean_kl_last = rd_ppo_kl_sum / float(rd_tok_total)
                             mean_ref_kl_last = rd_ref_kl_sum / float(rd_tok_total)
                             clip_frac_last = rd_clip_sum / float(rd_tok_total)
-                            if target_kl > 0.0 and mb_ppo_kl > float(target_kl):
-                                kl_stopped = True
-                                break
+                            if fresh_tok_count > 0:
+                                mb_ppo_kl = fresh_ppo_kl_acc / float(fresh_tok_count)
+                                rd_ppo_kl_sum += fresh_ppo_kl_acc
+                                rd_fresh_tok_total += fresh_tok_count
+                                mean_kl_last = rd_ppo_kl_sum / float(rd_fresh_tok_total)
+                                if target_kl > 0.0 and mb_ppo_kl > float(target_kl):
+                                    kl_stopped = True
+                                    break
                     if kl_stopped:
                         break
 
-            # 1b) Closed-Book Full-Vocab KL-Tethered Self-Context Distillation (independent of GRPO PPO kl_stopped; prioritizes least-trained rescues!)
-            if scd_buffer and scd_opt is not None and float(context_distill_weight) > 0.0:
+            # 1b) Closed-Book Full-Vocab KL-Tethered Self-Context / Self-Repair Distillation
+            if scd_buffer and scd_opt is not None and eff_distill_w > 0.0:
                 for i in range(self.cfg.max_branches):
                     for p in self.orbitals[i].parameters():
                         p.requires_grad_(False)
@@ -6522,6 +6919,68 @@ class NativeValenceShell(nn.Module):
                     self._record_episodes_dedup(verified_seqs, orb_id, max_per_orbital=max(512, len(train_tasks)))
                     self.orbital_utility[orb_id] = max(float(self.orbital_utility[orb_id].item()), 0.35)
 
+            # 1c) Strictly 50/50-Balanced KL-Tethered Free PASS/FAIL Self-Verification Update
+            # Runs AFTER solver SFT anchor so full-LR solver updates do not overwrite the critic signal!
+            if sv_round_pairs and sv_opt is not None and has_sv_cfg:
+                rng_py.shuffle(sv_round_pairs)
+                max_pairs_rd = max(1, int(self_verify_max_per_round) // 2)
+                sel_pairs = sv_round_pairs[:max_pairs_rd]
+                sv_saved_pairs.extend(sel_pairs)
+                sv_items = [it for pair in sel_pairs for it in pair]
+                total_sv_toks = sum(max(0, int(c_seq.numel()) - int(c_pl)) for c_seq, c_pl in sv_items)
+                if total_sv_toks > 0:
+                    for i in range(self.cfg.max_branches):
+                        for p in self.orbitals[i].parameters():
+                            p.requires_grad_(False)
+                    for p in orb_params:
+                        p.requires_grad_(True)
+                    self.engram.tables.requires_grad_(False)
+                    beta_sv_kl = max(0.05, 5.0 * float(beta_kl))
+                    sv_ref_cache: List[Tuple[torch.Tensor, int, torch.Tensor]] = []
+                    self.eval()
+                    with torch.no_grad():
+                        for c_seq, c_pl in sv_items:
+                            xg_sv = c_seq.unsqueeze(0).to(dev)
+                            if int(xg_sv.size(1)) - int(c_pl) <= 0:
+                                continue
+                            lg_ref_sv = self.forward(
+                                xg_sv, recurrence_steps=r_explore, adaptive_halt=False, use_shell=False, logit_start=c_pl - 1
+                            )
+                            ref_lp_sv_cpu = F.log_softmax(lg_ref_sv[0, :-1, :].float(), dim=-1).to(dtype=torch.bfloat16, device="cpu")
+                            del lg_ref_sv
+                            sv_ref_cache.append((c_seq, int(c_pl), ref_lp_sv_cpu))
+                    if sv_ref_cache:
+                        sv_opt.zero_grad(set_to_none=True)
+                        self.train()
+                        for c_seq, c_pl, ref_lp_sv_cpu in sv_ref_cache:
+                            xg_sv = c_seq.unsqueeze(0).to(dev)
+                            yc_sv = xg_sv[0, c_pl:]
+                            n_tsv = int(yc_sv.numel())
+                            if n_tsv <= 0:
+                                continue
+                            ref_logp_sv = ref_lp_sv_cpu.to(device=dev, dtype=torch.float32)
+                            lg_new_sv = self.forward(
+                                xg_sv, recurrence_steps=r_explore, adaptive_halt=False, prompt_end=c_pl,
+                                forced_orbital=orb_id, use_shell=True, engram_dropout_override=eff_rlvr_edrop,
+                                use_reflex_override=False, logit_start=c_pl - 1,
+                            )
+                            new_logp_sv = F.log_softmax(lg_new_sv[0, :-1, :].float(), dim=-1)
+                            del lg_new_sv
+                            new_lp_sv = new_logp_sv.gather(1, yc_sv.unsqueeze(1)).squeeze(1)
+                            kl_sv_slices = []
+                            for st_k in range(0, n_tsv, 128):
+                                nl_sl = new_logp_sv[st_k : st_k + 128]
+                                rl_sl = ref_logp_sv[st_k : st_k + 128]
+                                kl_sv_slices.append((nl_sl.exp() * (nl_sl - rl_sl)).sum(dim=-1))
+                            kl_full_sv = torch.cat(kl_sv_slices, dim=0)
+                            tok_loss_sv = (-new_lp_sv) + beta_sv_kl * kl_full_sv
+                            (tok_loss_sv.sum() / float(total_sv_toks)).backward()
+                            del new_logp_sv, ref_logp_sv, kl_full_sv
+                        torch.nn.utils.clip_grad_norm_(orb_params, 1.0)
+                        sv_opt.step()
+                        self_verify_pairs_trained += len(sel_pairs)
+                    del sv_ref_cache
+
             # Update skill prototype across rounds so subsequent dynamic evaluations route cleanly
             if skill_mode and train_prompt_rvs and len(solved_map) >= max(2, min(16, len(train_tasks) // 2)):
                 self._add_multi_prototypes(orb_id, train_prompt_rvs, skill_mode=True, resonant_proto=skill_res_proto)
@@ -6565,7 +7024,7 @@ class NativeValenceShell(nn.Module):
                         p_ls = int(p_s.numel())
                         comp_s = g_s_list[0][p_ls:]
                         if comp_s.numel() >= 1:
-                            ok_s, _, end_s = _call_verifier(vfn_s, comp_s)
+                            ok_s, _, end_s, _ = _call_verifier(vfn_s, comp_s)
                             if ok_s:
                                 span_s = end_s if end_s is not None else verified_span_tokens
                                 cl_s = _cap_closed_seq(p_s.detach().cpu(), comp_s, span_s)
@@ -6613,11 +7072,42 @@ class NativeValenceShell(nn.Module):
                 "scd_rescued": scd_rescued,
                 "scd_promoted_closed": scd_promoted_closed,
                 "scd_rescue_rate": round(scd_rescued / max(1, scd_attempted), 3),
+                "zpd_rollouts_saved": zpd_rollouts_saved,
+                "zpd_early_mastered": zpd_early_mastered,
+                "zpd_early_dead_routed": zpd_early_dead_routed,
+                "repair_attempted": repair_attempted,
+                "repair_rescued": repair_rescued,
+                "repair_rescue_rate": round(repair_rescued / max(1, repair_attempted), 3),
+                "replay_groups_used": replay_groups_used,
+                "replay_buffer_size": len(contrastive_replay),
+                "self_verify_pairs_trained": self_verify_pairs_trained,
                 "mean_reward_by_round": mean_reward_by_round,
                 "pass_rate_by_round": pass_rate_by_round,
                 "orbital": None,
                 "myelinated": False,
             }
+
+        # Persist a bounded, deduplicated, strictly 50/50 balanced self-verification slice (<= 12.5% of solver episodes; skipped if solved < 16)!
+        if sv_saved_pairs and orb_id is not None:
+            max_sv_pairs = min(4, len(solved_map) // 16)
+            if max_sv_pairs > 0:
+                dedup_sv: List[Tuple[Tuple[torch.Tensor, int], Tuple[torch.Tensor, int]]] = []
+                seen_sv_keys = set()
+                rng_py.shuffle(sv_saved_pairs)
+                for pair in sv_saved_pairs:
+                    (ps_s, ps_p), (ng_s, ng_p) = pair
+                    pk_pos = tuple(ps_s[:ps_p].tolist())
+                    pk_neg = tuple(ng_s[:ng_p].tolist())
+                    if pk_pos == pk_neg or pk_pos in seen_sv_keys or pk_neg in seen_sv_keys:
+                        continue
+                    seen_sv_keys.add(pk_pos)
+                    seen_sv_keys.add(pk_neg)
+                    dedup_sv.append(pair)
+                    if len(dedup_sv) >= max_sv_pairs:
+                        break
+                if dedup_sv:
+                    kept_sv_eps = [it for pair in dedup_sv for it in pair]
+                    self._record_episodes_dedup(kept_sv_eps, orb_id, max_per_orbital=max(512, len(train_tasks) + len(kept_sv_eps)))
 
         # Ensure full skill prototype is active before held-out val evaluation if competence met
         if skill_mode and train_prompt_rvs and len(solved_map) >= max(1, min(8, len(train_tasks) // 3)):
@@ -6637,7 +7127,7 @@ class NativeValenceShell(nn.Module):
                     batch_size=prompt_batch_size,
                 )
                 for (p_v, vfn_v), g_v in zip(val_tasks, val_gens):
-                    ok_v, _, _ = _call_verifier(vfn_v, g_v[int(p_v.numel()):])
+                    ok_v, _, _, _ = _call_verifier(vfn_v, g_v[int(p_v.numel()):])
                     val_hits += int(ok_v)
             val_ratio = float(val_hits) / float(len(val_tasks))
         else:
@@ -6668,6 +7158,15 @@ class NativeValenceShell(nn.Module):
             "scd_rescued": scd_rescued,
             "scd_promoted_closed": scd_promoted_closed,
             "scd_rescue_rate": round(scd_rescued / max(1, scd_attempted), 3),
+            "zpd_rollouts_saved": zpd_rollouts_saved,
+            "zpd_early_mastered": zpd_early_mastered,
+            "zpd_early_dead_routed": zpd_early_dead_routed,
+            "repair_attempted": repair_attempted,
+            "repair_rescued": repair_rescued,
+            "repair_rescue_rate": round(repair_rescued / max(1, repair_attempted), 3),
+            "replay_groups_used": replay_groups_used,
+            "replay_buffer_size": len(contrastive_replay),
+            "self_verify_pairs_trained": self_verify_pairs_trained,
             "mean_reward_by_round": mean_reward_by_round,
             "pass_rate_by_round": pass_rate_by_round,
             "mean_kl": round(mean_kl_last, 4),
