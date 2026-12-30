@@ -4015,16 +4015,28 @@ class NativeValenceShell(nn.Module):
     # Step 3B — Generational Shell -> Proton Promotion & Zero-Init Capacity Growth (FM-14, FM-16)
     # --------------------------------------------------------------------------
     @torch.no_grad()
-    def expand_proton_ffn_width(self, delta_d_ff: int) -> Dict[str, Any]:
+    def expand_proton_ffn_width(
+        self,
+        delta_d_ff: int,
+        gate_up_init_scale: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Exact function-preserving zero-init SwiGLU width growth on every Core block (`d_ff -> d_ff + delta_d_ff`).
 
         Preserves all existing Core FFN weights verbatim, initializes new `gate_proj` / `up_proj` rows
-        with small random weights, and initializes new `down_proj` columns to exact `0.0` so the
-        initial output change is mathematically `0.000000` (exact function preservation!).
+        with matched Kaiming scale (`0.7x` on upcycled pretrained LLMs to match pretrained RMS ~0.016 and
+        halve orthogonal parasitic activations while preserving instant step-1 wakeup; `1.0x` from-scratch),
+        and initializes new `down_proj` columns to exact `0.0` so initial output delta is `0.000000` (FM-16!).
         """
         delta = int(delta_d_ff)
         if delta <= 0:
             raise ValueError("delta_d_ff must be > 0")
+        eff_gu_scale = (
+            float(gate_up_init_scale)
+            if gate_up_init_scale is not None
+            else (0.7 if bool(self.cfg.upcycled_identity_r1) else 1.0)
+        )
+        if eff_gu_scale <= 0.0:
+            raise ValueError(f"gate_up_init_scale must be > 0, got {eff_gu_scale}")
         old_d_ff = int(self.cfg.core_d_ff) if self.cfg.core_d_ff is not None else int(self.cfg.d_ff)
         new_d_ff = old_d_ff + delta
         added_params = 0
@@ -4043,9 +4055,9 @@ class NativeValenceShell(nn.Module):
             new_up.weight[:old_d_ff].copy_(mlp.up_proj.weight)
             new_down.weight[:, :old_d_ff].copy_(mlp.down_proj.weight)
 
-            # New rows: Kaiming scale -> O(1) activations so new_down wakes up on step 1;
-            # new down_proj columns: EXACT ZERO -> mathematically 0.000000 initial output delta!
-            k_std = 1.0 / math.sqrt(float(d_model))
+            # New rows: damped Kaiming scale -> symmetry-breaking activations so new_down wakes up on step 1
+            # with 4x lower orthogonal unanchored noise; new down_proj columns: EXACT ZERO -> 0.000000 delta!
+            k_std = eff_gu_scale / math.sqrt(float(d_model))
             nn.init.normal_(new_gate.weight[old_d_ff:], mean=0.0, std=k_std)
             nn.init.normal_(new_up.weight[old_d_ff:], mean=0.0, std=k_std)
             nn.init.zeros_(new_down.weight[:, old_d_ff:])
@@ -4062,7 +4074,12 @@ class NativeValenceShell(nn.Module):
 
         # Mutate ONLY core_d_ff (leave cfg.d_ff untouched so Prelude & Coda reload cleanly from checkpoint!)
         self.cfg.core_d_ff = new_d_ff
-        return {"old_d_ff": old_d_ff, "new_d_ff": new_d_ff, "added_proton_params": added_params}
+        return {
+            "old_d_ff": old_d_ff,
+            "new_d_ff": new_d_ff,
+            "added_proton_params": added_params,
+            "gate_up_init_scale": round(eff_gu_scale, 4),
+        }
 
     @torch.no_grad()
     def capture_anchor_teachers(
@@ -4151,6 +4168,9 @@ class NativeValenceShell(nn.Module):
         min_skill_acc: float = 0.85,
         min_coreset_acc: float = 0.85,
         fixed_cap_min_acc: Optional[float] = None,
+        max_fixed_mlp_stable_rank: Optional[float] = None,
+        max_fixed_mlp_rel_disp: Optional[float] = None,
+        max_fixed_unanchored_kl: Optional[float] = None,
         coreset_per_orbital: Union[int, str] = 8,
         max_eps_per_orbital: Optional[int] = None,
         allow_capacity_growth: bool = True,
@@ -4213,9 +4233,12 @@ class NativeValenceShell(nn.Module):
         v_size = int(self.cfg.vocab_size)
         kl_topk = v_size if v_size <= 128 else 128
 
-        def _pack_teacher(logits_2d: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        def _pack_teacher(
+            logits_2d: torch.Tensor,
+            temp_val: float = float(temperature),
+        ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
             """Returns `(top_probs_cpu, topk_idx_cpu, tail_prob_cpu)` with cancellation-free exact tail mass."""
-            scaled = logits_2d.float() / float(temperature)
+            scaled = logits_2d.float() / float(temp_val)
             p_full = F.softmax(scaled, dim=-1)
             if kl_topk >= v_size:
                 return p_full.detach().cpu(), None, None
@@ -4229,17 +4252,18 @@ class NativeValenceShell(nn.Module):
             p_cpu: torch.Tensor,
             idx_cpu: Optional[torch.Tensor],
             tail_cpu: Optional[torch.Tensor],
+            temp_val: float = float(temperature),
         ) -> torch.Tensor:
             # Chunk along T (<= 128 tokens) so V=151,936 peak VRAM is hard-capped at <= 0.31 GiB for ANY seq_len!
             n_tok = int(student_2d.size(0))
             if idx_cpu is None or tail_cpu is None:
-                log_q_full = F.log_softmax(student_2d.float() / float(temperature), dim=-1)
-                return F.kl_div(log_q_full, p_cpu.to(dev), reduction="batchmean") * (float(temperature) ** 2)
+                log_q_full = F.log_softmax(student_2d.float() / float(temp_val), dim=-1)
+                return F.kl_div(log_q_full, p_cpu.to(dev), reduction="batchmean") * (float(temp_val) ** 2)
             kl_sum = student_2d.new_zeros((), dtype=torch.float32)
             chunk = 128
             for c0 in range(0, n_tok, chunk):
                 c1 = min(n_tok, c0 + chunk)
-                log_q_c = F.log_softmax(student_2d[c0:c1].float() / float(temperature), dim=-1)
+                log_q_c = F.log_softmax(student_2d[c0:c1].float() / float(temp_val), dim=-1)
                 idx_c = idx_cpu[c0:c1].to(dev)
                 p_c = p_cpu[c0:c1].to(dev)
                 tail_c = tail_cpu[c0:c1].to(dev)
@@ -4249,7 +4273,7 @@ class NativeValenceShell(nn.Module):
                 kl_top = (p_c * (torch.log(p_c.clamp(min=1e-12)) - log_q_top)).sum(dim=-1)
                 kl_tail = (tail_c * (torch.log(tail_c) - log_q_tail)).sum(dim=-1)
                 kl_sum = kl_sum + (kl_top + kl_tail).sum()
-            return (kl_sum / float(max(1, n_tok))) * (float(temperature) ** 2)
+            return (kl_sum / float(max(1, n_tok))) * (float(temp_val) ** 2)
 
         self.eval()
         # Use immutable Gen-0 reference teachers when provided (zero cumulative telephone-game drift!),
@@ -4479,6 +4503,134 @@ class NativeValenceShell(nn.Module):
             coreset_acc = (c_hits / float(len(cs_eval_set))) if cs_eval_set else 1.0
             return ppl_post, ppl_post_r1, cm_nll_post, cm_nll_post_r1, skill_acc, coreset_acc
 
+        # Capture pre-promotion Core+Coda snapshot, base-FFN Frobenius norm, & out-of-sample unanchored KL probes
+        # BEFORE defining/running _run_dual_kl_pass (strictly 0% overlap with trained anchors/skills/coreset!).
+        snap_pre = _snapshot_core_coda()
+        orig_dff_base = int(snap_pre["core_d_ff"])
+        pre_mlp_norm = math.sqrt(
+            sum(
+                float(snap_pre["core"][f"{b_i}.mlp.{p_n}.weight"].float().pow(2).sum().item())
+                for b_i in range(len(self.core))
+                for p_n in ("gate_proj", "up_proj", "down_proj")
+            )
+        )
+
+        @torch.no_grad()
+        def _calc_base_mlp_rel_disp() -> float:
+            """Scale-invariant relative Frobenius displacement of pre-existing Core FFN slice `[:orig_dff_base]`."""
+            if pre_mlp_norm <= 1e-12:
+                return 0.0
+            diff_sq = 0.0
+            for b_i, blk in enumerate(self.core):
+                g_pre = snap_pre["core"][f"{b_i}.mlp.gate_proj.weight"].to(device=dev, dtype=torch.float32)
+                u_pre = snap_pre["core"][f"{b_i}.mlp.up_proj.weight"].to(device=dev, dtype=torch.float32)
+                d_pre = snap_pre["core"][f"{b_i}.mlp.down_proj.weight"].to(device=dev, dtype=torch.float32)
+                diff_sq += float((blk.mlp.gate_proj.weight[:orig_dff_base].float() - g_pre).pow(2).sum().item())
+                diff_sq += float((blk.mlp.up_proj.weight[:orig_dff_base].float() - u_pre).pow(2).sum().item())
+                diff_sq += float((blk.mlp.down_proj.weight[:, :orig_dff_base].float() - d_pre).pow(2).sum().item())
+            return math.sqrt(diff_sq) / pre_mlp_norm
+
+        @torch.no_grad()
+        def _calc_base_mlp_stable_rank(power_iters: int = 8) -> float:
+            """Scale- & LR-invariant effective subspace rank `||dW||_F^2 / ||dW||_2^2` on `[:orig_dff_base]`.
+
+            Filters out sub-0.25% relative Frobenius moves per matrix so sparse bf16 1-ULP quantization
+            rounding dust on tiny/surgical updates can never masquerade as a full-rank overwrite (H-2).
+            """
+            r_vals: List[float] = []
+            gen_dev = dev if dev.type in ("cpu", "cuda") else torch.device("cpu")
+            gen_p = torch.Generator(device=gen_dev)
+            for b_i, blk in enumerate(self.core):
+                pre_cur_pairs = (
+                    (
+                        snap_pre["core"][f"{b_i}.mlp.gate_proj.weight"].to(device=dev, dtype=torch.float32),
+                        blk.mlp.gate_proj.weight[:orig_dff_base].float(),
+                    ),
+                    (
+                        snap_pre["core"][f"{b_i}.mlp.up_proj.weight"].to(device=dev, dtype=torch.float32),
+                        blk.mlp.up_proj.weight[:orig_dff_base].float(),
+                    ),
+                    (
+                        snap_pre["core"][f"{b_i}.mlp.down_proj.weight"].to(device=dev, dtype=torch.float32),
+                        blk.mlp.down_proj.weight[:, :orig_dff_base].float(),
+                    ),
+                )
+                for p_idx, (w_pre_t, w_cur_t) in enumerate(pre_cur_pairs):
+                    dw = w_cur_t - w_pre_t
+                    w_norm_sq = float(w_pre_t.pow(2).sum().item())
+                    f_sq = float(dw.pow(2).sum().item())
+                    if f_sq <= max(1e-20, (2.5e-3 ** 2) * w_norm_sq):
+                        continue
+                    gen_p.manual_seed(12345 + b_i * 7 + p_idx)
+                    u_v = torch.randn(dw.size(1), dtype=torch.float32, device=gen_dev, generator=gen_p).to(dev)
+                    u_v = u_v / u_v.norm().clamp(min=1e-12)
+                    for _ in range(power_iters):
+                        v_v = dw @ u_v
+                        v_v = v_v / v_v.norm().clamp(min=1e-12)
+                        u_v = dw.t() @ v_v
+                        u_v = u_v / u_v.norm().clamp(min=1e-12)
+                    spec_n = float((dw @ u_v).norm().item())
+                    if spec_n > 1e-12:
+                        r_vals.append(f_sq / (spec_n * spec_n))
+            return (sum(r_vals) / float(len(r_vals))) if r_vals else 0.0
+
+        teacher_unanchored_rt: List[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
+        teacher_unanchored_r1: List[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
+        if neutral_cal_ids:
+            probe_cap_len = min(192, int(self.cfg.max_seq_len))
+            def _probe_sig(seq_t: torch.Tensor) -> Tuple[int, Tuple[int, ...], Tuple[int, ...]]:
+                s_c = seq_t[:probe_cap_len].detach().cpu()
+                return (int(s_c.numel()), tuple(s_c[:24].tolist()), tuple(s_c[-24:].tolist()))
+            trained_sigs = (
+                {_probe_sig(ch) for ch in base_chunks}
+                | {_probe_sig(ids_a) for ids_a, _ in chatml_seqs}
+                | {_probe_sig(ids_s) for ids_s, _, _ in promoted_eps}
+                | {_probe_sig(cs_it[0]) for cs_it in coreset_eps}
+            )
+            cand_probes: List[torch.Tensor] = []
+            seen_sigs: set = set()
+            for p_raw in neutral_cal_ids:
+                if not isinstance(p_raw, torch.Tensor) or int(p_raw.numel()) < 4:
+                    continue
+                p_trim = p_raw[:probe_cap_len].detach().cpu()
+                sig_p = _probe_sig(p_trim)
+                if sig_p in trained_sigs or sig_p in seen_sigs:
+                    continue
+                seen_sigs.add(sig_p)
+                cand_probes.append(p_trim)
+            if len(cand_probes) > 24:
+                cand_probes = [cand_probes[round(i * (len(cand_probes) - 1) / 23.0)] for i in range(24)]
+            with torch.no_grad():
+                self.eval()
+                for p_seq in cand_probes:
+                    xp = p_seq.to(dev).unsqueeze(0)
+                    lg_p = self.forward(xp, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+                    teacher_unanchored_rt.append((xp, *_pack_teacher(lg_p[0, :-1, :], temp_val=1.0)))
+                    if r_t > 1:
+                        lg_p1 = self.forward(xp, recurrence_steps=1, adaptive_halt=False, use_shell=False)
+                        teacher_unanchored_r1.append((xp, *_pack_teacher(lg_p1[0, :-1, :], temp_val=1.0)))
+        has_unanchored_probes = bool(teacher_unanchored_rt)
+
+        @torch.no_grad()
+        def _calc_unanchored_probe_kl() -> float:
+            """Out-of-sample token KL (T=1.0, nats/tok) against Gen-g Proton on untrained `neutral_cal_ids` probes."""
+            if not teacher_unanchored_rt:
+                return 0.0
+            self.eval()
+            kl_rt_sum = 0.0
+            for xp, pp, idxp, tlp in teacher_unanchored_rt:
+                lg_p = self.forward(xp, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
+                kl_rt_sum += float(_kl_against_packed(lg_p[0, :-1, :], pp, idxp, tlp, temp_val=1.0).item())
+            kl_rt_avg = kl_rt_sum / float(len(teacher_unanchored_rt))
+            if r_t > 1 and teacher_unanchored_r1:
+                kl_r1_sum = 0.0
+                for xp1, pp1, idxp1, tlp1 in teacher_unanchored_r1:
+                    lg_p1 = self.forward(xp1, recurrence_steps=1, adaptive_halt=False, use_shell=False)
+                    kl_r1_sum += float(_kl_against_packed(lg_p1[0, :-1, :], pp1, idxp1, tlp1, temp_val=1.0).item())
+                kl_r1_avg = kl_r1_sum / float(len(teacher_unanchored_r1))
+                return max(kl_rt_avg, kl_r1_avg)
+            return kl_rt_avg
+
         def _run_dual_kl_pass(
             run_steps: int,
             run_lr: float,
@@ -4487,7 +4639,8 @@ class NativeValenceShell(nn.Module):
             es_min_skill: Optional[float] = None,
             es_min_coreset: Optional[float] = None,
             track_best_out: Optional[Dict[str, Any]] = None,
-            es_extra_ok_fn: Optional[Callable[[float, float, float, float, float], bool]] = None,
+            es_extra_ok_fn: Optional[Callable[..., bool]] = None,
+            track_extra_ok_fn: Optional[Callable[..., bool]] = None,
         ) -> Tuple[float, float, float, float, float, float]:
             eff_es_skill = float(min_skill_acc if es_min_skill is None else es_min_skill)
             eff_es_coreset = float(min_coreset_acc if es_min_coreset is None else es_min_coreset)
@@ -4538,13 +4691,22 @@ class NativeValenceShell(nn.Module):
             opt_recur = _map_group(recur_ctrl_params)
             opt_all_params = opt_core_mlp + opt_core_attn + opt_coda + opt_recur
 
-            # Protect Coda->lm_head & Core Attention on upcycled LLMs (preserves YaRN Long-Context heads & general knowledge!)
-            coda_mult = 0.05 if self.cfg.upcycled_identity_r1 else (0.30 if expanded_old_dff is not None else 1.0)
+            # Protect Coda->lm_head & Core Attention on upcycled LLMs (preserves 36K YaRN Long-Context heads & general knowledge!),
+            # and NEVER decay pretrained weights toward zero (L2 decay applies strictly to newly spawned FFN slices!).
+            is_upcycled = bool(self.cfg.upcycled_identity_r1)
+            coda_mult = 0.03 if is_upcycled else (0.30 if expanded_old_dff is not None else 1.0)
             if expanded_old_dff is not None:
-                exp_mlp = 3.0 if self.cfg.upcycled_identity_r1 else 2.0
-                exp_attn = 0.08 if self.cfg.upcycled_identity_r1 else 0.30
-                exp_coda = 0.05 if self.cfg.upcycled_identity_r1 else min(0.30, coda_mult)
-                exp_recur = 0.10 if self.cfg.upcycled_identity_r1 else 0.15
+                if is_upcycled:
+                    # Fresh zero-init FFN slice starts at 0.000000 (needs 6x fine-tuning LR = 1.2e-4 on 1.7B to reach
+                    # functional neuron scale in ~250 steps, capped safely for high-LR toy tests), while prior FFN
+                    # slice is shielded at 0.25x run_lr (24x plasticity split!).
+                    eff_new_lr = min(run_lr * 6.0, max(run_lr * 3.0, 4.5e-3))
+                    exp_mlp = eff_new_lr / max(run_lr, 1e-12)
+                else:
+                    exp_mlp = 2.0
+                exp_attn = 0.03 if is_upcycled else 0.30
+                exp_coda = 0.03 if is_upcycled else min(0.30, coda_mult)
+                exp_recur = 0.08 if is_upcycled else 0.15
                 param_groups = [
                     {"params": opt_core_mlp, "lr": run_lr * exp_mlp, "lr_mult": exp_mlp},
                     {"params": opt_core_attn, "lr": run_lr * exp_attn, "lr_mult": exp_attn},
@@ -4552,13 +4714,16 @@ class NativeValenceShell(nn.Module):
                     {"params": opt_recur, "lr": run_lr * exp_recur, "lr_mult": exp_recur},
                 ]
             else:
+                fix_attn = 0.025 if is_upcycled else 1.0
+                fix_recur = 0.15 if is_upcycled else 0.25
                 param_groups = [
                     {"params": opt_core_mlp, "lr": run_lr, "lr_mult": 1.0},
-                    {"params": opt_core_attn, "lr": run_lr * (0.08 if self.cfg.upcycled_identity_r1 else 1.0), "lr_mult": (0.08 if self.cfg.upcycled_identity_r1 else 1.0)},
+                    {"params": opt_core_attn, "lr": run_lr * fix_attn, "lr_mult": fix_attn},
                     {"params": opt_coda, "lr": run_lr * coda_mult, "lr_mult": coda_mult},
-                    {"params": opt_recur, "lr": run_lr * 0.25, "lr_mult": 0.25},
+                    {"params": opt_recur, "lr": run_lr * fix_recur, "lr_mult": fix_recur},
                 ]
-            opt = torch.optim.AdamW(param_groups, weight_decay=1e-3)
+            base_wd = 0.0 if is_upcycled else 1e-3
+            opt = torch.optim.AdamW(param_groups, weight_decay=base_wd)
             rng = random.Random(run_seed)
             # Group skill episodes by orbital for orbital-balanced sampling (small 4-fact orbitals NEVER starved
             # by 250-episode RLVR orbitals, while ALL 250 episodes are retained and visited!)
@@ -4595,7 +4760,10 @@ class NativeValenceShell(nn.Module):
                         cur_i = 0
                     mb_s.append(teacher_skills[bkt[cur_i]])
                     orb_cursors[ok_k] = cur_i + 1
-                eff_skill_ce = (skill_ce_weight * 1.5) if (expanded_old_dff is not None) else skill_ce_weight
+                if expanded_old_dff is not None:
+                    eff_skill_ce = skill_ce_weight * (1.35 if is_upcycled else 1.50)
+                else:
+                    eff_skill_ce = skill_ce_weight
                 for xs, pl_s, _oid, _is_raw_s, p_t, idx_t, tail_t in mb_s:
                     lg = self.forward(xs, recurrence_steps=r_t, adaptive_halt=False, use_shell=False, logit_start=pl_s - 1)
                     ans_lg = lg[0, :-1, :].float()
@@ -4624,7 +4792,7 @@ class NativeValenceShell(nn.Module):
                 # (c) Pure exact Residual-Tail KL base anchor on BOTH R=r_t and R=1 (when r_t > 1)
                 if teacher_base_probs and base_kl_weight > 0.0:
                     if r_t > 1 and teacher_base_probs_r1:
-                        w_r1 = 0.45 if self.cfg.upcycled_identity_r1 else 0.25
+                        w_r1 = 0.45 if is_upcycled else 0.25
                         w_rt = 1.0 - w_r1
                         xb, p_b, idx_b, tail_b = teacher_base_probs[st_i % len(teacher_base_probs)]
                         lg_b = self.forward(xb, recurrence_steps=r_t, adaptive_halt=False, use_shell=False)
@@ -4656,7 +4824,7 @@ class NativeValenceShell(nn.Module):
                         kl_cm1 = _kl_against_packed(lg_cm1[0, :-1, :], p_cm1, idx_cm1, tail_cm1)
                         (0.45 * chatml_kl_weight * kl_cm1).backward()
 
-                # Snapshot existing FFN slices before AdamW step for true 5x post-step plasticity split when expanded!
+                # Snapshot existing FFN slices before AdamW step for true 24x post-step plasticity split when expanded!
                 def _eff_w(p_ref: nn.Parameter) -> torch.Tensor:
                     return param_to_master[id(p_ref)].data if use_fp32_master else p_ref.data
 
@@ -4680,7 +4848,7 @@ class NativeValenceShell(nn.Module):
                 opt.step()
 
                 if expanded_old_dff is not None and old_ffn_snaps is not None:
-                    lerp_keep = 0.87 if self.cfg.upcycled_identity_r1 else 0.80  # 0.39x old vs 3.0x new (7.7x split!)
+                    lerp_keep = max(0.80, 1.0 - (0.25 / max(exp_mlp, 1e-6))) if is_upcycled else 0.80
                     with torch.no_grad():
                         for blk, (og, ou, od) in zip(self.core, old_ffn_snaps):
                             _eff_w(blk.mlp.gate_proj.weight)[:expanded_old_dff].lerp_(og, lerp_keep)
@@ -4694,9 +4862,10 @@ class NativeValenceShell(nn.Module):
                         for p_orig, m_p in master_pairs:
                             p_orig.data.copy_(m_p.data.to(p_orig.dtype))
 
-                # Early-stop only after large orbitals get meaningful pass coverage AND strict 0.60x drift headroom!
+                # Early-stop only after >=2 full skill passes on large waves AND strict 0.60x drift headroom!
                 max_bkt = max((len(b) for b in orb_buckets.values()), default=1)
-                steps_for_cov = max(20, (max_bkt * len(orb_keys)) // max(1, 2 * skill_mb_sz))
+                full_pass_steps = (len(teacher_skills) + max(1, skill_mb_sz) - 1) // max(1, skill_mb_sz)
+                steps_for_cov = max(20, 2 * full_pass_steps, (max_bkt * len(orb_keys)) // max(1, 2 * skill_mb_sz))
                 min_es_step = min(max(20, run_steps // 2), steps_for_cov)
                 if (st_i + 1) >= min_es_step and (st_i + 1) % 20 == 0 and (st_i + 1) < run_steps:
                     p_chk, p1_chk, cm_chk, cm1_chk, s_chk, c_chk = _eval_pure_proton(eval_cap=64)
@@ -4716,8 +4885,11 @@ class NativeValenceShell(nn.Module):
                         (max_ppl_drift is None or d_chk <= (0.60 * max_ppl_drift if max_ppl_drift > 0 else max_ppl_drift))
                         and (max_ppl_rel_drift is None or drel_chk <= (0.60 * max_ppl_rel_drift if max_ppl_rel_drift > 0 else max_ppl_rel_drift))
                     )
-                    # Track best intermediate passing fixed-cap snapshot so later steps can NEVER erode the safety net!
+                    # Track best intermediate passing snapshot so later steps can NEVER erode the safety net!
                     res_96_cached: Optional[Tuple[float, float, float, float, float, float]] = None
+                    disp_cached: Optional[float] = None
+                    rank_cached: Optional[float] = None
+                    ukl_cached: Optional[float] = None
                     if track_best_out is not None:
                         base_ok_chk = (
                             (max_ppl_drift is None or d_chk <= float(max_ppl_drift))
@@ -4747,49 +4919,67 @@ class NativeValenceShell(nn.Module):
                                 and (sm >= min_skill_acc)
                                 and (cm_acc >= min_coreset_acc)
                             )
-                            if mid_ok96 and min(sm, cm_acc) > float(track_best_out.get("best_min_acc", -1.0)):
-                                track_best_out["best_min_acc"] = min(sm, cm_acc)
-                                track_best_out["snap"] = _snapshot_core_coda()
-                                track_best_out["metrics"] = (
-                                    pm, pm1, cmm, cmm1, sm, cm_acc,
-                                    dm, dm_r1, dm_rel, dcm_rt_m, dcm_r1_m, dcm_m,
+                            cur_best_m = float(track_best_out.get("best_min_acc", -1.0))
+                            min_acc_margin = 0.005 if (track_extra_ok_fn is not None and cur_best_m >= min_skill_acc + 0.05) else 0.0
+                            if mid_ok96 and min(sm, cm_acc) > (cur_best_m + min_acc_margin):
+                                disp_cached = _calc_base_mlp_rel_disp()
+                                rank_cached = _calc_base_mlp_stable_rank()
+                                ukl_cached = _calc_unanchored_probe_kl()
+                                extra_track_ok = (
+                                    True
+                                    if track_extra_ok_fn is None
+                                    else track_extra_ok_fn(dm, dm_rel, dcm_m, sm, cm_acc, disp_cached, ukl_cached, rank_cached)
                                 )
+                                if extra_track_ok:
+                                    track_best_out["best_min_acc"] = min(sm, cm_acc)
+                                    track_best_out["snap"] = _snapshot_core_coda()
+                                    track_best_out["metrics"] = (
+                                        pm, pm1, cmm, cmm1, sm, cm_acc,
+                                        dm, dm_r1, dm_rel, dcm_rt_m, dcm_r1_m, dcm_m,
+                                        disp_cached, ukl_cached, rank_cached,
+                                    )
                     if (
                         ppl_ok_es
                         and dcm_chk <= (0.60 * max_chatml_nll_drift if max_chatml_nll_drift > 0 else max_chatml_nll_drift)
                         and s_chk >= eff_es_skill
                         and c_chk >= eff_es_coreset
-                        and (es_extra_ok_fn is None or es_extra_ok_fn(d_chk, drel_chk, dcm_chk, s_chk, c_chk))
                     ):
-                        # Reuse eval_cap=96 if track_best_out just computed it on identical weights (saves 320 fwds!)
-                        res_96 = res_96_cached if res_96_cached is not None else _eval_pure_proton(eval_cap=96)
-                        p96, p1_96, cm96, cm1_96, s96, c96 = res_96
-                        d96 = max(
-                            (p96 - base_ppl_pre) if base_chunks else 0.0,
-                            (p1_96 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0,
-                        )
-                        drel96 = max(
-                            (p96 / max(base_ppl_pre, 1e-6) - 1.0) if base_chunks else 0.0,
-                            (p1_96 / max(base_ppl_pre_r1, 1e-6) - 1.0) if (base_chunks and r_t > 1) else 0.0,
-                        )
-                        dcm96 = max(
-                            (cm96 - chatml_nll_pre) if chatml_seqs else 0.0,
-                            (cm1_96 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
-                        )
-                        ok96 = (
-                            (max_ppl_drift is None or d96 <= float(max_ppl_drift))
-                            and (max_ppl_rel_drift is None or drel96 <= float(max_ppl_rel_drift))
-                            and (dcm96 <= max_chatml_nll_drift)
-                            and (s96 >= eff_es_skill)
-                            and (c96 >= eff_es_coreset)
-                            and (es_extra_ok_fn is None or es_extra_ok_fn(d96, drel96, dcm96, s96, c96))
-                        )
-                        if ok96:
-                            return res_96
+                        if es_extra_ok_fn is not None:
+                            if disp_cached is None:
+                                disp_cached = _calc_base_mlp_rel_disp()
+                            if rank_cached is None:
+                                rank_cached = _calc_base_mlp_stable_rank()
+                            if ukl_cached is None:
+                                ukl_cached = _calc_unanchored_probe_kl()
+                        if es_extra_ok_fn is None or es_extra_ok_fn(d_chk, drel_chk, dcm_chk, s_chk, c_chk, disp_cached, ukl_cached, rank_cached):
+                            # Reuse eval_cap=96 if track_best_out just computed it on identical weights (saves 320 fwds!)
+                            res_96 = res_96_cached if res_96_cached is not None else _eval_pure_proton(eval_cap=96)
+                            p96, p1_96, cm96, cm1_96, s96, c96 = res_96
+                            d96 = max(
+                                (p96 - base_ppl_pre) if base_chunks else 0.0,
+                                (p1_96 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0,
+                            )
+                            drel96 = max(
+                                (p96 / max(base_ppl_pre, 1e-6) - 1.0) if base_chunks else 0.0,
+                                (p1_96 / max(base_ppl_pre_r1, 1e-6) - 1.0) if (base_chunks and r_t > 1) else 0.0,
+                            )
+                            dcm96 = max(
+                                (cm96 - chatml_nll_pre) if chatml_seqs else 0.0,
+                                (cm1_96 - chatml_nll_pre_r1) if (chatml_seqs and r_t > 1) else 0.0,
+                            )
+                            ok96 = (
+                                (max_ppl_drift is None or d96 <= float(max_ppl_drift))
+                                and (max_ppl_rel_drift is None or drel96 <= float(max_ppl_rel_drift))
+                                and (dcm96 <= max_chatml_nll_drift)
+                                and (s96 >= eff_es_skill)
+                                and (c96 >= eff_es_coreset)
+                                and (es_extra_ok_fn is None or es_extra_ok_fn(d96, drel96, dcm96, s96, c96, disp_cached, ukl_cached, rank_cached))
+                            )
+                            if ok96:
+                                return res_96
                     self.train()
             return _eval_pure_proton(eval_cap=96)
 
-        snap_pre = _snapshot_core_coda()
         # Data-driven adaptive promotion steps when steps="auto" (~5 epochs skills, >=2 epochs max orbital & coreset!)
         if isinstance(steps, str):
             assert steps.lower() == "auto", f"Unknown steps={steps!r}; expected int or 'auto'"
@@ -4816,7 +5006,6 @@ class NativeValenceShell(nn.Module):
             else ([int(growth_delta_d_ff)] if int(growth_delta_d_ff) > 0 else [])
         )
 
-        orig_dff_base = int(snap_pre["core_d_ff"])
         can_expand = bool(
             allow_capacity_growth
             and eff_schedule
@@ -4832,15 +5021,68 @@ class NativeValenceShell(nn.Module):
             assert 0.0 <= float(fixed_cap_min_acc) <= 1.0, (
                 f"fixed_cap_min_acc must be in [0.0, 1.0], got {fixed_cap_min_acc}"
             )
+        if max_fixed_mlp_stable_rank is not None:
+            assert float(max_fixed_mlp_stable_rank) >= 1.0, (
+                f"max_fixed_mlp_stable_rank must be >= 1.0, got {max_fixed_mlp_stable_rank}"
+            )
+        if max_fixed_mlp_rel_disp is not None:
+            assert float(max_fixed_mlp_rel_disp) >= 0.0, (
+                f"max_fixed_mlp_rel_disp must be >= 0.0, got {max_fixed_mlp_rel_disp}"
+            )
+        if max_fixed_unanchored_kl is not None:
+            assert float(max_fixed_unanchored_kl) >= 0.0, (
+                f"max_fixed_unanchored_kl must be >= 0.0, got {max_fixed_unanchored_kl}"
+            )
         eff_fixed_min_skill = max(min_skill_acc, float(fixed_cap_min_acc)) if (fixed_cap_min_acc is not None and can_expand) else min_skill_acc
         eff_fixed_min_coreset = max(min_coreset_acc, float(fixed_cap_min_acc)) if (fixed_cap_min_acc is not None and can_expand) else min_coreset_acc
         best_fixed_snap: Optional[Dict[str, Any]] = None
         best_fixed_metrics: Optional[Tuple[float, ...]] = None
         fixed_cap_fallback = False
+        fixed_mlp_rel_disp: Optional[float] = None
+        fixed_mlp_stable_rank: Optional[float] = None
+        fixed_unanchored_kl: Optional[float] = None
+        base_mlp_rel_disp = 0.0
+        base_mlp_stable_rank = 0.0
+        unanchored_kl_drift = 0.0
+
+        def _fixed_es_fuses_ok(
+            _d_abs: float,
+            _d_rel: float,
+            _d_cm: float,
+            _s_acc: float,
+            _c_acc: float,
+            cur_disp: Optional[float] = None,
+            cur_ukl: Optional[float] = None,
+            cur_rank: Optional[float] = None,
+        ) -> bool:
+            if not can_expand:
+                return True
+            if max_fixed_mlp_stable_rank is not None:
+                r_v = _calc_base_mlp_stable_rank() if cur_rank is None else float(cur_rank)
+                if r_v > float(max_fixed_mlp_stable_rank):
+                    return False
+            if max_fixed_mlp_rel_disp is not None:
+                d_v = _calc_base_mlp_rel_disp() if cur_disp is None else float(cur_disp)
+                if d_v > float(max_fixed_mlp_rel_disp):
+                    return False
+            if max_fixed_unanchored_kl is not None and has_unanchored_probes:
+                u_v = _calc_unanchored_probe_kl() if cur_ukl is None else float(cur_ukl)
+                if u_v > float(max_fixed_unanchored_kl):
+                    return False
+            return True
+
+        has_fixed_es_fuse = bool(
+            can_expand
+            and (
+                max_fixed_mlp_stable_rank is not None
+                or max_fixed_mlp_rel_disp is not None
+                or (max_fixed_unanchored_kl is not None and has_unanchored_probes)
+            )
+        )
 
         if always_expand_on_promote and can_expand:
             # Guaranteed generational capacity growth: skip fixed-capacity squeeze, allocate fresh zero-init FFN
-            # neurons directly (7.7x plasticity on new slice vs 0.39x protected step on prior generations!).
+            # neurons directly (6.0x plasticity on new slice vs 0.25x shielded step on prior generations = 24x split!).
             accepted = False
             ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = (
                 base_ppl_pre, base_ppl_pre_r1, chatml_nll_pre, chatml_nll_pre_r1, 0.0, 0.0
@@ -4854,7 +5096,14 @@ class NativeValenceShell(nn.Module):
                 es_min_skill=eff_fixed_min_skill,
                 es_min_coreset=eff_fixed_min_coreset,
                 track_best_out=mid_fixed_tracker,
+                es_extra_ok_fn=_fixed_es_fuses_ok if has_fixed_es_fuse else None,
             )
+            base_mlp_rel_disp = _calc_base_mlp_rel_disp()
+            base_mlp_stable_rank = _calc_base_mlp_stable_rank()
+            unanchored_kl_drift = _calc_unanchored_probe_kl()
+            fixed_mlp_rel_disp = base_mlp_rel_disp
+            fixed_mlp_stable_rank = base_mlp_stable_rank
+            fixed_unanchored_kl = unanchored_kl_drift
             ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
             ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
             ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
@@ -4876,17 +5125,43 @@ class NativeValenceShell(nn.Module):
                 and (max_ppl_rel_drift is None or ppl_rel_drift <= (0.75 * max_ppl_rel_drift if max_ppl_rel_drift > 0 else max_ppl_rel_drift))
                 and (chatml_drift <= (0.75 * max_chatml_nll_drift if max_chatml_nll_drift > 0 else max_chatml_nll_drift))
             )
+            fixed_rank_ok = (
+                True
+                if (max_fixed_mlp_stable_rank is None or not can_expand)
+                else (base_mlp_stable_rank <= float(max_fixed_mlp_stable_rank))
+            )
+            fixed_disp_ok = (
+                True
+                if (max_fixed_mlp_rel_disp is None or not can_expand)
+                else (base_mlp_rel_disp <= float(max_fixed_mlp_rel_disp))
+            )
+            fixed_unanch_ok = (
+                True
+                if (max_fixed_unanchored_kl is None or not has_unanchored_probes or not can_expand)
+                else (unanchored_kl_drift <= float(max_fixed_unanchored_kl))
+            )
+            has_squeeze_fuse = (
+                fixed_cap_min_acc is not None
+                or max_fixed_mlp_stable_rank is not None
+                or max_fixed_mlp_rel_disp is not None
+                or max_fixed_unanchored_kl is not None
+            )
             fixed_squeeze_ok = (
                 (skill_acc >= eff_fixed_min_skill)
                 and (coreset_acc >= eff_fixed_min_coreset)
-                and (fixed_drift_ok if (fixed_cap_min_acc is not None and can_expand) else True)
+                and (fixed_drift_ok if (has_squeeze_fuse and can_expand) else True)
+                and fixed_rank_ok
+                and fixed_disp_ok
+                and fixed_unanch_ok
             )
             if fixed_base_ok and fixed_squeeze_ok:
                 accepted = True
             elif can_expand and (fixed_base_ok or ("snap" in mid_fixed_tracker)):
-                # Two-tier squeeze trigger: passed base gate (either at final step or intermediate sweet-spot),
-                # but accuracy (< fixed_cap_min_acc) or drift pressure (> 75% gate) indicates FFN squeeze.
-                # Keep the stronger passing fixed-cap snapshot as 0%-rollback-risk fallback, then escalate!
+                # Multi-pillar squeeze trigger: passed base gate (at final step or intermediate sweet-spot),
+                # but accuracy (< fixed_cap_min_acc), anchor drift (> 75% gate), subspace overwrite rank
+                # (> max_fixed_mlp_stable_rank), Frobenius displacement (> max_fixed_mlp_rel_disp), or
+                # out-of-sample unanchored KL (> max_fixed_unanchored_kl) signals circuit overwriting.
+                # Snapshot best passing fixed-cap as 0%-rollback fallback, then escalate to shielded expansion!
                 mid_snap = mid_fixed_tracker.get("snap")
                 mid_metrics = mid_fixed_tracker.get("metrics")
                 if fixed_base_ok and (mid_metrics is None or min(skill_acc, coreset_acc) >= min(mid_metrics[4], mid_metrics[5])):
@@ -4894,15 +5169,24 @@ class NativeValenceShell(nn.Module):
                     best_fixed_metrics = (
                         ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc,
                         ppl_drift, ppl_drift_r1, ppl_rel_drift, chatml_drift_rt, chatml_drift_r1, chatml_drift,
+                        base_mlp_rel_disp, unanchored_kl_drift, base_mlp_stable_rank,
                     )
                 else:
                     best_fixed_snap = mid_snap
                     best_fixed_metrics = mid_metrics
+                    if best_fixed_metrics is not None:
+                        fixed_mlp_rel_disp = float(best_fixed_metrics[12])
+                        fixed_unanchored_kl = float(best_fixed_metrics[13])
+                        fixed_mlp_stable_rank = float(best_fixed_metrics[14])
                 accepted = False
             elif (not can_expand) and ("snap" in mid_fixed_tracker):
                 # Late-gen / VRAM-capped sweet-spot recovery: final step drifted past gate, restore best passing intermediate!
                 best_fixed_snap = mid_fixed_tracker.get("snap")
                 best_fixed_metrics = mid_fixed_tracker.get("metrics")
+                if best_fixed_metrics is not None:
+                    fixed_mlp_rel_disp = float(best_fixed_metrics[12])
+                    fixed_unanchored_kl = float(best_fixed_metrics[13])
+                    fixed_mlp_stable_rank = float(best_fixed_metrics[14])
                 accepted = False
             else:
                 accepted = False
@@ -4914,12 +5198,18 @@ class NativeValenceShell(nn.Module):
             cur_chatml: float,
             cur_skill: float,
             cur_coreset: float,
+            cur_mlp_disp_opt: Optional[float] = None,
+            cur_unanch_kl_opt: Optional[float] = None,
+            _cur_rank_opt: Optional[float] = None,
         ) -> bool:
-            """Pareto / squeeze-relief gate shared by BOTH expansion early-stop AND final acceptance (zero self-sabotage!)."""
+            """Three-pillar Pareto / preservation gate shared by expansion early-stop, sweet-spot tracker & final acceptance."""
             if best_fixed_metrics is None:
                 return True
             bf_skill, bf_coreset = best_fixed_metrics[4], best_fixed_metrics[5]
             bf_ppl_abs, bf_ppl_rel, bf_chatml = best_fixed_metrics[6], best_fixed_metrics[8], best_fixed_metrics[11]
+            bf_mlp_disp, bf_unanch_kl, bf_stable_rank = best_fixed_metrics[12], best_fixed_metrics[13], best_fixed_metrics[14]
+            cur_mlp_disp = _calc_base_mlp_rel_disp() if cur_mlp_disp_opt is None else float(cur_mlp_disp_opt)
+            cur_unanch_kl = _calc_unanchored_probe_kl() if cur_unanch_kl_opt is None else float(cur_unanch_kl_opt)
             bf_min_acc = min(bf_skill, bf_coreset)
             bf_mean_acc = 0.5 * (bf_skill + bf_coreset)
             cur_min_acc = min(cur_skill, cur_coreset)
@@ -4933,6 +5223,12 @@ class NativeValenceShell(nn.Module):
                 else (cur_ppl_rel <= max(bf_ppl_rel + 0.02, 0.60 * float(max_ppl_rel_drift)))
             )
             cm_safe = (cur_chatml <= max(bf_chatml + 0.05, 0.60 * float(max_chatml_nll_drift)))
+            ukl_safe_cap = max(
+                bf_unanch_kl * 1.35 + 0.03,
+                (float(max_fixed_unanchored_kl) * 2.0) if max_fixed_unanchored_kl is not None else 0.25,
+                0.25,
+            )
+            ukl_non_degraded = (not has_unanchored_probes) or (cur_unanch_kl <= ukl_safe_cap)
             acc_improved = (
                 (
                     (cur_min_acc >= bf_min_acc + 0.015)
@@ -4946,6 +5242,7 @@ class NativeValenceShell(nn.Module):
                 and ppl_abs_safe
                 and ppl_rel_safe
                 and cm_safe
+                and ukl_non_degraded
             )
             bf_ppl_stressed = (
                 (max_ppl_rel_drift is not None and bf_ppl_rel > 0.60 * float(max_ppl_rel_drift))
@@ -4969,8 +5266,49 @@ class NativeValenceShell(nn.Module):
                 )
                 and (cur_min_acc >= bf_min_acc - 0.01)
                 and (cur_mean_acc >= bf_mean_acc - 0.01)
+                and ukl_non_degraded
             )
-            return bool(acc_improved or drift_relieved)
+            # 3rd Pillar — Base-Circuit & Unanchored-Knowledge Preservation Relief:
+            # Accepts shielded zero-init expansion when fixed-cap tripped the subspace-rank fuse, displacement fuse,
+            # out-of-sample KL fuse, or mastery squeeze, AND shielded expansion cut base-slice overwriting by >=45%!
+            bf_rank_triggered = (
+                max_fixed_mlp_stable_rank is not None and bf_stable_rank > float(max_fixed_mlp_stable_rank)
+            )
+            bf_disp_triggered = (
+                max_fixed_mlp_rel_disp is not None and bf_mlp_disp > float(max_fixed_mlp_rel_disp)
+            )
+            bf_ukl_triggered = (
+                has_unanchored_probes
+                and max_fixed_unanchored_kl is not None
+                and bf_unanch_kl > float(max_fixed_unanchored_kl)
+            )
+            bf_acc_squeezed = (bf_skill < eff_fixed_min_skill or bf_coreset < eff_fixed_min_coreset)
+            disp_cut_ok = (bf_mlp_disp > 0.0 and cur_mlp_disp <= 0.55 * bf_mlp_disp)
+            ukl_cut_ok = (bf_unanch_kl > 0.0 and cur_unanch_kl <= 0.85 * bf_unanch_kl)
+            req_skill = max(min_skill_acc, min(eff_fixed_min_skill, bf_skill - 0.01), bf_skill - 0.04)
+            req_coreset = max(min_coreset_acc, min(eff_fixed_min_coreset, bf_coreset - 0.01), bf_coreset - 0.04)
+            eff_fixed_mean = 0.5 * (eff_fixed_min_skill + eff_fixed_min_coreset)
+            req_mean_acc = max(min(eff_fixed_mean, bf_mean_acc - 0.01), bf_mean_acc - 0.035)
+            preservation_relieved = (
+                (
+                    ((bf_rank_triggered or bf_disp_triggered) and disp_cut_ok and ukl_non_degraded)
+                    or (bf_ukl_triggered and ukl_cut_ok and cur_mlp_disp <= bf_mlp_disp)
+                    or (
+                        bf_acc_squeezed
+                        and disp_cut_ok
+                        and ukl_non_degraded
+                        and (cur_min_acc >= bf_min_acc)
+                        and (cur_mean_acc >= bf_mean_acc)
+                    )
+                )
+                and (cur_skill >= req_skill)
+                and (cur_coreset >= req_coreset)
+                and (cur_mean_acc >= req_mean_acc)
+                and ppl_abs_safe
+                and ppl_rel_safe
+                and cm_safe
+            )
+            return bool(acc_improved or drift_relieved or preservation_relieved)
 
         if (not accepted) and can_expand:
             seen_deltas: set[int] = set()
@@ -4989,18 +5327,25 @@ class NativeValenceShell(nn.Module):
                     torch.cuda.empty_cache()
                 expanded_info = self.expand_proton_ffn_width(delta_dff)
                 if always_expand_on_promote:
-                    stage_steps = int(eff_steps * (1.2 + 0.30 * g_stage))
+                    stage_steps = int(eff_steps * (1.30 + 0.30 * g_stage))
                 elif best_fixed_metrics is not None:
-                    stage_steps = int(eff_steps * (1.2 + 0.25 * g_stage))
+                    stage_steps = int(eff_steps * (1.35 + 0.25 * g_stage))
                 else:
-                    stage_steps = int(eff_steps * (1.5 + 0.25 * g_stage))
+                    stage_steps = int(eff_steps * (1.50 + 0.25 * g_stage))
+                mid_exp_tracker: Dict[str, Any] = {}
+                pareto_fn = _expansion_pareto_ok if best_fixed_metrics is not None else None
                 ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc = _run_dual_kl_pass(
                     stage_steps, lr, seed + 77 + g_stage * 31,
                     expanded_old_dff=int(expanded_info["old_d_ff"]),
                     es_min_skill=min_skill_acc,
                     es_min_coreset=min_coreset_acc,
-                    es_extra_ok_fn=_expansion_pareto_ok if best_fixed_metrics is not None else None,
+                    track_best_out=mid_exp_tracker,
+                    es_extra_ok_fn=pareto_fn,
+                    track_extra_ok_fn=pareto_fn,
                 )
+                base_mlp_rel_disp = _calc_base_mlp_rel_disp()
+                base_mlp_stable_rank = _calc_base_mlp_stable_rank()
+                unanchored_kl_drift = _calc_unanchored_probe_kl()
                 ppl_drift_rt = (ppl_post - base_ppl_pre) if base_chunks else 0.0
                 ppl_drift_r1 = (ppl_post_r1 - base_ppl_pre_r1) if (base_chunks and r_t > 1) else 0.0
                 ppl_drift = max(ppl_drift_rt, ppl_drift_r1)
@@ -5017,7 +5362,20 @@ class NativeValenceShell(nn.Module):
                     and (skill_acc >= min_skill_acc)
                     and (coreset_acc >= min_coreset_acc)
                 )
-                accepted = exp_base_ok and _expansion_pareto_ok(ppl_drift, ppl_rel_drift, chatml_drift, skill_acc, coreset_acc)
+                accepted = exp_base_ok and _expansion_pareto_ok(
+                    ppl_drift, ppl_rel_drift, chatml_drift, skill_acc, coreset_acc,
+                    base_mlp_rel_disp, unanchored_kl_drift, base_mlp_stable_rank,
+                )
+                if (not accepted) and ("snap" in mid_exp_tracker) and (mid_exp_tracker.get("metrics") is not None):
+                    # Recover intermediate sweet-spot expanded snapshot that already cleared both exp_base_ok & Pareto gate!
+                    _restore_core_coda(mid_exp_tracker["snap"])
+                    (
+                        ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc,
+                        ppl_drift, ppl_drift_r1, ppl_rel_drift, chatml_drift_rt, chatml_drift_r1, chatml_drift,
+                        base_mlp_rel_disp, unanchored_kl_drift, base_mlp_stable_rank,
+                    ) = mid_exp_tracker["metrics"]
+                    accepted = True
+                mid_exp_tracker = None
                 growth_attempts.append(
                     {
                         "stage": g_stage + 1,
@@ -5031,6 +5389,9 @@ class NativeValenceShell(nn.Module):
                         "chatml_nll_drift_r2": round(chatml_drift_rt, 4),
                         "skill_acc": round(skill_acc, 3),
                         "coreset_acc": round(coreset_acc, 3),
+                        "base_mlp_rel_disp": round(base_mlp_rel_disp, 5),
+                        "base_mlp_stable_rank": round(base_mlp_stable_rank, 3),
+                        "unanchored_kl_drift": round(unanchored_kl_drift, 5),
                     }
                 )
                 if accepted:
@@ -5043,6 +5404,7 @@ class NativeValenceShell(nn.Module):
             (
                 ppl_post, ppl_post_r1, cm_post, cm_post_r1, skill_acc, coreset_acc,
                 ppl_drift, ppl_drift_r1, ppl_rel_drift, chatml_drift_rt, chatml_drift_r1, chatml_drift,
+                base_mlp_rel_disp, unanchored_kl_drift, base_mlp_stable_rank,
             ) = best_fixed_metrics
             accepted = True
             fixed_cap_fallback = True
@@ -5074,6 +5436,12 @@ class NativeValenceShell(nn.Module):
                 "chatml_nll_drift_r2": round(chatml_drift_rt, 4),
                 "skill_acc": round(skill_acc, 3),
                 "coreset_acc": round(coreset_acc, 3),
+                "base_mlp_rel_disp": round(base_mlp_rel_disp, 5),
+                "base_mlp_stable_rank": round(base_mlp_stable_rank, 3),
+                "unanchored_kl_drift": round(unanchored_kl_drift, 5),
+                "fixed_base_mlp_rel_disp": round(fixed_mlp_rel_disp, 5) if fixed_mlp_rel_disp is not None else None,
+                "fixed_base_mlp_stable_rank": round(fixed_mlp_stable_rank, 3) if fixed_mlp_stable_rank is not None else None,
+                "fixed_unanchored_kl_drift": round(fixed_unanchored_kl, 5) if fixed_unanchored_kl is not None else None,
                 "effective_steps": eff_steps,
                 "expanded": None,
                 "growth_attempts": growth_attempts,
@@ -5174,6 +5542,12 @@ class NativeValenceShell(nn.Module):
             "skill_acc": round(skill_acc, 3),
             "coreset_acc": round(coreset_acc, 3),
             "coreset_size": len(self.promoted_coreset),
+            "base_mlp_rel_disp": round(base_mlp_rel_disp, 5),
+            "base_mlp_stable_rank": round(base_mlp_stable_rank, 3),
+            "unanchored_kl_drift": round(unanchored_kl_drift, 5),
+            "fixed_base_mlp_rel_disp": round(fixed_mlp_rel_disp, 5) if fixed_mlp_rel_disp is not None else None,
+            "fixed_base_mlp_stable_rank": round(fixed_mlp_stable_rank, 3) if fixed_mlp_stable_rank is not None else None,
+            "fixed_unanchored_kl_drift": round(fixed_unanchored_kl, 5) if fixed_unanchored_kl is not None else None,
             "effective_steps": eff_steps,
             "expanded": expanded_info,
             "growth_attempts": growth_attempts,
