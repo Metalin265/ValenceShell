@@ -69,7 +69,7 @@ Verified on our `53.9M` **Gen-0 Proton** (`native_50m_proton_v3_latest.pt`, pers
        - **Gen-2 (Core Code — 374):** FULL `MBPP-Train` (374)
        - **Gen-3 (Natural Sciences — 467):** `ARC-Challenge-Train` (240) + `SciQ-Train` (160) + `SciCode` (60) + 7 STEM reference docs
        - **Gen-4 (Constraints, Epistemic Calibration, Agentic Tools & Isolated Audits — 157):** `IFEval` (60) + 60/40 Medium-Hard `Epistemic Calibration` (60) + `SQLite/JSON Tools` (24) + Real STEM+Python `Compositional` (12) + Isolated Wiped Audits
-     - **Seamless Fast-Resume Continuation (`TARGET_GEN = 11`, Pareto/Drift Organic Growth `fixed_cap_min_acc=0.87`, `1.75B → ~2.06B–2.36B`):**
+     - **Seamless Fast-Resume Continuation (`TARGET_GEN = 11`, 4-Pillar Organic Neurogenesis: `fixed_cap_min_acc=0.93`, `r_stable<=16.0`, RMS-normalized FFN displacement, out-of-sample KL<=0.20, `24×` shielded zero-init SwiGLU growth, `1.75B → ~2.16B–2.46B`):**
        - **Gen-5 (SWE Debugging & Algo — 246):** `HumanEvalFix` (120) + pre-2024 `LeetCode-Train` (120) + Multi-Skill (6)
        - **Gen-6 (ML & Finance — 139):** `TAT-QA-Train` (120) + ML/Finance/Stdin Algo code (16) + Docs
        - **Gen-7 (2D Spatial & Planning — 167):** Programmatic `2D Grid` (80, 60% hint-free) + `Blocks-World Planning` (80) + Grid Code (5) + Docs
