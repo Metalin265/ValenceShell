@@ -165,7 +165,8 @@ class StandardTopKSoftmaxRouter(nn.Module):
         super().__init__()
         self.d_model = d_model
         self.num_experts = num_experts
-        self.top_k = min(top_k, num_experts)
+        self._requested_top_k = max(1, int(top_k))
+        self.top_k = min(self._requested_top_k, num_experts)
         self.tau = float(tau)
         self.aux_loss_coef = float(aux_loss_coef)
         self.normalize_input = normalize_input
@@ -230,7 +231,8 @@ class SigmoidTopKRouter(nn.Module):
         super().__init__()
         self.d_model = d_model
         self.num_experts = num_experts
-        self.top_k = min(top_k, num_experts)
+        self._requested_top_k = max(1, int(top_k))
+        self.top_k = min(self._requested_top_k, num_experts)
         self.tau = float(tau)
         self.bias_update_rate = float(bias_update_rate)
         self.normalize_input = normalize_input
@@ -340,7 +342,8 @@ class GlobalCosineGateRouter(nn.Module):
         super().__init__()
         self.d_model = d_model
         self.num_experts = num_experts
-        self.top_k = min(top_k, num_experts)
+        self._requested_top_k = max(1, int(top_k))
+        self.top_k = min(self._requested_top_k, num_experts)
         self.threshold = float(threshold)
         self.tau = float(tau)
         self.whitener = ProtonWhitener(d_model, num_pcs=num_pcs) if use_whitener else None
@@ -449,7 +452,8 @@ class WorkFunctionRouter(nn.Module):
         super().__init__()
         self.d_model = d_model
         self.num_experts = num_experts
-        self.top_k = min(top_k, num_experts)
+        self._requested_top_k = max(1, int(top_k))
+        self.top_k = min(self._requested_top_k, num_experts)
         self.kappa_pauli = float(kappa_pauli)
         self.beta_yuk = float(beta_yuk)
         self.tau_emit = float(tau_emit)
@@ -469,9 +473,11 @@ class WorkFunctionRouter(nn.Module):
         self.keys = nn.Parameter(F.normalize(torch.randn(num_experts, d_model), dim=-1))
 
         init_raw_lam = self._inv_softplus(max(init_lambda - lambda_min, 1e-3))
+        self._init_raw_lam = float(init_raw_lam)
         self.raw_lambda = nn.Parameter(torch.full((num_experts,), init_raw_lam))
 
         init_phi_logit = self._inv_sigmoid_range(init_phi, phi_min, phi_max)
+        self._init_phi_logit = float(init_phi_logit)
         self.raw_phi = nn.Parameter(torch.full((num_experts,), init_phi_logit))
 
         self.register_buffer("gamma_0", torch.tensor(float(gamma_0)))
@@ -515,6 +521,46 @@ class WorkFunctionRouter(nn.Module):
         self._cached_k_norm = None
         self._cached_lam_eff = None
         self._cached_phi_eff = None
+
+    @torch.no_grad()
+    def grow_experts(self, add_n: int) -> int:
+        """Dynamically append `add_n` new experts without disturbing existing keys/thresholds."""
+        n = int(add_n)
+        if n <= 0:
+            raise ValueError(f"grow_experts requires add_n > 0, got {add_n}")
+        return self.resize_experts(self.num_experts + n)
+
+    @torch.no_grad()
+    def resize_experts(self, target_n: int) -> int:
+        """Resize router bank to `target_n` experts (supports grow and trim for exact checkpoint reload)."""
+        tgt = int(target_n)
+        if tgt < 1:
+            raise ValueError(f"resize_experts requires target_n >= 1, got {target_n}")
+        cur = int(self.num_experts)
+        if tgt == cur:
+            return cur
+        dev, dt = self.keys.device, self.keys.dtype
+        rg_k = bool(self.keys.requires_grad)
+        rg_l = bool(self.raw_lambda.requires_grad)
+        rg_p = bool(self.raw_phi.requires_grad)
+        if tgt > cur:
+            add_n = tgt - cur
+            # Match inactive-slot zero-norm convention in nearest_neighbor_spacing() and forward()
+            # so unallocated slots never perturb d_nn or cause phantom OOD activations.
+            new_k = torch.zeros(add_n, self.d_model, device=dev, dtype=dt)
+            new_l = torch.full((add_n,), self._init_raw_lam, device=self.raw_lambda.device, dtype=self.raw_lambda.dtype)
+            new_p = torch.full((add_n,), self._init_phi_logit, device=self.raw_phi.device, dtype=self.raw_phi.dtype)
+            self.keys = nn.Parameter(torch.cat([self.keys.data, new_k], dim=0), requires_grad=rg_k)
+            self.raw_lambda = nn.Parameter(torch.cat([self.raw_lambda.data, new_l], dim=0), requires_grad=rg_l)
+            self.raw_phi = nn.Parameter(torch.cat([self.raw_phi.data, new_p], dim=0), requires_grad=rg_p)
+        else:
+            self.keys = nn.Parameter(self.keys.data[:tgt].contiguous(), requires_grad=rg_k)
+            self.raw_lambda = nn.Parameter(self.raw_lambda.data[:tgt].contiguous(), requires_grad=rg_l)
+            self.raw_phi = nn.Parameter(self.raw_phi.data[:tgt].contiguous(), requires_grad=rg_p)
+        self.num_experts = tgt
+        self.top_k = min(self._requested_top_k, tgt)
+        self._invalidate_cache()
+        return tgt
 
     @torch.no_grad()
     def fit_whitener(self, neutral_vectors: torch.Tensor):

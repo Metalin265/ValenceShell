@@ -438,7 +438,7 @@ def test_5_bf16_promotion_and_coreset_revision() -> None:
         lg_rev = m(rev_seq.unsqueeze(0), recurrence_steps=2, adaptive_halt=False, use_shell=False, logit_start=pl0 - 1)
         pred_rev = int(lg_rev[0, 0].argmax().item())
         # Verify promoted_coreset replaced old_ans_tok in-place (no duplicate prompt prefix!)
-        matching_cs = [ids_c for ids_c, pl_c in m.promoted_coreset if tuple(ids_c[:pl_c].tolist()) == tuple(rev_seq[:pl0].tolist())]
+        matching_cs = [cs_it[0] for cs_it in m.promoted_coreset if tuple(cs_it[0][: int(cs_it[1])].tolist()) == tuple(rev_seq[:pl0].tolist())]
     print(f"  Gen-1->Gen-2 bf16 revision promo: promoted={p2['promoted']} | skill={p2['skill_acc']} | coreset={p2['coreset_acc']} | pred={pred_rev} (exp={new_ans_tok}) | cs_matches={len(matching_cs)}")
     assert p2["promoted"] and pred_rev == new_ans_tok and len(matching_cs) == 1 and int(matching_cs[0][pl0].item()) == new_ans_tok
 
@@ -652,6 +652,101 @@ def test_7_unthrottled_rlvr_and_orbital_balanced_promotion() -> None:
     assert prom["promoted"] and prom["effective_steps"] >= 60 and "ppl_rel_drift" in prom and sm_hits == 2 and len(m.promoted_coreset) >= 8
 
 
+def test_8_dynamic_orbital_growth_and_stratified_coreset() -> None:
+    print("\n=== 8. Dynamic Orbital Bank Growth, Zero-Init Router Keys, Shrink/Grow Reload & Stratified Coreset ===")
+    from primitives.work_function_router import WorkFunctionRouter
+
+    torch.manual_seed(77)
+    # (a) WorkFunctionRouter.grow_experts preserves exact d_nn & OOD silence on active experts + preserves requested top_k
+    rtr = WorkFunctionRouter(d_model=64, num_experts=2, top_k=2, kappa_pauli=0.55, r_vac=0.25)
+    with torch.no_grad():
+        p0 = F.normalize(torch.randn(64), dim=-1)
+        p1 = -p0  # antipodal -> exact d_nn = 2.0
+        rtr.init_from_prototypes(torch.stack([p0, p1], dim=0))
+        d_nn_before = rtr.nearest_neighbor_spacing().clone()
+        lam_before = rtr.effective_lambda().clone()
+        rtr.grow_experts(8)
+        assert rtr.num_experts == 10 and rtr.top_k == 2
+        d_nn_after = rtr.nearest_neighbor_spacing()[:2]
+        lam_after = rtr.effective_lambda()[:2]
+        assert float((d_nn_before - d_nn_after).abs().max().item()) == 0.0
+        assert float((lam_before - lam_after).abs().max().item()) == 0.0
+        assert float(rtr.keys[2:].abs().max().item()) == 0.0
+        # Shrink to 1 -> grow back to 6 must restore top_k=2 from _requested_top_k
+        rtr.resize_experts(1)
+        assert rtr.num_experts == 1 and rtr.top_k == 1
+        rtr.grow_experts(5)
+        assert rtr.num_experts == 6 and rtr.top_k == 2
+    print("  Router grow/shrink: exact 0.00e+00 d_nn & lambda drift, zero-init unused keys, top_k=2 preserved")
+
+    # (b) auto_grow_orbitals=True grows dynamically in chunks; auto_grow_orbitals=False preserves FM-06 LRU eviction
+    cfg_grow = NativeValenceConfig(
+        vocab_size=VOCAB_SIZE, d_model=128, n_heads=4, n_prelude=1, n_core=1, n_coda=1,
+        d_ff=384, max_seq_len=64, max_recurrence=4, max_branches=2, branch_rank=16,
+        d_route=64, engram_heads=4, engram_bits=6, engram_d_val=32,
+        auto_grow_orbitals=True, orbital_grow_chunk=2,
+    )
+    m_grow = NativeValenceShell(cfg_grow).eval()
+    for _ in range(3):
+        v_new = F.normalize(torch.randn(64), dim=-1)
+        o_new = m_grow.spawn_orbital([v_new])
+        m_grow._orbital_subprotos[o_new] = [(v_new, 0.5, 0.2)]
+        m_grow._orbital_samples[o_new] = [v_new]
+    assert int(m_grow.cfg.max_branches) == 4 and int(m_grow.active_mask.sum().item()) == 3
+    assert int(m_grow.router.num_experts) == 4 and int(m_grow.engram.max_branches) == 4
+
+    cfg_fixed = NativeValenceConfig(**{**cfg_grow.__dict__, "auto_grow_orbitals": False, "max_branches": 2})
+    m_fixed = NativeValenceShell(cfg_fixed).eval()
+    for _ in range(3):
+        m_fixed.spawn_orbital([F.normalize(torch.randn(64), dim=-1)])
+    assert int(m_fixed.cfg.max_branches) == 2 and int(m_fixed.active_mask.sum().item()) == 2
+    print("  auto_grow_orbitals: True grew 2->4 in chunk=2 | False stayed capped at 2 (FM-06 LRU)")
+
+    # (c) strict=True checkpoint reload both GROW (2->4) and SHRINK (4->2, including stripped _extra_state!) in fp32 & bf16
+    for dt_name, is_bf16 in (("fp32", False), ("bf16", True)):
+        cfg_sm = NativeValenceConfig(**{**cfg_grow.__dict__, "max_branches": 2})
+        m_tgt = NativeValenceShell(cfg_sm).eval()
+        if is_bf16:
+            m_tgt.bfloat16()
+            m_tgt.orbitals.float(); m_tgt.engram.float(); m_tgt.engram_to_model.float(); m_tgt.router.float()
+        sd_4 = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in m_grow.state_dict().items()}
+        if is_bf16:
+            sd_4 = {k: (v.to(torch.bfloat16) if (isinstance(v, torch.Tensor) and v.is_floating_point() and not any(k.startswith(p) for p in ("orbitals.", "engram.", "engram_to_model.", "router.", "vacuum_"))) else v) for k, v in sd_4.items()}
+        m_tgt.load_state_dict(sd_4, strict=True)
+        assert int(m_tgt.cfg.max_branches) == 4 and len(m_tgt.orbitals) == 4 and m_tgt.orbitals[0].up.weight.dtype == torch.float32
+        # Now shrink back down to 2: first strict=True with _extra_state intact, then strict=False with _extra_state stripped -> metadata >= 2 must be pruned cleanly!
+        sd_2_full = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in m_fixed.state_dict().items()}
+        m_tgt.load_state_dict(sd_2_full, strict=True)
+        assert int(m_tgt.cfg.max_branches) == 2 and len(m_tgt.orbitals) == 2
+        # Grow back to 4 with stale key 3 in metadata, then shrink with _extra_state stripped (strict=False)
+        m_tgt.load_state_dict(sd_4, strict=True)
+        m_tgt._orbital_subprotos[3] = [(F.normalize(torch.randn(64), dim=-1), 0.5, 0.2)]
+        m_tgt._orbital_samples[3] = [F.normalize(torch.randn(64), dim=-1)]
+        sd_2_no_extra = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in m_fixed.state_dict().items() if k != "_extra_state"}
+        incomp = m_tgt.load_state_dict(sd_2_no_extra, strict=False)
+        assert list(incomp.missing_keys) == ["_extra_state"] and not incomp.unexpected_keys
+        assert int(m_tgt.cfg.max_branches) == 2 and len(m_tgt.orbitals) == 2
+        assert all(k < 2 for k in m_tgt._orbital_subprotos.keys())
+        assert all(k < 2 for k in m_tgt._orbital_samples.keys())
+        assert all(k < 2 for k in m_tgt._orbital_tok_packs.keys())
+        assert all(int(ep[2]) < 2 for ep in m_tgt.episodic_buffer)
+        assert m_tgt.orbitals[0].up.weight.dtype == torch.float32
+    print("  strict=True reload (fp32 & bf16): grow 2->4 & stripped-_extra_state shrink 4->2 clean, shells stayed fp32")
+
+    # (d) Stratified 3-tuple coreset serialization + legacy 2-tuple backward compat
+    s_a, pl_a = make_continual_domain_data("DA", entity_offset=0, answer_offset=0, n_facts=1)[0][0]
+    s_b, pl_b = make_continual_domain_data("DB", entity_offset=4, answer_offset=2, n_facts=1)[0][0]
+    m_cs = NativeValenceShell(NativeValenceConfig(**{**cfg_grow.__dict__, "max_branches": 2})).eval()
+    m_cs.promoted_coreset = [(s_a, pl_a, "g1_o0"), (s_b, pl_b)]  # mix 3-tuple and legacy 2-tuple
+    ex_cs = m_cs.get_extra_state()
+    m_cs2 = NativeValenceShell(NativeValenceConfig(**{**cfg_grow.__dict__, "max_branches": 2})).eval()
+    m_cs2.set_extra_state(ex_cs)
+    assert len(m_cs2.promoted_coreset) == 2
+    assert len(m_cs2.promoted_coreset[0]) == 3 and m_cs2.promoted_coreset[0][2] == "g1_o0"
+    assert len(m_cs2.promoted_coreset[1]) == 3 and m_cs2.promoted_coreset[1][2] == "legacy"
+    print("  Stratified coreset: 3-tuple round-trip & legacy 2-tuple -> 'legacy' compat verified")
+
+
 def main() -> None:
     t0 = time.perf_counter()
     test_1_qwen3_upcycling_parity()
@@ -661,6 +756,7 @@ def main() -> None:
     test_5_bf16_promotion_and_coreset_revision()
     test_6_yarn_128k_and_chunked_prefill()
     test_7_unthrottled_rlvr_and_orbital_balanced_promotion()
+    test_8_dynamic_orbital_growth_and_stratified_coreset()
     print(f"\n=== ALL_PRE3C_HARDENING_AND_QWEN3_PARITY_CHECKS_PASSED! ({time.perf_counter()-t0:.1f}s) ===")
 
 

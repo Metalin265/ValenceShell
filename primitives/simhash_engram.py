@@ -120,23 +120,36 @@ class SimHashEngramMemory(nn.Module):
         )
 
     @torch.no_grad()
-    def resize_branches(self, new_max_branches: int) -> None:
-        if new_max_branches <= self.max_branches:
-            return
+    def grow_branches(self, add_n: int) -> int:
+        n = int(add_n)
+        if n <= 0:
+            raise ValueError(f"grow_branches requires add_n > 0, got {add_n}")
+        return self.resize_branches(self.max_branches + n)
+
+    @torch.no_grad()
+    def resize_branches(self, new_max_branches: int) -> int:
+        tgt = int(new_max_branches)
+        if tgt < 1:
+            raise ValueError(f"resize_branches requires new_max_branches >= 1, got {new_max_branches}")
+        cur = int(self.max_branches)
+        if tgt == cur:
+            return cur
+        keep = min(cur, tgt)
         new_mask = torch.zeros(
-            new_max_branches, self.num_heads, self.num_slots,
+            tgt, self.num_heads, self.num_slots,
             dtype=torch.bool, device=self.branch_seen.device,
         )
-        new_mask[: self.max_branches].copy_(self.branch_seen)
+        new_mask[:keep].copy_(self.branch_seen[:keep])
         self.register_buffer("branch_seen", new_mask)
 
         new_tables = torch.zeros(
-            new_max_branches, self.num_heads, self.num_slots, self.d_val,
+            tgt, self.num_heads, self.num_slots, self.d_val,
             dtype=self.tables.dtype, device=self.tables.device,
         )
-        new_tables[: self.max_branches].copy_(self.tables.data)
-        self.tables = nn.Parameter(new_tables, requires_grad=self.tables.requires_grad)
-        self.max_branches = int(new_max_branches)
+        new_tables[:keep].copy_(self.tables.data[:keep])
+        self.tables = nn.Parameter(new_tables, requires_grad=bool(self.tables.requires_grad))
+        self.max_branches = tgt
+        return tgt
 
     @torch.no_grad()
     def hash_vectors(self, q_white: torch.Tensor) -> torch.Tensor:
