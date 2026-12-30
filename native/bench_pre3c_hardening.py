@@ -403,6 +403,13 @@ def test_5_bf16_promotion_and_coreset_revision() -> None:
     m.calibrate_vacuum(vac_ids)
 
     da, _ = make_continual_domain_data("DA", entity_offset=0, answer_offset=0, n_facts=2)
+    # Snapshot Core & Coda attention + norm1 weights to verify 0.000000 YaRN drift across upcycled promotions!
+    attn_snap_pre = {
+        k: v.detach().cpu().clone()
+        for k, v in m.named_parameters()
+        if (k.startswith("core.") or k.startswith("coda.")) and (".attn." in k or ".norm1." in k)
+    }
+    assert len(attn_snap_pre) > 0
     chatml_anchors = [(base_chunks[0], 6), (base_chunks[1], 6)]
     ref_teachers = m.capture_anchor_teachers(
         base_anchor_chunks=base_chunks, chatml_anchor_seqs=chatml_anchors, r_teacher=2, temperature=1.5,
@@ -441,6 +448,13 @@ def test_5_bf16_promotion_and_coreset_revision() -> None:
         matching_cs = [cs_it[0] for cs_it in m.promoted_coreset if tuple(cs_it[0][: int(cs_it[1])].tolist()) == tuple(rev_seq[:pl0].tolist())]
     print(f"  Gen-1->Gen-2 bf16 revision promo: promoted={p2['promoted']} | skill={p2['skill_acc']} | coreset={p2['coreset_acc']} | pred={pred_rev} (exp={new_ans_tok}) | cs_matches={len(matching_cs)}")
     assert p2["promoted"] and pred_rev == new_ans_tok and len(matching_cs) == 1 and int(matching_cs[0][pl0].item()) == new_ans_tok
+    attn_drift = max(
+        float((v.detach().cpu() - attn_snap_pre[k]).abs().max().item())
+        for k, v in m.named_parameters()
+        if k in attn_snap_pre
+    )
+    print(f"  Upcycled Core/Coda Attention+norm1 drift across Gen-0->Gen-1->Gen-2: {attn_drift:.2e}")
+    assert attn_drift == 0.0, f"Expected exact 0.0 YaRN attention drift on upcycled promotion, got {attn_drift}"
 
     # Verify adaptive multi-stage growth_schedule + graceful shell fallback when gate is impossibly strict!
     db_fb, _ = make_continual_domain_data("DB", entity_offset=4, answer_offset=2, n_facts=2)

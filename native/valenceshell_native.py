@@ -4749,6 +4749,9 @@ class NativeValenceShell(nn.Module):
             eff_es_skill = float(min_skill_acc if es_min_skill is None else es_min_skill)
             eff_es_coreset = float(min_coreset_acc if es_min_coreset is None else es_min_coreset)
             # Freeze EVERYTHING first, then unfreeze ONLY Core + Coda (Immutable Anchor Invariant FM-14!)
+            # On upcycled LLMs, also freeze Core & Coda Attention (`attn` + `norm1`) so short-context Dual-KL
+            # AdamW updates cause EXACT 0.000000 drift on 128K Dynamic YaRN retrieval heads!
+            is_upcycled = bool(self.cfg.upcycled_identity_r1)
             for p in self.parameters():
                 p.requires_grad_(False)
             core_mlp_params: List[nn.Parameter] = []
@@ -4759,13 +4762,28 @@ class NativeValenceShell(nn.Module):
                 for p in blk.mlp.parameters():
                     p.requires_grad_(True)
                     core_mlp_params.append(p)
-                for p in list(blk.norm1.parameters()) + list(blk.attn.parameters()) + list(blk.norm2.parameters()):
-                    p.requires_grad_(True)
-                    core_attn_params.append(p)
-            for mod in (self.coda, self.final_norm):
-                for p in mod.parameters():
-                    p.requires_grad_(True)
-                    coda_params.append(p)
+                core_other_mods = (
+                    (blk.norm2,)
+                    if is_upcycled
+                    else (blk.norm1, blk.attn, blk.norm2)
+                )
+                for mod_c in core_other_mods:
+                    for p in mod_c.parameters():
+                        p.requires_grad_(True)
+                        core_attn_params.append(p)
+            for blk in self.coda:
+                coda_blk_mods = (
+                    (blk.norm2, blk.mlp)
+                    if is_upcycled
+                    else (blk.norm1, blk.attn, blk.norm2, blk.mlp)
+                )
+                for mod_cd in coda_blk_mods:
+                    for p in mod_cd.parameters():
+                        p.requires_grad_(True)
+                        coda_params.append(p)
+            for p in self.final_norm.parameters():
+                p.requires_grad_(True)
+                coda_params.append(p)
             for mod in (self.core_in_norm, self.input_adapter):
                 for p in mod.parameters():
                     p.requires_grad_(True)
@@ -4795,9 +4813,8 @@ class NativeValenceShell(nn.Module):
             opt_recur = _map_group(recur_ctrl_params)
             opt_all_params = opt_core_mlp + opt_core_attn + opt_coda + opt_recur
 
-            # Protect Coda->lm_head & Core Attention on upcycled LLMs (preserves 36K YaRN Long-Context heads & general knowledge!),
-            # and NEVER decay pretrained weights toward zero (L2 decay applies strictly to newly spawned FFN slices!).
-            is_upcycled = bool(self.cfg.upcycled_identity_r1)
+            # Freeze Core/Coda Attention & norm1 on upcycled LLMs (0.000000 drift on 128K YaRN Long-Context heads!),
+            # shield Coda FFN/norm2/final_norm & Core norm2 at 0.025x-0.03x, and NEVER decay pretrained weights toward zero!
             coda_mult = 0.03 if is_upcycled else (0.30 if expanded_old_dff is not None else 1.0)
             if expanded_old_dff is not None:
                 if is_upcycled:
